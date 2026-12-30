@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="bg-dark" x1="256" y1="16" x2="256" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#272C3F"/>
+      <stop offset="48%" stop-color="#1A1E2D"/>
+      <stop offset="100%" stop-color="#131622"/>
+    </linearGradient>
+    <linearGradient id="border-sheen" x1="256" y1="16" x2="256" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.20"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.10"/>
+    </linearGradient>
+    <linearGradient id="emblem-grad" x1="118" y1="132" x2="394" y2="374" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFA35C"/>
+      <stop offset="32%" stop-color="#F6787B"/>
+      <stop offset="68%" stop-color="#B96EF5"/>
+      <stop offset="100%" stop-color="#7B61FF"/>
+    </linearGradient>
+    <filter id="soft-glow" x="-15%" y="-15%" width="130%" height="130%">
+      <feGaussianBlur stdDeviation="7" result="blur"/>
+      <feColorMatrix in="blur" type="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 0.24 0" result="glow"/>
+      <feMerge>
+        <feMergeNode in="glow"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Squircle container -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg-dark)"/>
+  <rect x="17.5" y="17.5" width="477" height="477" rx="110.5" stroke="url(#border-sheen)" stroke-width="3"/>
+
+  <!-- Cat silhouette + waveform + center I-beam cursor -->
+  <g stroke="url(#emblem-grad)" stroke-width="16" stroke-linecap="round" stroke-linejoin="round" filter="url(#soft-glow)">
+    <!-- Smooth continuous cat head contour flowing into outer waveform hooks -->
+    <path d="M 149 272
+             L 149 309
+             A 17 17 0 0 1 115 309
+             L 115 280
+             C 115 252, 128 232, 134 210
+             C 138 194, 138 172, 140 150
+             C 141 135, 155 129, 168 138
+             L 202 162
+             C 218 171, 236 174, 256 174
+             C 276 174, 294 171, 310 162
+             L 344 138
+             C 357 129, 371 135, 372 150
+             C 374 172, 374 194, 378 210
+             C 384 232, 397 252, 397 280
+             L 397 309
+             A 17 17 0 0 1 363 309
+             L 363 272"/>
+
+    <!-- Tall inner waveform bars -->
+    <line x1="185" y1="242" x2="185" y2="352"/>
+    <line x1="327" y1="242" x2="327" y2="352"/>
+
+    <!-- Mid waveform bars -->
+    <line x1="221" y1="272" x2="221" y2="326"/>
+    <line x1="291" y1="272" x2="291" y2="326"/>
+
+    <!-- Center I-beam text cursor -->
+    <line x1="234" y1="224" x2="278" y2="224"/>
+    <line x1="256" y1="224" x2="256" y2="374"/>
+    <line x1="234" y1="374" x2="278" y2="374"/>
+  </g>
+</svg>

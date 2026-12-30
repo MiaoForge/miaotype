@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 174" width="1120" height="174" fill="none">
+  <defs>
+    <style>
+      .font-sans { font-family: "Noto Sans CJK SC", "PingFang SC", "Inter", system-ui, -apple-system, sans-serif; }
+      .font-mono { font-family: "JetBrains Mono", "Fira Code", "Noto Sans Mono", monospace; }
+    </style>
+    <linearGradient id="btn-primary" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7B68FF"/>
+      <stop offset="100%" stop-color="#5E6AD2"/>
+    </linearGradient>
+    <filter id="card-shadow" x="-5%" y="-15%" width="110%" height="145%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+    <g id="miao-symbolic-24" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 5.6 13.2 L 5.6 15.7 A 1.3 1.3 0 0 1 3.0 15.7 L 3.0 13.6 C 3.0 11.7, 3.9 10.4, 4.4 9.0 C 4.7 7.9, 4.7 6.4, 4.9 4.9 C 5.0 3.8, 6.0 3.4, 6.9 4.1 L 9.1 5.6 C 10.1 6.2, 11.0 6.4, 12.0 6.4 C 13.0 6.4, 13.9 6.2, 14.9 5.6 L 17.1 4.1 C 18.0 3.4, 19.0 3.8, 19.1 4.9 C 19.3 6.4, 19.3 7.9, 19.6 9.0 C 20.1 10.4, 21.0 11.7, 21.0 13.6 L 21.0 15.7 A 1.3 1.3 0 0 1 18.4 15.7 L 18.4 13.2"/>
+      <line x1="8.4" y1="11.4" x2="8.4" y2="18.2"/>
+      <line x1="15.6" y1="11.4" x2="15.6" y2="18.2"/>
+      <line x1="10.4" y1="10.0" x2="13.6" y2="10.0"/>
+      <line x1="12.0" y1="10.0" x2="12.0" y2="19.6"/>
+      <line x1="10.4" y1="19.6" x2="13.6" y2="19.6"/>
+    </g>
+  </defs>
+
+  <g transform="translate(20, 14)" filter="url(#card-shadow)">
+    <rect width="1080" height="134" rx="15" fill="#181B26" stroke="#FFFFFF" stroke-opacity="0.14"/>
+    <g transform="translate(18, 18)">
+      <use href="#miao-symbolic-24" stroke="#C4B5FD"/>
+    </g>
+    <line x1="54" y1="16" x2="54" y2="82" stroke="#FFFFFF" stroke-opacity="0.08"/>
+
+    <text x="72" y="34" class="font-sans" font-size="15" fill="#F8FAFC">帮我重构 crates/core 下的风险提示器：保留重复次数、单位和局部实体关联顺序，</text>
+    <text x="72" y="58" class="font-sans" font-size="15" fill="#F8FAFC">避免把「staging 15 秒，prod 50 秒」互换数字时漏检；只放行明确等价的中文数字写法，</text>
+    <text x="72" y="82" class="font-sans" font-size="15" fill="#F8FAFC">遇到有歧义的改口直接标记为 RiskFlagged 并交由底部草稿条展示对照。</text>
+    <rect x="548" y="67" width="2" height="19" rx="1" fill="#A78BFA"/>
+
+    <line x1="16" y1="94" x2="1064" y2="94" stroke="#FFFFFF" stroke-opacity="0.07"/>
+    <text x="20" y="118" class="font-sans" font-size="12" fill="#64748B">已整理 · 3 行 · 可直接编辑微调</text>
+
+    <rect x="734" y="100" width="84" height="26" rx="7" fill="#FFFFFF" fill-opacity="0.05" stroke="#FFFFFF" stroke-opacity="0.08"/>
+    <text x="748" y="117.5" class="font-sans" font-size="12.5" fill="#CBD5E1">原文</text>
+    <text x="784" y="117" class="font-mono" font-size="11" fill="#94A3B8">Tab</text>
+
+    <rect x="826" y="100" width="84" height="26" rx="7" fill="#FFFFFF" fill-opacity="0.07" stroke="#FFFFFF" stroke-opacity="0.10"/>
+    <text x="844" y="117.5" class="font-sans" font-size="12.5" fill="#E2E8F0">复制</text>
+    <text x="880" y="117" class="font-mono" font-size="11" fill="#94A3B8">^C</text>
+
+    <rect x="918" y="100" width="86" height="26" rx="7" fill="url(#btn-primary)"/>
+    <text x="936" y="117.5" class="font-sans" font-size="12.5" font-weight="600" fill="#FFFFFF">粘贴</text>
+    <text x="974" y="117.5" class="font-mono" font-size="12.5" fill="#E0E7FF">↵</text>
+
+    <text x="1020" y="117.5" class="font-mono" font-size="12" fill="#64748B">49s</text>
+    <text x="1050" y="117.5" class="font-mono" font-size="11.5" fill="#64748B">Esc</text>
+  </g>
+</svg>
