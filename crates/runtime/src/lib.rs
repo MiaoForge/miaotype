@@ -6,6 +6,7 @@
 
 mod capabilities;
 mod delivery;
+pub mod overlay;
 mod platform;
 mod session;
 mod snapshot;
