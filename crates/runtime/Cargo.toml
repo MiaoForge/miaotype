@@ -1,0 +1,14 @@
+[package]
+name = "miaotype-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Platform-neutral session runtime, snapshot emitter, and delivery orchestrator for MiaoType."
+
+[dependencies]
+miaotype-asr = { path = "../asr" }
+miaotype-audio = { path = "../audio" }
+miaotype-core = { path = "../core" }
+miaotype-delivery = { path = "../delivery" }
+miaotype-ipc = { path = "../ipc" }

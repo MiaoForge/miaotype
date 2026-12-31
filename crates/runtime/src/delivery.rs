@@ -1,18 +1,17 @@
 //! Draft presentation actions (show, discard, copy, glossary learn) and
 //! explicit/automatic delivery precheck & single-shot paste dispatch.
 
-use crate::lock_screen::{LockScreenState, LockStateFlag};
+use crate::DaemonRuntime;
+use crate::platform::{LockScreenState, LockStateFlag};
+use crate::snapshot::apply_notice_actions;
+use crate::types::{
+    DISPATCHED_CAPSULE_DURATION_MS, DraftCapabilities, NOTICE_DURATION_MS, RuntimeInner,
+};
 use miaotype_core::{Action, Config, Event, Notice, SessionPhase, upsert_glossary_in_toml_file};
 use miaotype_ipc::IpcResponse;
 
-use super::DaemonRuntime;
-use super::snapshot::apply_notice_actions;
-use super::types::{
-    DISPATCHED_CAPSULE_DURATION_MS, DraftCapabilities, NOTICE_DURATION_MS, RuntimeInner,
-};
-
 impl DaemonRuntime {
-    pub(super) fn trigger_show(&self) -> IpcResponse {
+    pub(crate) fn trigger_show(&self) -> IpcResponse {
         // Run unified tick path first so 60s limit/TTL actions are never swallowed.
         self.tick();
         let now = self.now_ms();
@@ -24,7 +23,7 @@ impl DaemonRuntime {
                 }
                 inner.expanded = true;
                 inner.transient_notice = None;
-                let snap = self.build_ui_snapshot(&inner, now, 0.0);
+                let snap = self.build_ui_snapshot(&mut inner, now, 0.0);
                 let status = inner.state_machine.snapshot(now);
                 (IpcResponse::ok_status(status), Some(snap))
             } else if inner.state_machine.recent_draft().is_some() {
@@ -35,13 +34,13 @@ impl DaemonRuntime {
                     inner.draft_initial_candidate = Some(draft.candidate_text.clone());
                     inner.expanded = true;
                     inner.transient_notice = None;
-                    let snap = self.build_ui_snapshot(&inner, now, 0.0);
+                    let snap = self.build_ui_snapshot(&mut inner, now, 0.0);
                     let status = inner.state_machine.snapshot(now);
                     (IpcResponse::ok_status(status), Some(snap))
                 } else {
                     apply_notice_actions(&mut inner, &actions, now);
                     let status = inner.state_machine.snapshot(now);
-                    let snap = self.build_ui_snapshot(&inner, now, 0.0);
+                    let snap = self.build_ui_snapshot(&mut inner, now, 0.0);
                     (
                         IpcResponse::blocked(
                             Notice::DraftExpired,
@@ -60,12 +59,12 @@ impl DaemonRuntime {
             }
         };
         if let Some(snap) = snap {
-            self.ui_sink.send(snap);
+            self.emit_snapshot(snap);
         }
         resp
     }
 
-    pub(super) fn trigger_discard(&self) -> IpcResponse {
+    pub(crate) fn trigger_discard(&self) -> IpcResponse {
         let now = self.now_ms();
         let (resp, snap) = {
             let mut inner = self.inner.lock().unwrap();
@@ -91,7 +90,7 @@ impl DaemonRuntime {
                 inner.last_draft_edit_undo = None;
                 apply_notice_actions(&mut inner, &actions, now);
                 let status = inner.state_machine.snapshot(now);
-                let snap = self.build_ui_snapshot(&inner, now, 0.0);
+                let snap = self.build_ui_snapshot(&mut inner, now, 0.0);
                 (
                     IpcResponse::ok_notice(Notice::DraftDiscarded, Some(status)),
                     Some(snap),
@@ -99,12 +98,12 @@ impl DaemonRuntime {
             }
         };
         if let Some(snap) = snap {
-            self.ui_sink.send(snap);
+            self.emit_snapshot(snap);
         }
         resp
     }
 
-    pub(super) fn trigger_copy_full(&self) {
+    pub(crate) fn trigger_copy_full(&self) {
         let text_opt = {
             let inner = self.inner.lock().unwrap();
             inner
@@ -134,12 +133,12 @@ impl DaemonRuntime {
                 inner.last_draft_edit_undo = None;
             }
             apply_notice_actions(&mut inner, &actions, now);
-            self.build_ui_snapshot(&inner, now, 0.0)
+            self.build_ui_snapshot(&mut inner, now, 0.0)
         };
-        self.ui_sink.send(snap);
+        self.emit_snapshot(snap);
     }
 
-    pub(super) fn trigger_learn_alias(&self, from: &str, to: &str) {
+    pub(crate) fn trigger_learn_alias(&self, from: &str, to: &str) {
         let from_clean = from.trim();
         let to_clean = to.trim();
         if from_clean.is_empty() || to_clean.is_empty() || from_clean == to_clean {
@@ -181,12 +180,12 @@ impl DaemonRuntime {
                     now.saturating_add(NOTICE_DURATION_MS),
                 ));
             }
-            self.build_ui_snapshot(&inner, now, self.current_rms())
+            self.build_ui_snapshot(&mut inner, now, self.current_rms())
         };
-        self.ui_sink.send(snap);
+        self.emit_snapshot(snap);
     }
 
-    pub(super) fn trigger_reload_glossary(&self) -> IpcResponse {
+    pub(crate) fn trigger_reload_glossary(&self) -> IpcResponse {
         let config_path = {
             let inner = self.inner.lock().unwrap();
             inner.config_path.clone()
@@ -206,14 +205,14 @@ impl DaemonRuntime {
             inner.config.glossary = cfg.glossary;
             let status = inner.state_machine.snapshot(now);
             let snap = if inner.expanded {
-                Some(self.build_ui_snapshot(&inner, now, self.current_rms()))
+                Some(self.build_ui_snapshot(&mut inner, now, self.current_rms()))
             } else {
                 None
             };
             (status, snap)
         };
         if let Some(s) = snap {
-            self.ui_sink.send(s);
+            self.emit_snapshot(s);
         }
         IpcResponse {
             ok: true,
@@ -224,11 +223,11 @@ impl DaemonRuntime {
         }
     }
 
-    pub(super) fn trigger_paste(&self) -> IpcResponse {
+    pub(crate) fn trigger_paste(&self) -> IpcResponse {
         self.trigger_paste_with_mode(false)
     }
 
-    pub(super) fn trigger_paste_with_mode(&self, explicit_user_paste: bool) -> IpcResponse {
+    pub(crate) fn trigger_paste_with_mode(&self, explicit_user_paste: bool) -> IpcResponse {
         let paste_ready = self.delivery.probe_capabilities().quick_paste_ready;
         let (quick_paste_enabled, window_level_paste, start_window) = {
             let mut inner = self.inner.lock().unwrap();
@@ -304,10 +303,10 @@ impl DaemonRuntime {
                 paste_cmd,
                 blocked_notice,
                 inner.state_machine.snapshot(now),
-                self.build_ui_snapshot(&inner, now, 0.0),
+                self.build_ui_snapshot(&mut inner, now, 0.0),
             )
         };
-        self.ui_sink.send(snap);
+        self.emit_snapshot(snap);
 
         if let Some((session_id, text)) = paste_cmd {
             let outcome = if self.lock_state.load() != LockScreenState::Unlocked {
@@ -355,10 +354,10 @@ impl DaemonRuntime {
                 (
                     final_notice,
                     inner.state_machine.snapshot(done_now),
-                    self.build_ui_snapshot(&inner, done_now, 0.0),
+                    self.build_ui_snapshot(&mut inner, done_now, 0.0),
                 )
             };
-            self.ui_sink.send(final_snap);
+            self.emit_snapshot(final_snap);
             return match final_notice {
                 Some(n) => IpcResponse::ok_notice(n, Some(final_status)),
                 None => IpcResponse::ok_status(final_status),
@@ -377,7 +376,7 @@ impl DaemonRuntime {
     }
 }
 
-pub(super) fn evaluate_draft_paste_permission(
+pub(crate) fn evaluate_draft_paste_permission(
     inner: &RuntimeInner,
     lock_state: &LockStateFlag,
 ) -> Result<(), &'static str> {
@@ -411,7 +410,7 @@ pub(super) fn evaluate_draft_paste_permission(
     Ok(())
 }
 
-pub(super) fn evaluate_draft_capabilities(
+pub(crate) fn evaluate_draft_capabilities(
     inner: &RuntimeInner,
     lock_state: &LockStateFlag,
 ) -> DraftCapabilities {
@@ -444,7 +443,7 @@ pub(super) fn evaluate_draft_capabilities(
     }
 }
 
-pub(super) fn explicit_paste_blocked_feedback(
+pub(crate) fn explicit_paste_blocked_feedback(
     reason: miaotype_core::NotSentReason,
 ) -> &'static str {
     use miaotype_core::NotSentReason;

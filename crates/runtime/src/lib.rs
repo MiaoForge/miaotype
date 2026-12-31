@@ -1,26 +1,28 @@
-//! Daemon runtime orchestrating audio capture, ASR, optional polishing,
-//! delivery preconditions, IPC commands, and GTK4 UI snapshots.
+//! Platform-neutral daemon runtime orchestrating audio capture, ASR, optional
+//! polishing, delivery preconditions, IPC request dispatch, and typed UI snapshots.
+//!
+//! Contains zero GUI (`gtk4` / `tauri`) and zero Linux-desktop (`zbus` / `ksni` /
+//! `signal-hook` / Unix socket) dependencies.
 
 mod delivery;
+mod platform;
 mod session;
 mod snapshot;
 mod types;
 
+pub use platform::{
+    LockScreenState, LockStateFlag, MprisController, NoopMprisController, PausedPlayer,
+};
 pub use types::{
     AsrEngineStatus, AsrLoaderFn, ClockFn, DraftCapabilities, NoopUiSink, RuntimeDeps, UiCommand,
     UiSink, UiSnapshot, default_monotonic_clock,
 };
 
-use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
-use crate::lock_screen::{LockScreenState, LockStateFlag};
-use crate::mpris::{MprisController, NoopMprisController};
 use miaotype_asr::AsrEngine;
 use miaotype_audio::AudioCapture;
 use miaotype_core::{
@@ -32,7 +34,7 @@ use miaotype_ipc::{IpcRequest, IpcResponse};
 
 use delivery::evaluate_draft_paste_permission;
 use snapshot::{apply_notice_actions, build_polish_provider, build_ui_snapshot_inner};
-use types::{ACCEPT_POLL_MS, DELAYED_PASTE_FOCUS_MS, NOTICE_DURATION_MS, RuntimeInner};
+use types::{DELAYED_PASTE_FOCUS_MS, NOTICE_DURATION_MS, RuntimeInner};
 
 #[derive(Clone)]
 pub struct DaemonRuntime {
@@ -46,6 +48,7 @@ pub struct DaemonRuntime {
     ui_sink: Arc<dyn UiSink>,
     clock: ClockFn,
     live_rms_bits: Arc<AtomicU32>,
+    snapshot_seq: Arc<AtomicU64>,
     open_settings_requested: Arc<AtomicBool>,
     lock_state: LockStateFlag,
 }
@@ -85,6 +88,7 @@ impl DaemonRuntime {
                 draft_custom_hint: None,
                 draft_is_quick_ask: false,
                 last_draft_edit_undo: None,
+                next_snapshot_seq: 0,
                 next_watch_id: 1,
                 post_paste_watch: None,
                 learn_suggestion: None,
@@ -100,6 +104,7 @@ impl DaemonRuntime {
             ui_sink: deps.ui_sink,
             clock: deps.clock,
             live_rms_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            snapshot_seq: Arc::new(AtomicU64::new(0)),
             open_settings_requested: Arc::new(AtomicBool::new(false)),
             lock_state: LockStateFlag::default(),
         }
@@ -127,7 +132,7 @@ impl DaemonRuntime {
             .unwrap_or_else(|_| AsrEngineStatus::LoadFailed("ASR 锁异常".to_owned()))
     }
 
-    fn current_asr_engine(&self) -> (Arc<dyn AsrEngine>, AsrEngineStatus) {
+    pub(crate) fn current_asr_engine(&self) -> (Arc<dyn AsrEngine>, AsrEngineStatus) {
         let g = self.asr_slot.read().unwrap();
         (Arc::clone(&g.0), g.1.clone())
     }
@@ -138,7 +143,7 @@ impl DaemonRuntime {
         self
     }
 
-    /// Share the lock-free tri-state session lock flag updated by the logind watcher.
+    /// Share the lock-free tri-state session lock flag updated by the host session monitor.
     pub fn lock_state_flag(&self) -> LockStateFlag {
         self.lock_state.clone()
     }
@@ -152,7 +157,23 @@ impl DaemonRuntime {
         });
     }
 
-    fn resume_mpris_async(&self) {
+    pub(crate) fn allocate_snapshot_seq(&self, inner: &mut RuntimeInner) -> u64 {
+        inner.next_snapshot_seq = inner.next_snapshot_seq.saturating_add(1);
+        let seq = inner.next_snapshot_seq;
+        self.snapshot_seq.store(seq, Ordering::Release);
+        seq
+    }
+
+    pub(crate) fn emit_snapshot(&self, sequenced: (u64, UiSnapshot)) {
+        self.ui_sink.send_sequenced(sequenced.0, sequenced.1);
+    }
+
+    /// Latest allocated snapshot sequence number (`0` before any snapshot is emitted).
+    pub fn snapshot_seq(&self) -> u64 {
+        self.snapshot_seq.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn resume_mpris_async(&self) {
         let players = {
             let mut inner = self.inner.lock().unwrap();
             std::mem::take(&mut inner.mpris_paused_players)
@@ -247,14 +268,14 @@ impl DaemonRuntime {
             }
             inner.paste_trigger_ready = paste_ready;
             let snap = if inner.expanded {
-                Some(self.build_ui_snapshot(&inner, now, self.current_rms()))
+                Some(self.build_ui_snapshot(&mut inner, now, self.current_rms()))
             } else {
                 None
             };
             (should_reload, next_clone, snap)
         };
         if let Some(s) = snap {
-            self.ui_sink.send(s);
+            self.emit_snapshot(s);
         }
         if should_reload_asr
             && let (Some(loader), Some(cfg_for_asr)) = (self.asr_loader.clone(), next_for_asr)
@@ -279,12 +300,12 @@ impl DaemonRuntime {
     }
 
     /// Current monotonic timestamp in ms.
-    fn now_ms(&self) -> u64 {
+    pub(crate) fn now_ms(&self) -> u64 {
         (self.clock)()
     }
 
     /// Current live RMS energy in `[0.0, 1.0]`.
-    fn current_rms(&self) -> f32 {
+    pub(crate) fn current_rms(&self) -> f32 {
         f32::from_bits(self.live_rms_bits.load(Ordering::Acquire)).clamp(0.0, 1.0)
     }
 
@@ -352,7 +373,7 @@ impl DaemonRuntime {
         }
     }
 
-    /// Handle a user action originated from the GTK4 UI or a test harness.
+    /// Handle a user action originated from a UI surface or test harness.
     pub fn handle_ui_command(&self, cmd: UiCommand) {
         match cmd {
             UiCommand::StopRecording => {
@@ -375,9 +396,9 @@ impl DaemonRuntime {
                         "已收起草稿 · 切回目标后按 miaotype paste".to_owned(),
                         now.saturating_add(NOTICE_DURATION_MS),
                     ));
-                    self.build_ui_snapshot(&inner, now, self.current_rms())
+                    self.build_ui_snapshot(&mut inner, now, self.current_rms())
                 };
-                self.ui_sink.send(snap);
+                self.emit_snapshot(snap);
             }
             UiCommand::RequestDelayedPaste => {
                 let now = self.now_ms();
@@ -392,7 +413,11 @@ impl DaemonRuntime {
                     {
                         inner.draft_custom_hint = Some(reason.to_owned());
                         inner.expanded = true;
-                        Some(Err(reason))
+                        Some(Err(self.build_ui_snapshot(
+                            &mut inner,
+                            now,
+                            self.current_rms(),
+                        )))
                     } else {
                         let _ = inner.state_machine.handle(Event::DraftSetEditing {
                             now_ms: now,
@@ -400,25 +425,21 @@ impl DaemonRuntime {
                         });
                         inner.expanded = false;
                         inner.transient_notice = None;
-                        Some(Ok(()))
+                        Some(Ok(self.allocate_snapshot_seq(&mut inner)))
                     }
                 };
-                match decision {
+                let hide_seq = match decision {
                     None => return,
-                    Some(Err(_)) => {
+                    Some(Err(snap)) => {
                         // Never hide the draft bar when explicit paste is not permitted;
                         // refresh inline feedback so the user can copy with Ctrl+C.
-                        let snap = {
-                            let inner = self.inner.lock().unwrap();
-                            self.build_ui_snapshot(&inner, now, self.current_rms())
-                        };
-                        self.ui_sink.send(snap);
+                        self.emit_snapshot(snap);
                         return;
                     }
-                    Some(Ok(())) => {}
-                }
+                    Some(Ok(seq)) => seq,
+                };
                 // Hide the draft bar immediately so the compositor returns focus to the target window.
-                self.ui_sink.send(UiSnapshot::Hidden);
+                self.emit_snapshot((hide_seq, UiSnapshot::Hidden));
                 let rt = self.clone();
                 thread::spawn(move || {
                     thread::sleep(Duration::from_millis(DELAYED_PASTE_FOCUS_MS));
@@ -436,9 +457,9 @@ impl DaemonRuntime {
                         .state_machine
                         .handle(Event::DraftToggleView { now_ms: now });
                     apply_notice_actions(&mut inner, &actions, now);
-                    self.build_ui_snapshot(&inner, now, self.current_rms())
+                    self.build_ui_snapshot(&mut inner, now, self.current_rms())
                 };
-                self.ui_sink.send(snap);
+                self.emit_snapshot(snap);
             }
             UiCommand::SetEditing(editing) => {
                 let now = self.now_ms();
@@ -449,9 +470,9 @@ impl DaemonRuntime {
                         editing,
                     });
                     apply_notice_actions(&mut inner, &actions, now);
-                    self.build_ui_snapshot(&inner, now, self.current_rms())
+                    self.build_ui_snapshot(&mut inner, now, self.current_rms())
                 };
-                self.ui_sink.send(snap);
+                self.emit_snapshot(snap);
             }
             UiCommand::UpdateText(text) => {
                 let now = self.now_ms();
@@ -461,9 +482,9 @@ impl DaemonRuntime {
                         .state_machine
                         .handle(Event::DraftUpdateText { now_ms: now, text });
                     apply_notice_actions(&mut inner, &actions, now);
-                    self.build_ui_snapshot(&inner, now, self.current_rms())
+                    self.build_ui_snapshot(&mut inner, now, self.current_rms())
                 };
-                self.ui_sink.send(snap);
+                self.emit_snapshot(snap);
             }
             UiCommand::CopySelection => {
                 let now = self.now_ms();
@@ -473,9 +494,9 @@ impl DaemonRuntime {
                         .state_machine
                         .handle(Event::DraftCopySelection { now_ms: now });
                     apply_notice_actions(&mut inner, &actions, now);
-                    self.build_ui_snapshot(&inner, now, self.current_rms())
+                    self.build_ui_snapshot(&mut inner, now, self.current_rms())
                 };
-                self.ui_sink.send(snap);
+                self.emit_snapshot(snap);
             }
             UiCommand::CopyFull => self.trigger_copy_full(),
             UiCommand::LearnAlias { from, to } => self.trigger_learn_alias(&from, &to),
@@ -484,9 +505,9 @@ impl DaemonRuntime {
                 let snap = {
                     let mut inner = self.inner.lock().unwrap();
                     inner.learn_suggestion = None;
-                    self.build_ui_snapshot(&inner, now, self.current_rms())
+                    self.build_ui_snapshot(&mut inner, now, self.current_rms())
                 };
-                self.ui_sink.send(snap);
+                self.emit_snapshot(snap);
             }
             UiCommand::ToggleDraftVoiceEdit => {
                 let _ = self.trigger_draft_voice_edit();
@@ -500,88 +521,42 @@ impl DaemonRuntime {
 
     /// Stop active capture, clear in-memory drafts, and hide the UI.
     pub fn shutdown(&self) {
-        let handle = {
+        let (handle, hide_seq) = {
             let mut inner = self.inner.lock().unwrap();
             let _ = inner.state_machine.handle(Event::SensitiveOrLock {
                 now_ms: self.now_ms(),
             });
-            inner.clear_all_ephemeral()
+            let handle = inner.clear_all_ephemeral();
+            let seq = self.allocate_snapshot_seq(&mut inner);
+            (handle, seq)
         };
         drop(handle);
         self.resume_mpris_async();
         self.live_rms_bits
             .store(0.0f32.to_bits(), Ordering::Release);
-        self.ui_sink.send(UiSnapshot::Hidden);
-    }
-
-    /// Serve newline-delimited JSON IPC requests on a local Unix socket until `stop_flag` is set.
-    pub fn serve_unix_socket(
-        &self,
-        socket_path: &Path,
-        stop_flag: Arc<AtomicBool>,
-    ) -> io::Result<()> {
-        if let Some(parent) = socket_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let _ = std::fs::remove_file(socket_path);
-
-        let listener = UnixListener::bind(socket_path)?;
-        listener.set_nonblocking(true)?;
-
-        while !stop_flag.load(Ordering::Acquire) {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = self.handle_client_stream(stream);
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(ACCEPT_POLL_MS));
-                }
-                Err(_) if stop_flag.load(Ordering::Acquire) => break,
-                Err(err) => {
-                    let _ = std::fs::remove_file(socket_path);
-                    return Err(err);
-                }
-            }
-        }
-
-        let _ = std::fs::remove_file(socket_path);
-        Ok(())
+        self.emit_snapshot((hide_seq, UiSnapshot::Hidden));
     }
 
     /// Emit the current [`UiSnapshot`] to the configured [`UiSink`] (used on startup/demo).
     pub fn emit_current_snapshot(&self) {
         let now = self.now_ms();
         let snap = {
-            let inner = self.inner.lock().unwrap();
-            self.build_ui_snapshot(&inner, now, self.current_rms())
+            let mut inner = self.inner.lock().unwrap();
+            self.build_ui_snapshot(&mut inner, now, self.current_rms())
         };
-        self.ui_sink.send(snap);
+        self.emit_snapshot(snap);
     }
 
-    fn handle_client_stream(&self, stream: UnixStream) -> io::Result<()> {
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-
-        let mut reader = BufReader::new(&stream);
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            return Ok(());
-        }
-        let response = match serde_json::from_str::<IpcRequest>(line.trim_end()) {
-            Ok(req) => self.handle_ipc(req),
-            Err(err) => IpcResponse::error(format!("invalid ipc request: {err}")),
-        };
-        let mut payload = serde_json::to_vec(&response)?;
-        payload.push(b'\n');
-        let mut writer = &stream;
-        writer.write_all(&payload)?;
-        writer.flush()
-    }
-
-    fn build_ui_snapshot(&self, inner: &RuntimeInner, now_ms: u64, live_rms: f32) -> UiSnapshot {
-        build_ui_snapshot_inner(inner, &self.lock_state, now_ms, live_rms)
+    /// Build a UI snapshot AND allocate its monotonic sequence number under the `inner` lock,
+    /// guaranteeing snapshot sequence strictly matches state-transition order.
+    pub(crate) fn build_ui_snapshot(
+        &self,
+        inner: &mut RuntimeInner,
+        now_ms: u64,
+        live_rms: f32,
+    ) -> (u64, UiSnapshot) {
+        let seq = self.allocate_snapshot_seq(inner);
+        let snap = build_ui_snapshot_inner(inner, &self.lock_state, now_ms, live_rms);
+        (seq, snap)
     }
 }

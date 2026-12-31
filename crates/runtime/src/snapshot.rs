@@ -2,16 +2,15 @@
 
 use std::sync::Arc;
 
-use crate::lock_screen::LockStateFlag;
+use crate::delivery::evaluate_draft_capabilities;
+use crate::platform::{LockScreenState, LockStateFlag};
+use crate::types::{NOTICE_DURATION_MS, RuntimeInner, UiSnapshot};
 use miaotype_core::{
     Action, BlockedReason, Config, Notice, OpenAiCompatibleProvider, PolishProvider, SessionError,
     SessionPhase, extract_learned_alias,
 };
 
-use super::delivery::evaluate_draft_capabilities;
-use super::types::{NOTICE_DURATION_MS, RuntimeInner, UiSnapshot};
-
-pub(super) fn build_polish_provider(config: &Config) -> Option<Arc<dyn PolishProvider>> {
+pub(crate) fn build_polish_provider(config: &Config) -> Option<Arc<dyn PolishProvider>> {
     let pc = config.polish.as_ref()?;
     if !pc.enabled {
         return None;
@@ -21,7 +20,7 @@ pub(super) fn build_polish_provider(config: &Config) -> Option<Arc<dyn PolishPro
         .map(|p| Arc::new(p) as Arc<dyn PolishProvider>)
 }
 
-pub(super) fn apply_notice_actions(inner: &mut RuntimeInner, actions: &[Action], now_ms: u64) {
+pub(crate) fn apply_notice_actions(inner: &mut RuntimeInner, actions: &[Action], now_ms: u64) {
     for action in actions {
         let Action::Notify(notice) = action else {
             continue;
@@ -56,7 +55,7 @@ pub(super) fn apply_notice_actions(inner: &mut RuntimeInner, actions: &[Action],
     }
 }
 
-pub(super) fn build_ui_snapshot_inner(
+pub(crate) fn build_ui_snapshot_inner(
     inner: &RuntimeInner,
     lock_state: &LockStateFlag,
     now_ms: u64,
@@ -74,8 +73,7 @@ pub(super) fn build_ui_snapshot_inner(
             .iter()
             .map(|f| f.summary().to_owned())
             .collect();
-        let pending_hint = if lock_state.load() == crate::lock_screen::LockScreenState::Unavailable
-        {
+        let pending_hint = if lock_state.load() == LockScreenState::Unavailable {
             Some("锁屏监听不可用 · 请手动复制".to_owned())
         } else if inner.start_window.is_some_and(|w| {
             w.class == miaotype_delivery::WindowClass::MultiSurface

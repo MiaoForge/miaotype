@@ -6,7 +6,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use miaotype_app::runtime::{DaemonRuntime, RuntimeDeps, UiCommand, UiSink, UiSnapshot};
+use miaotype_app::runtime::{
+    DaemonRuntime, RuntimeDeps, UiCommand, UiSink, UiSnapshot, serve_unix_socket,
+};
 use miaotype_asr::FakeAsrEngine;
 use miaotype_audio::FakeAudioCapture;
 use miaotype_core::{Config, FakePolishProvider, SessionPhase};
@@ -110,7 +112,7 @@ fn full_pending_draft_flow_over_unix_socket_with_edit_selection_and_full_copy() 
     let srv_rt = rt.clone();
     let srv_sock = sock.clone();
     let srv_stop = Arc::clone(&stop);
-    let srv = thread::spawn(move || srv_rt.serve_unix_socket(&srv_sock, srv_stop).unwrap());
+    let srv = thread::spawn(move || serve_unix_socket(&srv_rt, &srv_sock, srv_stop).unwrap());
 
     // Wait for socket creation.
     for _ in 0..40 {

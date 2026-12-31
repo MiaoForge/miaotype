@@ -474,6 +474,8 @@ impl SystemAudioCapture {
         let cb_graceful = Arc::clone(&graceful_stop);
         let stop_cb: StopCallback = Box::new(move |drain| {
             cb_graceful.store(true, Ordering::Release);
+            #[cfg(not(unix))]
+            let _ = drain;
 
             // Interrupt immediately so the recorder can flush its last PCM block.
             // Cancellation bypasses the grace period and discards queued data.

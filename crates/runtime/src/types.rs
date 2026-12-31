@@ -5,19 +5,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::mpris::PausedPlayer;
+use crate::platform::PausedPlayer;
 use miaotype_asr::AsrEngine;
 use miaotype_audio::{AudioCapture, CaptureHandle};
 use miaotype_core::{Config, Draft, PolishProvider, SessionId, SessionStateMachine, UsageStats};
 use miaotype_delivery::{DeliveryBackend, WindowRef};
 
-pub(super) const NOTICE_DURATION_MS: u64 = 2_200;
-pub(super) const DISPATCHED_CAPSULE_DURATION_MS: u64 = 4_000;
-pub(super) const POST_PASTE_WATCH_MS: u64 = 10_000;
-pub(super) const LEARN_SUGGESTION_DURATION_MS: u64 = 6_000;
-pub(super) const PREPARING_TIMEOUT_MS: u64 = 5_000;
-pub(super) const DELAYED_PASTE_FOCUS_MS: u64 = 90;
-pub(super) const ACCEPT_POLL_MS: u64 = 50;
+pub(crate) const NOTICE_DURATION_MS: u64 = 2_200;
+pub(crate) const DISPATCHED_CAPSULE_DURATION_MS: u64 = 4_000;
+pub(crate) const POST_PASTE_WATCH_MS: u64 = 10_000;
+pub(crate) const LEARN_SUGGESTION_DURATION_MS: u64 = 6_000;
+pub(crate) const PREPARING_TIMEOUT_MS: u64 = 5_000;
+pub(crate) const DELAYED_PASTE_FOCUS_MS: u64 = 90;
 
 /// Explicit permissions and block reasons for an expanded draft bar (replaces overloading
 /// `delivery_attempts` to infer UI button availability).
@@ -44,7 +43,7 @@ impl Default for DraftCapabilities {
     }
 }
 
-/// Typed view state pushed from [`DaemonRuntime`] to the UI layer.
+/// Typed view state pushed from [`crate::DaemonRuntime`] to the UI layer.
 #[derive(Clone, PartialEq)]
 pub enum UiSnapshot {
     Hidden,
@@ -150,9 +149,17 @@ impl fmt::Debug for UiSnapshot {
     }
 }
 
-/// Sink receiving typed UI snapshots from the runtime (GTK4 bridge or headless test collector).
+/// Sink receiving typed UI snapshots from the runtime (GTK4 bridge, future WebView bridge, or test collector).
 pub trait UiSink: Send + Sync {
     fn send(&self, snapshot: UiSnapshot);
+
+    /// Receive a snapshot tagged with a monotonically increasing sequence number.
+    ///
+    /// Existing sinks only need to implement [`Self::send`]; multi-surface clients can
+    /// override this to drop stale or out-of-order updates.
+    fn send_sequenced(&self, _seq: u64, snapshot: UiSnapshot) {
+        self.send(snapshot);
+    }
 }
 
 /// No-op UI sink for pure headless daemon runs.
@@ -163,7 +170,7 @@ impl UiSink for NoopUiSink {
     fn send(&self, _snapshot: UiSnapshot) {}
 }
 
-/// User actions sent from the UI back into [`DaemonRuntime`].
+/// User actions sent from the UI back into [`crate::DaemonRuntime`].
 #[derive(Clone, PartialEq, Eq)]
 pub enum UiCommand {
     StopRecording,
@@ -192,23 +199,23 @@ pub enum UiCommand {
 }
 
 #[derive(Clone)]
-pub(super) struct SavedBaseDraft {
-    pub(super) draft: Draft,
-    pub(super) start_window: Option<WindowRef>,
-    pub(super) custom_hint: Option<String>,
-    pub(super) is_quick_ask: bool,
-    pub(super) initial_candidate: Option<String>,
+pub(crate) struct SavedBaseDraft {
+    pub(crate) draft: Draft,
+    pub(crate) start_window: Option<WindowRef>,
+    pub(crate) custom_hint: Option<String>,
+    pub(crate) is_quick_ask: bool,
+    pub(crate) initial_candidate: Option<String>,
 }
 
 #[derive(Clone)]
-pub(super) enum CommandContext {
+pub(crate) enum CommandContext {
     Selection { selected_text: String },
     QuickAsk,
     DraftEdit(SavedBaseDraft),
 }
 
 impl CommandContext {
-    pub(super) fn mode_label(&self) -> &'static str {
+    pub(crate) fn mode_label(&self) -> &'static str {
         match self {
             Self::Selection { .. } => "划词指令",
             Self::QuickAsk => "本地快问",
@@ -259,12 +266,12 @@ impl AsrEngineStatus {
 /// Factory function invoked when ASR-related config changes (e.g. after first model download).
 pub type AsrLoaderFn = Arc<dyn Fn(&Config) -> (Arc<dyn AsrEngine>, AsrEngineStatus) + Send + Sync>;
 
-pub(super) struct PostPasteWatch {
-    pub(super) watch_id: u64,
-    pub(super) pasted_text: String,
-    pub(super) baseline_clipboard: Option<String>,
-    pub(super) expires_at_ms: u64,
-    pub(super) tick_counter: u8,
+pub(crate) struct PostPasteWatch {
+    pub(crate) watch_id: u64,
+    pub(crate) pasted_text: String,
+    pub(crate) baseline_clipboard: Option<String>,
+    pub(crate) expires_at_ms: u64,
+    pub(crate) tick_counter: u8,
 }
 
 /// Monotonic millisecond clock seam for deterministic tests.
@@ -275,7 +282,7 @@ pub fn default_monotonic_clock() -> ClockFn {
     Arc::new(move || origin.elapsed().as_millis() as u64)
 }
 
-/// Dependencies bundled to construct a [`DaemonRuntime`].
+/// Dependencies bundled to construct a [`crate::DaemonRuntime`].
 pub struct RuntimeDeps {
     pub config: Config,
     pub config_path: Option<PathBuf>,
@@ -288,39 +295,40 @@ pub struct RuntimeDeps {
     pub clock: ClockFn,
 }
 
-pub(super) struct RuntimeInner {
-    pub(super) config: Config,
-    pub(super) config_path: Option<PathBuf>,
-    pub(super) stats_path: Option<PathBuf>,
-    pub(super) stats: UsageStats,
-    pub(super) polish: Option<Arc<dyn PolishProvider>>,
-    pub(super) state_machine: SessionStateMachine,
-    pub(super) active_capture: Option<(SessionId, CaptureHandle)>,
-    pub(super) active_command: Option<(SessionId, CommandContext)>,
-    pub(super) mpris_paused_players: Vec<PausedPlayer>,
-    pub(super) preparing_started_at: Option<(SessionId, u64)>,
-    pub(super) start_window: Option<WindowRef>,
+pub(crate) struct RuntimeInner {
+    pub(crate) config: Config,
+    pub(crate) config_path: Option<PathBuf>,
+    pub(crate) stats_path: Option<PathBuf>,
+    pub(crate) stats: UsageStats,
+    pub(crate) polish: Option<Arc<dyn PolishProvider>>,
+    pub(crate) state_machine: SessionStateMachine,
+    pub(crate) active_capture: Option<(SessionId, CaptureHandle)>,
+    pub(crate) active_command: Option<(SessionId, CommandContext)>,
+    pub(crate) mpris_paused_players: Vec<PausedPlayer>,
+    pub(crate) preparing_started_at: Option<(SessionId, u64)>,
+    pub(crate) start_window: Option<WindowRef>,
     /// Privacy-safe fingerprint of the clipboard when recording started (`None` = unreadable).
-    pub(super) start_clipboard_fp: Option<Option<u64>>,
+    pub(crate) start_clipboard_fp: Option<Option<u64>>,
     /// Cached desktop paste trigger availability (`wl-copy` + `wl-paste` + `hyprctl`/`wtype`).
-    pub(super) paste_trigger_ready: bool,
-    pub(super) expanded: bool,
-    pub(super) draft_initial_candidate: Option<String>,
-    pub(super) draft_custom_hint: Option<String>,
-    pub(super) draft_is_quick_ask: bool,
+    pub(crate) paste_trigger_ready: bool,
+    pub(crate) expanded: bool,
+    pub(crate) draft_initial_candidate: Option<String>,
+    pub(crate) draft_custom_hint: Option<String>,
+    pub(crate) draft_is_quick_ask: bool,
     /// Most recent pre-edit draft snapshot allowing one-click undo of a follow-up voice edit.
-    pub(super) last_draft_edit_undo: Option<SavedBaseDraft>,
-    pub(super) next_watch_id: u64,
-    pub(super) post_paste_watch: Option<PostPasteWatch>,
-    pub(super) learn_suggestion: Option<(String, String, u64)>,
-    pub(super) transient_notice: Option<(String, u64)>,
+    pub(crate) last_draft_edit_undo: Option<SavedBaseDraft>,
+    pub(crate) next_snapshot_seq: u64,
+    pub(crate) next_watch_id: u64,
+    pub(crate) post_paste_watch: Option<PostPasteWatch>,
+    pub(crate) learn_suggestion: Option<(String, String, u64)>,
+    pub(crate) transient_notice: Option<(String, u64)>,
     /// Auto-hide deadline for the green `CapsuleDispatched` pill (shorter than 60s `recent_draft` TTL).
-    pub(super) dispatched_capsule_until_ms: Option<u64>,
+    pub(crate) dispatched_capsule_until_ms: Option<u64>,
 }
 
 impl RuntimeInner {
     /// Centralized reset of active session capture/command/window metadata.
-    pub(super) fn clear_session_context(&mut self) -> Option<CaptureHandle> {
+    pub(crate) fn clear_session_context(&mut self) -> Option<CaptureHandle> {
         let handle = self.active_capture.take().map(|(_, h)| h);
         self.active_command = None;
         self.preparing_started_at = None;
@@ -330,7 +338,7 @@ impl RuntimeInner {
     }
 
     /// Centralized reset of draft presentation state (expansion, hints, quick-ask, undo, pill TTL).
-    pub(super) fn clear_draft_presentation(&mut self) {
+    pub(crate) fn clear_draft_presentation(&mut self) {
         self.expanded = false;
         self.draft_initial_candidate = None;
         self.draft_custom_hint = None;
@@ -340,7 +348,7 @@ impl RuntimeInner {
     }
 
     /// Centralized reset invoked on lock-screen / shutdown / hard memory clear.
-    pub(super) fn clear_all_ephemeral(&mut self) -> Option<CaptureHandle> {
+    pub(crate) fn clear_all_ephemeral(&mut self) -> Option<CaptureHandle> {
         let handle = self.clear_session_context();
         self.clear_draft_presentation();
         self.post_paste_watch = None;

@@ -3,9 +3,14 @@
 //! Responses strictly omit transcript text, clipboard contents, credentials, and
 //! window titles.
 
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::time::Duration;
 
 use miaotype_core::{Notice, SessionPhase, StatusSnapshot};
@@ -189,6 +194,7 @@ pub fn default_socket_path() -> PathBuf {
 }
 
 /// Send a single newline-delimited JSON request over a local Unix socket.
+#[cfg(unix)]
 pub fn send_request(socket_path: &Path, request: IpcRequest) -> Result<IpcResponse, IpcError> {
     send_request_with_timeout(
         socket_path,
@@ -197,6 +203,7 @@ pub fn send_request(socket_path: &Path, request: IpcRequest) -> Result<IpcRespon
     )
 }
 
+#[cfg(unix)]
 pub fn send_request_with_timeout(
     socket_path: &Path,
     request: IpcRequest,
@@ -230,9 +237,12 @@ pub fn send_request_with_timeout(
 mod tests {
     use super::*;
     use miaotype_core::{SessionId, SessionPhase};
+    #[cfg(unix)]
     use std::os::unix::net::UnixListener;
+    #[cfg(unix)]
     use std::thread;
 
+    #[cfg(unix)]
     #[test]
     fn roundtrips_request_and_response_over_unix_socket() {
         let dir = std::env::temp_dir().join(format!("miaotype-ipc-test-{}", std::process::id()));
@@ -275,6 +285,7 @@ mod tests {
         let _ = std::fs::remove_dir(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn missing_socket_reports_offline() {
         let missing = Path::new("/tmp/miaotype-definitely-missing-socket-9999.sock");

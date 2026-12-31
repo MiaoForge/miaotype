@@ -7,10 +7,11 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+pub use miaotype_runtime::{LockScreenState, LockStateFlag};
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::Type as MessageType;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
@@ -22,73 +23,6 @@ const LOGIN1_MANAGER_IFACE: &str = "org.freedesktop.login1.Manager";
 const LOGIN1_SESSION_IFACE: &str = "org.freedesktop.login1.Session";
 const DBUS_PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(3);
-
-/// Discrete session lock state tracked by [`LockStateFlag`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum LockScreenState {
-    /// Confirmed unlocked by `logind` (or default in offline tests without a watcher).
-    Unlocked = 0,
-    /// Confirmed locked or suspending by `logind`.
-    Locked = 1,
-    /// `logind` initial query failed, match registration failed, or D-Bus disconnected;
-    /// fail-closed until reconnect successfully re-verifies `LockedHint`.
-    Unknown = 2,
-    /// System D-Bus / `org.freedesktop.login1` is not available on this host at startup.
-    Unavailable = 3,
-}
-
-impl LockScreenState {
-    fn from_u8(v: u8) -> Self {
-        match v {
-            0 => Self::Unlocked,
-            1 => Self::Locked,
-            2 => Self::Unknown,
-            _ => Self::Unavailable,
-        }
-    }
-
-    /// Return `true` when recording and automatic delivery MUST be blocked (fail-closed).
-    pub fn is_blocking(self) -> bool {
-        matches!(self, Self::Locked | Self::Unknown)
-    }
-}
-
-/// Thread-safe atomic handle for [`LockScreenState`].
-#[derive(Clone, Debug)]
-pub struct LockStateFlag {
-    raw: Arc<AtomicU8>,
-}
-
-impl Default for LockStateFlag {
-    fn default() -> Self {
-        Self::new(LockScreenState::Unlocked)
-    }
-}
-
-impl LockStateFlag {
-    pub fn new(initial: LockScreenState) -> Self {
-        Self {
-            raw: Arc::new(AtomicU8::new(initial as u8)),
-        }
-    }
-
-    pub fn load(&self) -> LockScreenState {
-        LockScreenState::from_u8(self.raw.load(Ordering::Acquire))
-    }
-
-    pub fn store(&self, state: LockScreenState) {
-        self.raw.store(state as u8, Ordering::Release);
-    }
-
-    pub fn swap(&self, state: LockScreenState) -> LockScreenState {
-        LockScreenState::from_u8(self.raw.swap(state as u8, Ordering::AcqRel))
-    }
-
-    pub fn is_blocking(&self) -> bool {
-        self.load().is_blocking()
-    }
-}
 
 /// Outcome of a single `logind` watch attempt (also used by unit tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

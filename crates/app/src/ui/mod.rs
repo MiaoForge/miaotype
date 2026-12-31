@@ -35,13 +35,13 @@ use capsule::{
 use css::load_css;
 use draft_bar::{build_expanded_draft_bar, update_expanded_draft_bar};
 
-/// Thread-safe [`UiSink`] forwarding snapshots into a channel polled by the GTK main loop.
+/// Thread-safe [`UiSink`] forwarding sequenced snapshots into a channel polled by the GTK main loop.
 pub struct ChannelUiSink {
-    tx: mpsc::Sender<UiSnapshot>,
+    tx: mpsc::Sender<(u64, UiSnapshot)>,
 }
 
 impl ChannelUiSink {
-    pub fn pair() -> (Self, mpsc::Receiver<UiSnapshot>) {
+    pub fn pair() -> (Self, mpsc::Receiver<(u64, UiSnapshot)>) {
         let (tx, rx) = mpsc::channel();
         (Self { tx }, rx)
     }
@@ -49,8 +49,30 @@ impl ChannelUiSink {
 
 impl UiSink for ChannelUiSink {
     fn send(&self, snapshot: UiSnapshot) {
-        let _ = self.tx.send(snapshot);
+        let _ = self.tx.send((0, snapshot));
     }
+
+    fn send_sequenced(&self, seq: u64, snapshot: UiSnapshot) {
+        let _ = self.tx.send((seq, snapshot));
+    }
+}
+
+/// Filter a batch of incoming `(seq, UiSnapshot)` updates, returning only the newest
+/// snapshot strictly advancing `last_seq` (unsequenced `seq == 0` entries always pass).
+fn select_latest_sequenced(
+    last_seq: &mut u64,
+    incoming: impl IntoIterator<Item = (u64, UiSnapshot)>,
+) -> Option<UiSnapshot> {
+    let mut latest = None;
+    for (seq, snap) in incoming {
+        if seq == 0 {
+            latest = Some(snap);
+        } else if seq > *last_seq {
+            *last_seq = seq;
+            latest = Some(snap);
+        }
+    }
+    latest
 }
 
 /// Callback invoked by GTK4 UI widgets to dispatch [`UiCommand`]s to the runtime.
@@ -162,7 +184,7 @@ pub fn run_settings_demo(
 /// Start the embedded GTK4 main loop, polling `rx` for snapshots and forwarding UI events.
 #[allow(clippy::too_many_arguments)]
 pub fn run_gtk_loop<F, T>(
-    rx: mpsc::Receiver<UiSnapshot>,
+    rx: mpsc::Receiver<(u64, UiSnapshot)>,
     initial_snapshot: Option<UiSnapshot>,
     stop_flag: Arc<AtomicBool>,
     live_rms: Arc<AtomicU32>,
@@ -354,6 +376,7 @@ pub fn run_gtk_loop<F, T>(
             let rms_atomic = Arc::clone(&live_rms);
             let settings_flag = Arc::clone(&open_settings_flag);
             let settings_win = settings_window.clone();
+            let last_seq = Cell::new(0u64);
             glib::timeout_add_local(Duration::from_millis(50), move || {
                 if settings_flag.swap(false, Ordering::AcqRel)
                     && let Some(sw) = settings_win.as_ref()
@@ -362,11 +385,13 @@ pub fn run_gtk_loop<F, T>(
                     sw.present();
                 }
 
-                let mut latest = None;
-                while let Ok(snap) = rx.try_recv() {
-                    latest = Some(snap);
+                let mut seq = last_seq.get();
+                let mut drained = Vec::new();
+                while let Ok(item) = rx.try_recv() {
+                    drained.push(item);
                 }
-                if let Some(snap) = latest {
+                if let Some(snap) = select_latest_sequenced(&mut seq, drained) {
+                    last_seq.set(seq);
                     apply_poll(snap);
                 }
 
@@ -789,5 +814,35 @@ mod tests {
         assert_eq!(clamp_cursor_selection_offsets(12, 4, 20), (12, 4));
         assert_eq!(clamp_cursor_selection_offsets(-5, 99, 10), (0, 10));
         assert_eq!(clamp_cursor_selection_offsets(5, 5, 0), (0, 0));
+    }
+
+    #[test]
+    fn select_latest_sequenced_drops_stale_snapshots() {
+        let mut last_seq = 0u64;
+        let first = select_latest_sequenced(
+            &mut last_seq,
+            [
+                (2, UiSnapshot::CapsuleProcessing),
+                (1, UiSnapshot::Hidden),
+                (
+                    2,
+                    UiSnapshot::CapsuleNotice {
+                        text: "dup".to_owned(),
+                    },
+                ),
+            ],
+        );
+        assert_eq!(last_seq, 2);
+        assert_eq!(first, Some(UiSnapshot::CapsuleProcessing));
+
+        // Late older snapshot arriving in the next poll batch must be dropped.
+        let stale = select_latest_sequenced(&mut last_seq, [(1, UiSnapshot::Hidden)]);
+        assert_eq!(last_seq, 2);
+        assert!(stale.is_none());
+
+        // Newer snapshot advances last_seq and passes through.
+        let newer = select_latest_sequenced(&mut last_seq, [(3, UiSnapshot::Hidden)]);
+        assert_eq!(last_seq, 3);
+        assert_eq!(newer, Some(UiSnapshot::Hidden));
     }
 }

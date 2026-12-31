@@ -27,7 +27,7 @@
 | 目标边界 | 负责 | 从哪里开始 |
 | --- | --- | --- |
 | core | 会话状态机、词表、整理、风险、交付规则 | 保留现有纯逻辑，平台路径与服务控制移到外层 |
-| runtime | 串行处理命令、时钟和异步结果，拥有取消、草稿、投递次数及清理权 | 从 [app/runtime](../crates/app/src/runtime/mod.rs) 提取，移除 GTK、MPRIS 类型与 Linux 具体依赖，检查传递依赖 |
+| runtime | 串行处理命令、时钟和异步结果，拥有取消、草稿、投递次数及清理权 | 已提取至 [miaotype-runtime](../crates/runtime/src/lib.rs)，无 GTK、MPRIS 具体类型与 Linux 专属依赖 |
 | 采集与推理 | 通过 AudioCapture、AsrEngine、PolishProvider 调用后端 | Linux 保留 PipeWire/Pulse，其他端试验 CPAL。统一首帧、音量、停止排空、取消和断流事件 |
 | 平台适配 | DeliveryBackend、焦点、锁屏、选区、热键、窗口、媒体、自启和凭据 | 分 Linux、Windows、macOS 模块，编译时隔离，运行时逐项探测。平台层只报告事实，决策集中在运行时 |
 | 桌面 UI | Tauri + React + TypeScript 共享设置与组件，原生宿主管理窗口 | 先迁设置。预热、复用悬浮窗，仅在焦点与性能过关后启用。Linux 可长期保留 GTK 浮窗，避免长期维护两套设置 |
@@ -35,7 +35,7 @@
 
 ### 状态和数据流
 
-1. 入口提交类型化命令，运行时分配会话 ID，记录短期目标引用、剪贴板变化标记与权限状态。UI 通过 [UiSnapshot、UiCommand 和 DraftCapabilities](../crates/app/src/runtime/types.rs) 对应的类型绑定交互。快照带递增序号，旧会话和过期序号一律忽略。
+1. 入口提交类型化命令，运行时分配会话 ID，记录短期目标引用、剪贴板变化标记与权限状态。UI 通过 [UiSnapshot、UiCommand 和 DraftCapabilities](../crates/runtime/src/types.rs) 对应的类型绑定交互。快照带递增序号，旧会话和过期序号一律忽略。
 2. 采集首帧后更新录音状态。音量可合并至约每秒 20 次，结束、取消和锁屏事件不能丢。正常停止等尾帧并有界释放设备，取消作废任务，设备意外断流不自动投递残句。
 3. 识别原文独立保留。词表、可选整理和风险检查后按[投递规则](desktop-features-zh.md)分流。自动请求先在运行时占用唯一机会，再调用系统。收到 Dispatched 或 Unknown 后禁止自动补发。只有可核实的插入证据才能标记 Confirmed。
 4. 编辑时以草稿修订号拒绝迟到的追说结果。手动粘贴先收起、等焦点归还并复核，超时保留可取稿。固定延时不能证明焦点已恢复。锁屏或取消优先使未完成任务失效，清理对应视图和内存。

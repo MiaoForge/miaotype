@@ -62,6 +62,17 @@ pub enum DeliveryError {
     ClipboardReadFailed { reason: String },
 }
 
+/// Result of a strictly read-only `PRIMARY` selection probe.
+///
+/// Distinguishes confirmed empty selection from read failures so offline quick-ask
+/// is never triggered accidentally when the selection cannot be inspected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrimarySelection {
+    Selected(String),
+    Empty,
+    Unavailable,
+}
+
 /// Abstract desktop delivery backend.
 pub trait DeliveryBackend: Send + Sync {
     fn probe_capabilities(&self) -> DeliveryCapabilities;
@@ -81,9 +92,11 @@ pub trait DeliveryBackend: Send + Sync {
         self.attempt_single_paste(text)
     }
     /// Read the current `PRIMARY` selection strictly read-only (never writes `PRIMARY`).
-    /// Returns `None` if empty, unavailable, non-UTF-8, or longer than 8000 characters.
-    fn read_primary_selection(&self) -> Option<String> {
-        None
+    ///
+    /// Returns [`PrimarySelection::Unavailable`] when the backend cannot confirm whether
+    /// a selection exists, when decoding fails, or when the selection exceeds 8000 chars.
+    fn read_primary_selection(&self) -> PrimarySelection {
+        PrimarySelection::Unavailable
     }
     /// Read plain-text clipboard content ONLY when clipboard MIME classification is
     /// `SafePlainText` (never touches image/file/binary clipboards).
@@ -794,22 +807,19 @@ impl DeliveryBackend for WaylandDeliveryBackend {
         execute_single_paste(self, text, self.pre_paste_delay, self.restore_delay, true)
     }
 
-    fn read_primary_selection(&self) -> Option<String> {
+    fn read_primary_selection(&self) -> PrimarySelection {
         if !command_in_path("wl-paste") {
-            return None;
+            return PrimarySelection::Unavailable;
         }
         // Strictly read-only: NEVER write to `PRIMARY`.
-        let out = Command::new("wl-paste")
+        let Ok(out) = Command::new("wl-paste")
             .args(["--primary", "--no-newline"])
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
             .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let text = String::from_utf8(out.stdout).ok()?;
-        filter_selection_text(text)
+        else {
+            return PrimarySelection::Unavailable;
+        };
+        classify_wl_paste_primary_output(out.status.success(), &out.stdout, &out.stderr)
     }
 
     fn read_plain_clipboard_text(&self) -> Option<String> {
@@ -829,12 +839,38 @@ impl DeliveryBackend for WaylandDeliveryBackend {
 
 const MAX_SELECTION_CHARS: usize = 8_000;
 
-fn filter_selection_text(text: String) -> Option<String> {
-    if text.trim().is_empty() || text.chars().count() > MAX_SELECTION_CHARS {
-        None
+fn filter_selection_text(text: String) -> PrimarySelection {
+    if text.trim().is_empty() {
+        PrimarySelection::Empty
+    } else if text.chars().count() > MAX_SELECTION_CHARS {
+        PrimarySelection::Unavailable
     } else {
-        Some(text)
+        PrimarySelection::Selected(text)
     }
+}
+
+/// Classify `wl-paste --primary --no-newline` output into [`PrimarySelection`].
+///
+/// Only explicit empty-selection stderr (matching [`is_wl_paste_empty_stderr`]) or
+/// blank UTF-8 stdout is reported as [`PrimarySelection::Empty`]; any other error,
+/// non-UTF-8 data, or oversized selection is [`PrimarySelection::Unavailable`].
+pub fn classify_wl_paste_primary_output(
+    exit_ok: bool,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> PrimarySelection {
+    if !exit_ok {
+        let stderr_text = String::from_utf8_lossy(stderr);
+        return if is_wl_paste_empty_stderr(&stderr_text) {
+            PrimarySelection::Empty
+        } else {
+            PrimarySelection::Unavailable
+        };
+    }
+    let Ok(text) = std::str::from_utf8(stdout) else {
+        return PrimarySelection::Unavailable;
+    };
+    filter_selection_text(text.to_owned())
 }
 
 /// Determine whether a `hyprctl eval` invocation succeeded cleanly.
@@ -911,7 +947,7 @@ struct FakeDeliveryState {
     active_window_json: Option<String>,
     mime_types: Result<String, DeliveryError>,
     clipboard_text: Option<String>,
-    primary_selection: Option<String>,
+    primary_selection: PrimarySelection,
     /// Optional newer text injected right after `trigger_ctrl_v` to simulate
     /// a user copying new text during processing/paste.
     concurrent_user_copy: Option<String>,
@@ -959,7 +995,7 @@ impl FakeDeliveryBackend {
                 ),
                 mime_types: Ok("text/plain;charset=utf-8\n".to_owned()),
                 clipboard_text: Some("original-clipboard".to_owned()),
-                primary_selection: None,
+                primary_selection: PrimarySelection::Empty,
                 concurrent_user_copy: None,
                 paste_trigger_result: Ok(()),
                 primary_touched: false,
@@ -982,7 +1018,14 @@ impl FakeDeliveryBackend {
     }
 
     pub fn set_primary_selection(&self, text: Option<&str>) {
-        self.inner.lock().unwrap().primary_selection = text.map(str::to_owned);
+        self.inner.lock().unwrap().primary_selection = match text {
+            Some(t) => PrimarySelection::Selected(t.to_owned()),
+            None => PrimarySelection::Empty,
+        };
+    }
+
+    pub fn set_primary_selection_state(&self, state: PrimarySelection) {
+        self.inner.lock().unwrap().primary_selection = state;
     }
 
     pub fn set_concurrent_user_copy(&self, text: Option<String>) {
@@ -1099,13 +1142,12 @@ impl DeliveryBackend for FakeDeliveryBackend {
         execute_single_paste(self, text, Duration::ZERO, Duration::ZERO, true)
     }
 
-    fn read_primary_selection(&self) -> Option<String> {
-        self.inner
-            .lock()
-            .unwrap()
-            .primary_selection
-            .clone()
-            .and_then(filter_selection_text)
+    fn read_primary_selection(&self) -> PrimarySelection {
+        match self.inner.lock().unwrap().primary_selection.clone() {
+            PrimarySelection::Selected(text) => filter_selection_text(text),
+            PrimarySelection::Empty => PrimarySelection::Empty,
+            PrimarySelection::Unavailable => PrimarySelection::Unavailable,
+        }
     }
 
     fn read_plain_clipboard_text(&self) -> Option<String> {
@@ -1378,5 +1420,34 @@ mod tests {
             DeliveryOutcome::NotSent(NotSentReason::ClipboardUncertain)
         );
         assert_eq!(backend.paste_count(), 0);
+    }
+
+    #[test]
+    fn primary_selection_distinguishes_selected_empty_and_unavailable() {
+        assert_eq!(
+            classify_wl_paste_primary_output(true, b"hello world", b""),
+            PrimarySelection::Selected("hello world".to_owned())
+        );
+        assert_eq!(
+            classify_wl_paste_primary_output(true, b"   \n", b""),
+            PrimarySelection::Empty
+        );
+        assert_eq!(
+            classify_wl_paste_primary_output(false, b"", b"Nothing is copied\n"),
+            PrimarySelection::Empty
+        );
+        assert_eq!(
+            classify_wl_paste_primary_output(false, b"", b"wl-paste: connection reset"),
+            PrimarySelection::Unavailable
+        );
+        assert_eq!(
+            classify_wl_paste_primary_output(true, &[0xff, 0xfe], b""),
+            PrimarySelection::Unavailable
+        );
+        let oversized = "a".repeat(MAX_SELECTION_CHARS + 1);
+        assert_eq!(
+            classify_wl_paste_primary_output(true, oversized.as_bytes(), b""),
+            PrimarySelection::Unavailable
+        );
     }
 }

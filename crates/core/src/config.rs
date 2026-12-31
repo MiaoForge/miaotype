@@ -867,18 +867,12 @@ fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
         .unwrap_or(0);
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
 
+    #[cfg(unix)]
     let target_mode = {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::metadata(path)
-                .map(|m| m.permissions().mode() & 0o600)
-                .unwrap_or(0o600)
-        }
-        #[cfg(not(unix))]
-        {
-            0u32
-        }
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o600)
+            .unwrap_or(0o600)
     };
 
     let write_res = (|| -> std::io::Result<()> {

@@ -18,7 +18,7 @@ use miaotype_app::portal::{
 };
 use miaotype_app::runtime::{
     AsrEngineStatus, DaemonRuntime, NoopUiSink, RuntimeDeps, UiCommand, UiSink,
-    default_monotonic_clock,
+    default_monotonic_clock, serve_unix_socket,
 };
 use miaotype_app::settings_ui::SettingsBackend;
 use miaotype_app::tray::spawn_tray;
@@ -311,7 +311,7 @@ fn main() -> ExitCode {
                 thread::sleep(Duration::from_millis(200));
             }
         });
-        let res = runtime.serve_unix_socket(&socket_path, Arc::clone(&stop_flag));
+        let res = serve_unix_socket(&runtime, &socket_path, Arc::clone(&stop_flag));
         stop_flag.store(true, Ordering::Release);
         let _ = ticker.join();
         runtime.shutdown();
@@ -371,7 +371,7 @@ fn main() -> ExitCode {
     let ipc_stop = Arc::clone(&stop_flag);
     let ipc_sock = socket_path.clone();
     let ipc_thread = thread::spawn(move || {
-        if let Err(err) = ipc_rt.serve_unix_socket(&ipc_sock, ipc_stop) {
+        if let Err(err) = serve_unix_socket(&ipc_rt, &ipc_sock, ipc_stop) {
             eprintln!("ipc server error: {err}");
         }
     });

@@ -16,14 +16,15 @@ use miaotype_core::{
 };
 use miaotype_ipc::IpcResponse;
 
-use super::DaemonRuntime;
-use super::snapshot::apply_notice_actions;
-use super::types::{
+use crate::DaemonRuntime;
+use crate::platform::LockScreenState;
+use crate::snapshot::apply_notice_actions;
+use crate::types::{
     CommandContext, DISPATCHED_CAPSULE_DURATION_MS, LEARN_SUGGESTION_DURATION_MS,
     NOTICE_DURATION_MS, POST_PASTE_WATCH_MS, PREPARING_TIMEOUT_MS, PostPasteWatch, RuntimeInner,
     SavedBaseDraft, UiSnapshot,
 };
-use crate::lock_screen::LockScreenState;
+use miaotype_delivery::PrimarySelection;
 
 impl DaemonRuntime {
     /// Advance timers (60s recording limit, preparing timeout, 60s draft TTL, 10s post-paste watch, transient notices).
@@ -126,7 +127,7 @@ impl DaemonRuntime {
                 None
             };
             apply_notice_actions(&mut inner, &actions, now);
-            let snap = self.build_ui_snapshot(&inner, now, self.current_rms());
+            let snap = self.build_ui_snapshot(&mut inner, now, self.current_rms());
             (
                 (stop_capture, start_proc),
                 expired_preparing_handle,
@@ -161,12 +162,12 @@ impl DaemonRuntime {
                 if !already_mapped {
                     inner.learn_suggestion =
                         Some((from, to, now.saturating_add(LEARN_SUGGESTION_DURATION_MS)));
-                    snap = self.build_ui_snapshot(&inner, now, self.current_rms());
+                    snap = self.build_ui_snapshot(&mut inner, now, self.current_rms());
                 }
             }
         }
 
-        self.ui_sink.send(snap);
+        self.emit_snapshot(snap);
 
         if let (Some((sid, handle)), Some(proc_sid)) = stop_capture {
             if sid == proc_sid {
@@ -183,7 +184,7 @@ impl DaemonRuntime {
         }
     }
 
-    pub(super) fn trigger_command_toggle(&self) -> IpcResponse {
+    pub(crate) fn trigger_command_toggle(&self) -> IpcResponse {
         let now = self.now_ms();
         let (phase, sel_enabled, ask_enabled, has_polish, polish_is_remote, status) = {
             let inner = self.inner.lock().unwrap();
@@ -243,14 +244,29 @@ impl DaemonRuntime {
             );
         }
 
-        let selection = self.delivery.read_primary_selection();
-        let ctx = match selection {
-            Some(selected_text) if sel_enabled => CommandContext::Selection { selected_text },
-            _ if ask_enabled => CommandContext::QuickAsk,
-            _ => {
+        let ctx = match self.delivery.read_primary_selection() {
+            PrimarySelection::Selected(selected_text) if sel_enabled => {
+                CommandContext::Selection { selected_text }
+            }
+            PrimarySelection::Selected(_) => {
+                return self.emit_notice_blocked(
+                    Notice::Blocked(BlockedReason::Busy),
+                    "划词指令未开启，未触发离线快问",
+                    status,
+                );
+            }
+            PrimarySelection::Empty if ask_enabled => CommandContext::QuickAsk,
+            PrimarySelection::Empty => {
                 return self.emit_notice_blocked(
                     Notice::Blocked(BlockedReason::Busy),
                     "请先划选文本再按 右 Alt + Space",
+                    status,
+                );
+            }
+            PrimarySelection::Unavailable => {
+                return self.emit_notice_blocked(
+                    Notice::Blocked(BlockedReason::Busy),
+                    "无法读取当前选区，未触发离线快问",
                     status,
                 );
             }
@@ -259,7 +275,7 @@ impl DaemonRuntime {
         self.trigger_start_with_command(true, Some(ctx))
     }
 
-    pub(super) fn trigger_draft_voice_edit(&self) -> IpcResponse {
+    pub(crate) fn trigger_draft_voice_edit(&self) -> IpcResponse {
         let now = self.now_ms();
         let (phase, is_editing_voice, has_local_polish, saved_base, status) = {
             let inner = self.inner.lock().unwrap();
@@ -314,9 +330,9 @@ impl DaemonRuntime {
             let snap = {
                 let mut inner = self.inner.lock().unwrap();
                 inner.draft_custom_hint = Some("会话已锁定或状态未确认，已拒绝录音".to_owned());
-                self.build_ui_snapshot(&inner, now, 0.0)
+                self.build_ui_snapshot(&mut inner, now, 0.0)
             };
-            self.ui_sink.send(snap);
+            self.emit_snapshot(snap);
             return IpcResponse::blocked(
                 Notice::Blocked(BlockedReason::SensitiveOrLocked),
                 "会话已锁定或状态未确认，已拒绝录音",
@@ -328,9 +344,9 @@ impl DaemonRuntime {
             let snap = {
                 let mut inner = self.inner.lock().unwrap();
                 inner.draft_custom_hint = Some(msg.to_owned());
-                self.build_ui_snapshot(&inner, now, 0.0)
+                self.build_ui_snapshot(&mut inner, now, 0.0)
             };
-            self.ui_sink.send(snap);
+            self.emit_snapshot(snap);
             return IpcResponse::blocked(
                 Notice::Blocked(BlockedReason::ModelNotReady),
                 msg,
@@ -352,7 +368,7 @@ impl DaemonRuntime {
         self.trigger_start_with_command(true, Some(CommandContext::DraftEdit(base)))
     }
 
-    pub(super) fn trigger_undo_draft_voice_edit(&self) {
+    pub(crate) fn trigger_undo_draft_voice_edit(&self) {
         let now = self.now_ms();
         let snap = {
             let mut inner = self.inner.lock().unwrap();
@@ -364,9 +380,9 @@ impl DaemonRuntime {
             };
             restore_saved_draft(&mut inner, prev, now);
             inner.draft_custom_hint = Some("已撤销上次追说修改".to_owned());
-            self.build_ui_snapshot(&inner, now, 0.0)
+            self.build_ui_snapshot(&mut inner, now, 0.0)
         };
-        self.ui_sink.send(snap);
+        self.emit_snapshot(snap);
     }
 
     fn emit_notice_blocked(
@@ -380,13 +396,13 @@ impl DaemonRuntime {
             let mut inner = self.inner.lock().unwrap();
             inner.transient_notice =
                 Some((message.to_owned(), now.saturating_add(NOTICE_DURATION_MS)));
-            self.build_ui_snapshot(&inner, now, 0.0)
+            self.build_ui_snapshot(&mut inner, now, 0.0)
         };
-        self.ui_sink.send(snap);
+        self.emit_snapshot(snap);
         IpcResponse::blocked(notice, message, Some(status))
     }
 
-    pub(super) fn trigger_start(&self, is_toggle: bool) -> IpcResponse {
+    pub(crate) fn trigger_start(&self, is_toggle: bool) -> IpcResponse {
         self.trigger_start_with_command(is_toggle, None)
     }
 
@@ -475,10 +491,10 @@ impl DaemonRuntime {
                     }
                 }
             }
-            let snap = self.build_ui_snapshot(&inner, now, self.current_rms());
+            let snap = self.build_ui_snapshot(&mut inner, now, self.current_rms());
             (actions, inner.state_machine.snapshot(now), snap)
         };
-        self.ui_sink.send(snap);
+        self.emit_snapshot(snap);
 
         // If toggle stopped an active recording, finish capture & spawn worker.
         if actions
@@ -544,9 +560,9 @@ impl DaemonRuntime {
                                 session_id,
                                 now_ms: frame_now,
                             });
-                            rt_cb.build_ui_snapshot(&inner, frame_now, rt_cb.current_rms())
+                            rt_cb.build_ui_snapshot(&mut inner, frame_now, rt_cb.current_rms())
                         };
-                        rt_cb.ui_sink.send(snap);
+                        rt_cb.emit_snapshot(snap);
                     }
                     AudioEvent::Level { rms } => {
                         rms_bits.store(rms.clamp(0.0, 1.0).to_bits(), Ordering::Release);
@@ -579,7 +595,7 @@ impl DaemonRuntime {
                                     fb_now.saturating_add(NOTICE_DURATION_MS),
                                 ));
                                 fallback_snap = Some(self.build_ui_snapshot(
-                                    &inner,
+                                    &mut inner,
                                     fb_now,
                                     self.current_rms(),
                                 ));
@@ -590,7 +606,7 @@ impl DaemonRuntime {
                     }
                     drop(stale_handle);
                     if let Some(s) = fallback_snap {
-                        self.ui_sink.send(s);
+                        self.emit_snapshot(s);
                     }
                     if should_pause_mpris {
                         let paused = self.mpris.pause_playing();
@@ -652,11 +668,11 @@ impl DaemonRuntime {
                             }
                         }
                         (
-                            self.build_ui_snapshot(&inner, err_now, 0.0),
+                            self.build_ui_snapshot(&mut inner, err_now, 0.0),
                             inner.state_machine.snapshot(err_now),
                         )
                     };
-                    self.ui_sink.send(snap);
+                    self.emit_snapshot(snap);
                     return IpcResponse::blocked(
                         Notice::SessionError(SessionError::AudioDeviceError),
                         if is_device_missing {
@@ -673,7 +689,7 @@ impl DaemonRuntime {
         IpcResponse::ok_status(status_after)
     }
 
-    pub(super) fn trigger_stop(&self) -> IpcResponse {
+    pub(crate) fn trigger_stop(&self) -> IpcResponse {
         let now = self.now_ms();
         let (handle_opt, status, snap) = {
             let mut inner = self.inner.lock().unwrap();
@@ -694,10 +710,10 @@ impl DaemonRuntime {
             (
                 handle_opt,
                 inner.state_machine.snapshot(now),
-                self.build_ui_snapshot(&inner, now, 0.0),
+                self.build_ui_snapshot(&mut inner, now, 0.0),
             )
         };
-        self.ui_sink.send(snap);
+        self.emit_snapshot(snap);
 
         if let Some((sid, handle)) = handle_opt {
             self.finish_capture_and_spawn_processing(sid, handle);
@@ -707,7 +723,7 @@ impl DaemonRuntime {
         IpcResponse::ok_status(status)
     }
 
-    pub(super) fn trigger_cancel(&self) {
+    pub(crate) fn trigger_cancel(&self) {
         let now = self.now_ms();
         let (handle, snap) = {
             let mut inner = self.inner.lock().unwrap();
@@ -728,16 +744,16 @@ impl DaemonRuntime {
                 inner.last_draft_edit_undo = None;
                 apply_notice_actions(&mut inner, &actions, now);
             }
-            (handle, self.build_ui_snapshot(&inner, now, 0.0))
+            (handle, self.build_ui_snapshot(&mut inner, now, 0.0))
         };
         drop(handle);
         self.resume_mpris_async();
         self.live_rms_bits
             .store(0.0f32.to_bits(), Ordering::Release);
-        self.ui_sink.send(snap);
+        self.emit_snapshot(snap);
     }
 
-    pub(super) fn trigger_sensitive_or_lock(&self) {
+    pub(crate) fn trigger_sensitive_or_lock(&self) {
         let now = self.now_ms();
         let (handle, snap) = {
             let mut inner = self.inner.lock().unwrap();
@@ -748,15 +764,16 @@ impl DaemonRuntime {
             inner.mpris_paused_players.clear();
             let handle = inner.clear_all_ephemeral();
             apply_notice_actions(&mut inner, &actions, now);
-            (handle, UiSnapshot::Hidden)
+            let seq = self.allocate_snapshot_seq(&mut inner);
+            (handle, (seq, UiSnapshot::Hidden))
         };
         drop(handle);
         self.live_rms_bits
             .store(0.0f32.to_bits(), Ordering::Release);
-        self.ui_sink.send(snap);
+        self.emit_snapshot(snap);
     }
 
-    pub(super) fn finish_capture_and_spawn_processing(
+    pub(crate) fn finish_capture_and_spawn_processing(
         &self,
         session_id: SessionId,
         handle: CaptureHandle,
@@ -791,9 +808,9 @@ impl DaemonRuntime {
                             });
                             apply_notice_actions(&mut inner, &actions, now);
                         }
-                        rt.build_ui_snapshot(&inner, now, 0.0)
+                        rt.build_ui_snapshot(&mut inner, now, 0.0)
                     };
-                    rt.ui_sink.send(snap);
+                    rt.emit_snapshot(snap);
                     return;
                 }
             };
@@ -821,9 +838,9 @@ impl DaemonRuntime {
                         });
                         apply_notice_actions(&mut inner, &actions, now);
                     }
-                    rt.build_ui_snapshot(&inner, now, 0.0)
+                    rt.build_ui_snapshot(&mut inner, now, 0.0)
                 };
-                rt.ui_sink.send(snap);
+                rt.emit_snapshot(snap);
                 return;
             }
 
@@ -856,9 +873,9 @@ impl DaemonRuntime {
                             });
                             apply_notice_actions(&mut inner, &actions, now);
                         }
-                        rt.build_ui_snapshot(&inner, now, 0.0)
+                        rt.build_ui_snapshot(&mut inner, now, 0.0)
                     };
-                    rt.ui_sink.send(snap);
+                    rt.emit_snapshot(snap);
                     return;
                 }
             };
@@ -947,9 +964,9 @@ impl DaemonRuntime {
                         });
                         restore_saved_draft(&mut inner, base, now);
                         inner.draft_custom_hint = Some("追说修改仅支持本地整理模型".to_owned());
-                        rt.build_ui_snapshot(&inner, now, 0.0)
+                        rt.build_ui_snapshot(&mut inner, now, 0.0)
                     };
-                    rt.ui_sink.send(snap);
+                    rt.emit_snapshot(snap);
                     return;
                 }
                 let provider = polish.unwrap();
@@ -1000,9 +1017,9 @@ impl DaemonRuntime {
                         restore_saved_draft(&mut inner, base, done_now);
                         inner.draft_custom_hint = Some("修订失败，已保留原草稿".to_owned());
                     }
-                    rt.build_ui_snapshot(&inner, done_now, 0.0)
+                    rt.build_ui_snapshot(&mut inner, done_now, 0.0)
                 };
-                rt.ui_sink.send(snap);
+                rt.emit_snapshot(snap);
                 return;
             }
 
@@ -1023,9 +1040,9 @@ impl DaemonRuntime {
                             now.saturating_add(NOTICE_DURATION_MS),
                         ));
                         apply_notice_actions(&mut inner, &actions, now);
-                        rt.build_ui_snapshot(&inner, now, 0.0)
+                        rt.build_ui_snapshot(&mut inner, now, 0.0)
                     };
-                    rt.ui_sink.send(snap);
+                    rt.emit_snapshot(snap);
                     return;
                 }
                 let Some(provider) = polish else {
@@ -1042,9 +1059,9 @@ impl DaemonRuntime {
                             now.saturating_add(NOTICE_DURATION_MS),
                         ));
                         apply_notice_actions(&mut inner, &actions, now);
-                        rt.build_ui_snapshot(&inner, now, 0.0)
+                        rt.build_ui_snapshot(&mut inner, now, 0.0)
                     };
-                    rt.ui_sink.send(snap);
+                    rt.emit_snapshot(snap);
                     return;
                 };
 
@@ -1097,9 +1114,9 @@ impl DaemonRuntime {
                             });
                             apply_notice_actions(&mut inner, &actions, now);
                         }
-                        rt.build_ui_snapshot(&inner, now, 0.0)
+                        rt.build_ui_snapshot(&mut inner, now, 0.0)
                     };
-                    rt.ui_sink.send(snap);
+                    rt.emit_snapshot(snap);
                     return;
                 };
 
@@ -1125,9 +1142,9 @@ impl DaemonRuntime {
                         inner.draft_is_quick_ask = is_quick_ask;
                     }
                     apply_notice_actions(&mut inner, &actions, done_now);
-                    rt.build_ui_snapshot(&inner, done_now, 0.0)
+                    rt.build_ui_snapshot(&mut inner, done_now, 0.0)
                 };
-                rt.ui_sink.send(snap);
+                rt.emit_snapshot(snap);
                 return;
             }
 
@@ -1223,10 +1240,10 @@ impl DaemonRuntime {
                 (
                     paste_cmd,
                     stats_to_save,
-                    rt.build_ui_snapshot(&inner, done_now, 0.0),
+                    rt.build_ui_snapshot(&mut inner, done_now, 0.0),
                 )
             };
-            rt.ui_sink.send(snap);
+            rt.emit_snapshot(snap);
             if let Some((path, snapshot)) = stats_to_save {
                 let _ = snapshot.save_to_file_atomic(&path);
             }
@@ -1335,9 +1352,9 @@ impl DaemonRuntime {
                         inner.last_draft_edit_undo = None;
                     }
                     apply_notice_actions(&mut inner, &actions, fin_now);
-                    rt.build_ui_snapshot(&inner, fin_now, 0.0)
+                    rt.build_ui_snapshot(&mut inner, fin_now, 0.0)
                 };
-                rt.ui_sink.send(fin_snap);
+                rt.emit_snapshot(fin_snap);
             }
         });
     }
