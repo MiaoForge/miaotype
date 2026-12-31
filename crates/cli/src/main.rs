@@ -381,6 +381,7 @@ fn dispatch_ipc_to(
         Err(IpcError::Offline) => {
             if json_output {
                 let err_resp = IpcResponse {
+                    asr_ready: None,
                     ok: false,
                     exit_code: EXIT_DAEMON_OFFLINE,
                     notice: None,
@@ -571,6 +572,7 @@ fn run_status(args: StatusArgs) -> ExitCode {
             let resp = match send_request(&sock, IpcRequest::Status) {
                 Ok(r) => r,
                 Err(IpcError::Offline) => IpcResponse {
+                    asr_ready: None,
                     ok: false,
                     exit_code: EXIT_DAEMON_OFFLINE,
                     notice: None,

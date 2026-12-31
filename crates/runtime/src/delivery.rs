@@ -215,6 +215,7 @@ impl DaemonRuntime {
             self.emit_snapshot(s);
         }
         IpcResponse {
+            asr_ready: None,
             ok: true,
             exit_code: miaotype_ipc::EXIT_OK,
             notice: None,

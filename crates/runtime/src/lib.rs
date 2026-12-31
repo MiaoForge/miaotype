@@ -364,8 +364,11 @@ impl DaemonRuntime {
         match request {
             IpcRequest::Ping => {
                 let now = self.now_ms();
-                let inner = self.inner.lock().unwrap();
-                IpcResponse::ok_status(inner.state_machine.snapshot(now))
+                let snapshot = self.inner.lock().unwrap().state_machine.snapshot(now);
+                IpcResponse {
+                    asr_ready: Some(self.asr_engine_status().is_ready()),
+                    ..IpcResponse::ok_status(snapshot)
+                }
             }
             IpcRequest::Status => {
                 // Run the unified tick path first so 60s limit/TTL side effects are never swallowed.
@@ -394,6 +397,7 @@ impl DaemonRuntime {
                     let now = self.now_ms();
                     let status = self.inner.lock().unwrap().state_machine.snapshot(now);
                     IpcResponse {
+                        asr_ready: None,
                         ok: true,
                         exit_code: miaotype_ipc::EXIT_OK,
                         notice: None,
@@ -408,6 +412,7 @@ impl DaemonRuntime {
                 let now = self.now_ms();
                 let status = self.inner.lock().unwrap().state_machine.snapshot(now);
                 IpcResponse {
+                    asr_ready: None,
                     ok: true,
                     exit_code: miaotype_ipc::EXIT_OK,
                     notice: None,

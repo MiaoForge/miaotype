@@ -56,11 +56,15 @@ pub struct IpcResponse {
     pub message: Option<String>,
     #[serde(default)]
     pub status: Option<StatusSnapshot>,
+    /// Ping only. Older daemons do not report model readiness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asr_ready: Option<bool>,
 }
 
 impl IpcResponse {
     pub fn ok_status(status: StatusSnapshot) -> Self {
         Self {
+            asr_ready: None,
             ok: true,
             exit_code: EXIT_OK,
             notice: None,
@@ -71,6 +75,7 @@ impl IpcResponse {
 
     pub fn ok_notice(notice: Notice, status: Option<StatusSnapshot>) -> Self {
         Self {
+            asr_ready: None,
             ok: true,
             exit_code: EXIT_OK,
             notice: Some(notice),
@@ -85,6 +90,7 @@ impl IpcResponse {
         status: Option<StatusSnapshot>,
     ) -> Self {
         Self {
+            asr_ready: None,
             ok: false,
             exit_code: EXIT_BLOCKED,
             notice: Some(notice),
@@ -95,6 +101,7 @@ impl IpcResponse {
 
     pub fn error(message: impl Into<String>) -> Self {
         Self {
+            asr_ready: None,
             ok: false,
             exit_code: EXIT_ERROR,
             notice: None,

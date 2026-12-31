@@ -2226,6 +2226,7 @@ fn unwired_asr_blocks_recording_until_model_hot_loaded_via_config_save() {
     .with_asr_status(miaotype_app::runtime::AsrEngineStatus::Unconfigured)
     .with_asr_loader(loader);
 
+    assert_eq!(rt.handle_ipc(IpcRequest::Ping).asr_ready, Some(false));
     // Before download/config: recording is blocked immediately without opening the mic.
     let blocked = rt.handle_ipc(IpcRequest::Start);
     assert_eq!(blocked.exit_code, EXIT_BLOCKED);
@@ -2243,6 +2244,7 @@ fn unwired_asr_blocks_recording_until_model_hot_loaded_via_config_save() {
     }
     assert!(rt.asr_engine_status().is_ready());
 
+    assert_eq!(rt.handle_ipc(IpcRequest::Ping).asr_ready, Some(true));
     // Now recording & transcription succeed using the newly hot-loaded engine!
     assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
     assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
