@@ -172,9 +172,9 @@ impl CaptureHandle {
         f32::from_bits(self.last_rms_bits.load(Ordering::Acquire)).clamp(0.0, 1.0)
     }
 
-    /// Stop capture, wait for the reader thread to exit, and return captured 16kHz mono PCM.
+    /// Stop capture, drain buffered PCM from the reader thread, and return 16kHz mono samples.
     pub fn stop(mut self) -> Result<Vec<f32>, AudioError> {
-        let worker_res = self.shutdown();
+        let worker_res = self.shutdown(true);
         let captured = self
             .samples
             .lock()
@@ -184,23 +184,28 @@ impl CaptureHandle {
         Ok(captured)
     }
 
-    fn shutdown(&mut self) -> Result<(), AudioError> {
-        self.stopped.store(true, Ordering::Release);
+    fn shutdown(&mut self, drain: bool) -> Result<(), AudioError> {
+        if !drain {
+            self.stopped.store(true, Ordering::Release);
+        }
         if let Some(cb) = self.stop_cb.take() {
             cb();
         }
-        if let Some(worker) = self.worker.take() {
-            return worker.join().unwrap_or(Err(AudioError::CaptureFailed {
+        let res = if let Some(worker) = self.worker.take() {
+            worker.join().unwrap_or(Err(AudioError::CaptureFailed {
                 reason: "capture worker panicked".to_owned(),
-            }));
-        }
-        Ok(())
+            }))
+        } else {
+            Ok(())
+        };
+        self.stopped.store(true, Ordering::Release);
+        res
     }
 }
 
 impl Drop for CaptureHandle {
     fn drop(&mut self) {
-        let _ = self.shutdown();
+        let _ = self.shutdown(false);
     }
 }
 
@@ -226,14 +231,13 @@ impl SystemAudioCapture {
         if command_in_path("pw-record") {
             let child = Command::new("pw-record")
                 .args([
+                    "--raw",
                     "--rate",
                     "16000",
                     "--channels",
                     "1",
                     "--format",
                     "s16",
-                    "--container",
-                    "raw",
                     "-",
                 ])
                 .stdin(Stdio::null())
@@ -398,7 +402,7 @@ impl Default for SilenceConfig {
     fn default() -> Self {
         Self {
             frame_samples: 320,
-            rms_threshold: 0.008,
+            rms_threshold: 0.002,
             pad_frames: 8,
         }
     }
@@ -477,12 +481,27 @@ pub fn analyze_and_trim_audio(samples: &[f32], config: SilenceConfig) -> Trimmed
         .saturating_mul(frame_size)
         .min(samples.len());
 
+    let mut trimmed = samples[keep_start..keep_end].to_vec();
+    normalize_quiet_audio(&mut trimmed);
+
     TrimmedAudio {
-        samples: samples[keep_start..keep_end].to_vec(),
+        samples: trimmed,
         is_silence: false,
         trimmed_leading_samples: keep_start,
         trimmed_trailing_samples: samples.len().saturating_sub(keep_end),
         peak_rms,
+    }
+}
+
+/// Gently boost quiet USB microphone recordings (peak < 0.25) up toward 0.5 peak
+/// with a bounded 20x gain cap, without distorting already-loud speech.
+fn normalize_quiet_audio(samples: &mut [f32]) {
+    let peak = samples.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+    if peak > 0.002 && peak < 0.25 {
+        let gain = (0.5 / peak).min(20.0);
+        for s in samples.iter_mut() {
+            *s = (*s * gain).clamp(-1.0, 1.0);
+        }
     }
 }
 
@@ -653,6 +672,23 @@ mod tests {
         );
         assert!(trimmed.trimmed_leading_samples > 0);
         assert!(trimmed.trimmed_trailing_samples > 0);
+    }
+
+    #[test]
+    fn quiet_usb_mic_speech_is_not_dropped_and_gets_normalized() {
+        // Quiet USB mic speech around 0.004 RMS must be accepted and gently boosted.
+        let quiet_speech = vec![0.004f32; 8_000];
+        let trimmed = analyze_and_trim_audio(&quiet_speech, SilenceConfig::default());
+        assert!(!trimmed.is_silence);
+        assert_eq!(trimmed.samples.len(), 8_000);
+        let boosted_peak = trimmed
+            .samples
+            .iter()
+            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            boosted_peak > 0.05 && boosted_peak <= 0.51,
+            "expected gentle boost, got peak={boosted_peak}"
+        );
     }
 
     #[test]
