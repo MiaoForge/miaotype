@@ -420,7 +420,10 @@ impl SettingsWindow {
         let title = Label::new(Some("MiaoType 喵言"));
         title.add_css_class("miao-brand-title");
         title.set_halign(Align::Start);
-        let sub = Label::new(Some("本地语音草稿"));
+        let sub = Label::new(Some(&format!(
+            "v{} · 本地语音草稿",
+            env!("CARGO_PKG_VERSION")
+        )));
         sub.add_css_class("miao-brand-sub");
         sub.set_halign(Align::Start);
         brand_text.append(&title);
