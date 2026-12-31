@@ -1,0 +1,430 @@
+//! Read-only host probes for the Tauri settings client.
+//!
+//! Delegates Linux capability & Portal D-Bus probing to the shared `miaotype-linux`
+//! crate (which bounds transport handshakes). Never opens a microphone, never touches
+//! the clipboard, and never starts a daemon.
+
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Run a subprocess with a strict wall-clock timeout; kills and reaps the child on timeout
+/// and drains stdout/stderr on background threads to avoid pipe deadlocks.
+pub fn run_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Output, String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("启动 {program} 失败：{err}"))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(format!(
+                        "{program} 执行超时（>{}ms），已终止进程",
+                        timeout.as_millis()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(format!("等待 {program} 失败：{err}"));
+            }
+        }
+    };
+
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+use miaotype_asr::inspect_qwen3_asr_model_dir;
+use miaotype_audio::list_input_devices;
+use miaotype_core::{
+    Config, DEFAULT_RELEASES_API_URL, ModelKind, UpdateCheckResult, builtin_model_catalog,
+    check_latest_release, default_models_dir, format_bytes_human, is_model_installed,
+};
+use miaotype_ipc::{IpcRequest, send_request_with_timeout};
+use miaotype_runtime::PlatformCapabilityReport;
+#[cfg(not(target_os = "linux"))]
+use miaotype_runtime::{PlatformCapabilityInput, evaluate_platform_capabilities};
+
+use crate::dto::{
+    AsrStatusDto, AudioDeviceDto, AudioDevicesResultDto, AutostartStatusDto, DaemonStatusDto,
+    ModelEntryDto, PortalStatusDto, UpdateCheckDto,
+};
+
+pub fn probe_audio_devices() -> AudioDevicesResultDto {
+    let devices: Vec<AudioDeviceDto> = list_input_devices()
+        .into_iter()
+        .map(|d| AudioDeviceDto {
+            id: d.id,
+            description: d.description,
+            is_default: d.is_default,
+        })
+        .collect();
+    #[cfg(target_os = "linux")]
+    let error = if devices.is_empty() {
+        match run_command_with_timeout(
+            "pactl",
+            &["list", "short", "sources"],
+            Duration::from_secs(2),
+        ) {
+            Ok(out) if out.status.success() => None,
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                Some(if stderr.is_empty() {
+                    format!("枚举音频输入设备失败（pactl 退出码 {}）", out.status)
+                } else {
+                    format!("枚举音频输入设备失败：{stderr}")
+                })
+            }
+            Err(msg) => Some(format!("枚举音频输入设备失败：{msg}")),
+        }
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let error: Option<String> = None;
+    AudioDevicesResultDto { devices, error }
+}
+
+pub fn probe_daemon_status(socket_path: &Path) -> DaemonStatusDto {
+    #[cfg(unix)]
+    {
+        match send_request_with_timeout(socket_path, IpcRequest::Ping, Duration::from_millis(400)) {
+            Ok(resp) if resp.ok => {
+                let phase = resp.status.map(|s| format!("{:?}", s.phase));
+                DaemonStatusDto {
+                    online: true,
+                    phase,
+                    detail: "守护进程在线".to_owned(),
+                }
+            }
+            Ok(resp) => DaemonStatusDto {
+                online: false,
+                phase: None,
+                detail: resp
+                    .message
+                    .unwrap_or_else(|| "守护进程返回异常".to_owned()),
+            },
+            Err(_) => DaemonStatusDto {
+                online: false,
+                phase: None,
+                detail: "守护进程未运行".to_owned(),
+            },
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = socket_path;
+        DaemonStatusDto {
+            online: false,
+            phase: None,
+            detail: "当前平台尚未接入 IPC".to_owned(),
+        }
+    }
+}
+
+pub fn probe_asr_status(cfg: &Config) -> AsrStatusDto {
+    match cfg.model_dir.as_deref() {
+        None => AsrStatusDto {
+            state: "unconfigured".to_owned(),
+            label: "未配置语音模型".to_owned(),
+            detail: "请在模型库下载或配置本地模型目录".to_owned(),
+            model_name: None,
+        },
+        Some(dir) => {
+            let report = inspect_qwen3_asr_model_dir(dir);
+            let name = dir.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+            if report.valid {
+                AsrStatusDto {
+                    state: "files_present".to_owned(),
+                    label: "模型文件齐全（未确认已加载）".to_owned(),
+                    detail: format!(
+                        "{} · 文件齐全 · {} 线程（未确认守护进程已加载）",
+                        name.as_deref().unwrap_or("local-model"),
+                        cfg.asr_num_threads
+                    ),
+                    model_name: name,
+                }
+            } else {
+                AsrStatusDto {
+                    state: "missing_files".to_owned(),
+                    label: "模型文件缺失".to_owned(),
+                    detail: format!("缺少：{}", report.missing.join(", ")),
+                    model_name: name,
+                }
+            }
+        }
+    }
+}
+
+pub fn probe_models_catalog(cfg: &Config) -> (Option<String>, Vec<ModelEntryDto>) {
+    let models_dir = default_models_dir();
+    let custom_asr_ready = cfg
+        .model_dir
+        .as_deref()
+        .is_some_and(|d| inspect_qwen3_asr_model_dir(d).valid);
+
+    let entries = builtin_model_catalog()
+        .iter()
+        .map(|spec| {
+            let installed = models_dir
+                .as_deref()
+                .is_some_and(|d| is_model_installed(d, spec))
+                || (spec.kind == ModelKind::AsrArchive && custom_asr_ready);
+            let kind = match spec.kind {
+                ModelKind::AsrArchive => "asr_archive",
+                ModelKind::LlmGguf => "llm_gguf",
+            };
+            ModelEntryDto {
+                id: spec.id.to_owned(),
+                display_name: spec.display_name.to_owned(),
+                description: spec.description.to_owned(),
+                kind: kind.to_owned(),
+                size_bytes: spec.size_bytes,
+                size_human: format_bytes_human(spec.size_bytes),
+                installed,
+                has_sha256: spec.sha256.is_some(),
+            }
+        })
+        .collect();
+
+    (
+        models_dir.map(|p| p.to_string_lossy().into_owned()),
+        entries,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub fn probe_portal_status(cfg: &Config) -> PortalStatusDto {
+    let ver = miaotype_linux::portal_version();
+    format_portal_status(cfg.features.global_shortcuts_portal_enabled, ver)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn probe_portal_status(cfg: &Config) -> PortalStatusDto {
+    format_portal_status(cfg.features.global_shortcuts_portal_enabled, None)
+}
+
+fn format_portal_status(enabled: bool, ver: Option<u32>) -> PortalStatusDto {
+    match (enabled, ver) {
+        (false, Some(v)) => PortalStatusDto {
+            state: "disabled".to_owned(),
+            label: format!("未启用（检测到 Portal v{v}）"),
+            version: Some(v),
+        },
+        (false, None) => PortalStatusDto {
+            state: "disabled".to_owned(),
+            label: "未启用（使用 WM 外部快捷键）".to_owned(),
+            version: None,
+        },
+        (true, Some(v)) if v >= 1 => PortalStatusDto {
+            state: "probe_only".to_owned(),
+            label: format!("已配置 · 仅探测到 Portal v{v}（未确认绑定）"),
+            version: Some(v),
+        },
+        (true, _) => PortalStatusDto {
+            state: "unavailable".to_owned(),
+            label: "当前桌面不支持 GlobalShortcuts Portal".to_owned(),
+            version: ver,
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn probe_capabilities(cfg: &Config) -> PlatformCapabilityReport {
+    miaotype_linux::capabilities(cfg)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn probe_capabilities(cfg: &Config) -> PlatformCapabilityReport {
+    let input = PlatformCapabilityInput {
+        platform: std::env::consts::OS.to_owned(),
+        quick_paste_enabled: cfg.quick_paste_enabled,
+        window_level_paste_enabled: cfg.window_level_paste,
+        global_shortcuts_enabled: cfg.features.global_shortcuts_portal_enabled,
+        media_pause_enabled: cfg.features.mpris_pause_enabled,
+        ..PlatformCapabilityInput::default()
+    };
+    evaluate_platform_capabilities(&input)
+}
+
+#[cfg(target_os = "linux")]
+pub fn probe_autostart_status() -> AutostartStatusDto {
+    let available = run_command_with_timeout("systemctl", &["--version"], SYSTEMCTL_TIMEOUT)
+        .is_ok_and(|o| o.status.success());
+    if !available {
+        return AutostartStatusDto {
+            available: false,
+            enabled: false,
+            detail: "未检测到 systemd 用户服务或探测超时".to_owned(),
+        };
+    }
+    let enabled = match run_command_with_timeout(
+        "systemctl",
+        &["--user", "is-enabled", "miaotyped.service"],
+        SYSTEMCTL_TIMEOUT,
+    ) {
+        Ok(o) => o.status.success(),
+        Err(err) => {
+            return AutostartStatusDto {
+                available: false,
+                enabled: false,
+                detail: format!("探测开机自启状态失败：{err}"),
+            };
+        }
+    };
+    AutostartStatusDto {
+        available: true,
+        enabled,
+        detail: if enabled {
+            "已启用（miaotyped.service）".to_owned()
+        } else {
+            "未启用".to_owned()
+        },
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn probe_autostart_status() -> AutostartStatusDto {
+    AutostartStatusDto {
+        available: false,
+        enabled: false,
+        detail: "当前平台尚未接入开机自启".to_owned(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_autostart_enabled(enabled: bool) -> Result<AutostartStatusDto, String> {
+    let action = if enabled { "enable" } else { "disable" };
+    let out = run_command_with_timeout(
+        "systemctl",
+        &["--user", action, "miaotyped.service"],
+        SYSTEMCTL_TIMEOUT,
+    )?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!("systemctl --user {action} 失败")
+        } else {
+            stderr
+        });
+    }
+    Ok(probe_autostart_status())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn set_autostart_enabled(_enabled: bool) -> Result<AutostartStatusDto, String> {
+    Err("当前平台尚未接入开机自启".to_owned())
+}
+
+pub fn check_updates() -> UpdateCheckDto {
+    let current = env!("CARGO_PKG_VERSION").to_owned();
+    match check_latest_release(&current, DEFAULT_RELEASES_API_URL) {
+        Ok(UpdateCheckResult::UpToDate { .. }) => UpdateCheckDto {
+            current_version: current,
+            status: "up_to_date".to_owned(),
+            latest_version: None,
+            release_url: None,
+            message: "已是最新".to_owned(),
+        },
+        Ok(UpdateCheckResult::NoReleasePublished { .. }) => UpdateCheckDto {
+            current_version: current,
+            status: "no_release".to_owned(),
+            latest_version: None,
+            release_url: None,
+            message: "暂无发布版".to_owned(),
+        },
+        Ok(UpdateCheckResult::UpdateAvailable { release, .. }) => UpdateCheckDto {
+            current_version: current,
+            status: "update_available".to_owned(),
+            latest_version: Some(release.version.clone()),
+            release_url: Some(release.html_url),
+            message: format!("发现 v{}", release.version),
+        },
+        Err(err) => UpdateCheckDto {
+            current_version: current,
+            status: "error".to_owned(),
+            latest_version: None,
+            release_url: None,
+            message: format!("检查失败：{err}"),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_with_timeout_captures_output_and_reaps_timed_out_child() {
+        let ok_out =
+            run_command_with_timeout("sh", &["-c", "printf hello"], Duration::from_secs(2))
+                .expect("fast command should succeed");
+        assert!(ok_out.status.success());
+        assert_eq!(ok_out.stdout, b"hello");
+
+        let started = Instant::now();
+        let err = run_command_with_timeout("sleep", &["5"], Duration::from_millis(120))
+            .expect_err("slow command should time out");
+        assert!(err.contains("超时"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout kill/reap took too long: {:?}",
+            started.elapsed()
+        );
+
+        let missing = run_command_with_timeout(
+            "miaotype-definitely-nonexistent-binary-12345",
+            &[],
+            Duration::from_secs(1),
+        );
+        assert!(missing.is_err());
+    }
+}

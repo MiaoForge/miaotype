@@ -1,0 +1,338 @@
+//! Tauri v2 command layer for the MiaoType cross-platform settings client.
+//!
+//! Runs as an independent settings process (never loads a second ASR/LLM model).
+//! Every IO, D-Bus, audio, update, or download command executes on
+//! `tauri::async_runtime::spawn_blocking` so the WebView thread never stalls.
+
+pub mod config_store;
+pub mod dto;
+pub mod probes;
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use miaotype_audio::{AudioCapture, AudioEvent, SystemAudioCapture};
+use miaotype_core::{
+    GITHUB_REPO_URL, ModelKind, UsageStats, builtin_model_catalog, default_models_dir,
+    default_stats_path, download_model,
+};
+use tauri::Emitter;
+
+use config_store::{
+    load_settings_from_path, resolve_config_path, resolve_socket_path, save_and_reload,
+};
+use dto::{
+    AudioDevicesResultDto, AutostartStatusDto, MicTestResultDto, ModelDownloadResultDto,
+    SaveSettingsResultDto, SettingsDto, SettingsOverviewDto, SettingsPatchDto, UpdateCheckDto,
+    UsageStatsDto,
+};
+use probes::{
+    check_updates, probe_asr_status, probe_audio_devices, probe_autostart_status,
+    probe_capabilities, probe_daemon_status, probe_models_catalog, probe_portal_status,
+    set_autostart_enabled,
+};
+
+#[derive(Clone, serde::Serialize)]
+struct DownloadProgressPayload {
+    id: String,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    stage: String,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct MicTestLevelPayload {
+    current_rms: f32,
+    peak_rms: f32,
+    elapsed_ms: u64,
+    got_frame: bool,
+}
+
+#[derive(Default)]
+struct MicTestState {
+    cancel: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+impl MicTestState {
+    fn start_new(&self) -> Arc<AtomicBool> {
+        let mut guard = self.cancel.lock().unwrap();
+        if let Some(prev) = guard.take() {
+            prev.store(true, Ordering::Release);
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        *guard = Some(Arc::clone(&flag));
+        flag
+    }
+
+    fn cancel_active(&self) {
+        if let Some(flag) = self.cancel.lock().unwrap().take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    fn clear_if_same(&self, flag: &Arc<AtomicBool>) {
+        let mut guard = self.cancel.lock().unwrap();
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, flag)) {
+            *guard = None;
+        }
+    }
+}
+
+async fn run_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|err| format!("后台任务执行失败：{err}"))?
+}
+
+#[tauri::command]
+async fn get_settings() -> Result<SettingsDto, String> {
+    run_blocking(|| {
+        let path = resolve_config_path().ok_or_else(|| "无法解析配置路径".to_owned())?;
+        let (_, dto) = load_settings_from_path(&path)?;
+        Ok(dto)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn save_settings(
+    patch: SettingsPatchDto,
+    base: SettingsPatchDto,
+    glossary_only: Option<bool>,
+) -> Result<SaveSettingsResultDto, String> {
+    run_blocking(move || {
+        let cfg_path = resolve_config_path().ok_or_else(|| "无法解析配置路径".to_owned())?;
+        let sock_path = resolve_socket_path();
+        save_and_reload(
+            &cfg_path,
+            &sock_path,
+            &patch,
+            &base,
+            glossary_only.unwrap_or(false),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn get_usage_stats() -> Result<UsageStatsDto, String> {
+    run_blocking(|| {
+        let stats = default_stats_path()
+            .as_deref()
+            .and_then(|p| UsageStats::load_from_file(p).ok())
+            .unwrap_or_default();
+        Ok(UsageStatsDto::from_stats(&stats))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn get_overview() -> Result<SettingsOverviewDto, String> {
+    run_blocking(|| {
+        let cfg_path = resolve_config_path().ok_or_else(|| "无法解析配置路径".to_owned())?;
+        let (cfg, _) = load_settings_from_path(&cfg_path)?;
+        let sock_path = resolve_socket_path();
+        let daemon = probe_daemon_status(&sock_path);
+        let asr = probe_asr_status(&cfg);
+        let portal = probe_portal_status(&cfg);
+        let autostart = probe_autostart_status();
+        let (models_dir, models) = probe_models_catalog(&cfg);
+        let capabilities = probe_capabilities(&cfg);
+
+        Ok(SettingsOverviewDto {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            repo_url: GITHUB_REPO_URL.to_owned(),
+            daemon,
+            asr,
+            portal,
+            autostart,
+            models_dir,
+            models,
+            capabilities,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn list_audio_devices() -> Result<AudioDevicesResultDto, String> {
+    run_blocking(|| Ok(probe_audio_devices())).await
+}
+
+#[tauri::command]
+async fn set_autostart(enabled: bool) -> Result<AutostartStatusDto, String> {
+    run_blocking(move || set_autostart_enabled(enabled)).await
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<UpdateCheckDto, String> {
+    run_blocking(|| Ok(check_updates())).await
+}
+
+#[tauri::command]
+async fn run_diagnostics() -> Result<miaotype_runtime::PlatformCapabilityReport, String> {
+    run_blocking(|| {
+        let cfg_path = resolve_config_path().ok_or_else(|| "无法解析配置路径".to_owned())?;
+        let (cfg, _) = load_settings_from_path(&cfg_path)?;
+        Ok(probe_capabilities(&cfg))
+    })
+    .await
+}
+
+/// Stop an active mic test immediately and release the capture handle.
+#[tauri::command]
+async fn stop_mic_test(state: tauri::State<'_, Arc<MicTestState>>) -> Result<(), String> {
+    state.cancel_active();
+    Ok(())
+}
+
+/// Bounded 5-second non-transcribing mic test (never saves or sends audio).
+/// Streams live RMS levels via `mic-test-level` and supports immediate cancellation.
+#[tauri::command]
+async fn run_mic_test(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<MicTestState>>,
+    device_id: Option<String>,
+) -> Result<MicTestResultDto, String> {
+    let mic_state = Arc::clone(&state);
+    run_blocking(move || {
+        if std::env::var_os("MIAOTYPE_DESKTOP_NO_MIC").is_some_and(|v| v == "1") {
+            return Ok(MicTestResultDto {
+                status: "blocked".to_owned(),
+                peak_rms: "0.000".to_owned(),
+                duration_ms: 0,
+                saved_audio: false,
+                message: "已由安全开关禁用麦克风试音（未打开设备）".to_owned(),
+            });
+        }
+        let cancel = mic_state.start_new();
+        let started_at = Instant::now();
+        let rms_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let got_frame = Arc::new(AtomicBool::new(false));
+        let capture = SystemAudioCapture::new();
+        let rms_cb = Arc::clone(&rms_bits);
+        let frame_cb = Arc::clone(&got_frame);
+        let started = match capture.start_with_device(
+            device_id.as_deref(),
+            true,
+            Box::new(move |ev| match ev {
+                AudioEvent::FirstFrame => frame_cb.store(true, Ordering::Release),
+                AudioEvent::Level { rms } => rms_cb.store(rms.to_bits(), Ordering::Release),
+            }),
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                mic_state.clear_if_same(&cancel);
+                return Err(err.to_string());
+            }
+        };
+
+        let mut peak = 0.0f32;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut cancelled = false;
+        while Instant::now() < deadline {
+            if cancel.load(Ordering::Acquire) {
+                cancelled = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            let cur = f32::from_bits(rms_bits.load(Ordering::Acquire));
+            if cur > peak {
+                peak = cur;
+            }
+            let _ = app.emit(
+                "mic-test-level",
+                MicTestLevelPayload {
+                    current_rms: cur,
+                    peak_rms: peak,
+                    elapsed_ms: started_at.elapsed().as_millis() as u64,
+                    got_frame: got_frame.load(Ordering::Acquire),
+                },
+            );
+        }
+        drop(started.handle);
+        mic_state.clear_if_same(&cancel);
+
+        let duration_ms = started_at.elapsed().as_millis() as u64;
+        let has_frame = got_frame.load(Ordering::Acquire);
+        let (status, message) = if cancelled {
+            ("stopped", "已停止试音（音频未保存）")
+        } else if !has_frame {
+            (
+                "no_frames",
+                "未收到麦克风音频帧，请检查设备权限或切换麦克风",
+            )
+        } else if peak >= 0.008 {
+            ("passed", "试音通过：已检测到清晰输入信号（音频未保存）")
+        } else {
+            ("silence", "仅收到静音帧，请检查麦克风静音开关或输入增益")
+        };
+
+        Ok(MicTestResultDto {
+            status: status.to_owned(),
+            peak_rms: format!("{peak:.3}"),
+            duration_ms,
+            saved_audio: false,
+            message: message.to_owned(),
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn start_model_download(
+    app: tauri::AppHandle,
+    id: String,
+    mirror_first: bool,
+) -> Result<ModelDownloadResultDto, String> {
+    run_blocking(move || {
+        let spec = builtin_model_catalog()
+            .iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| format!("未知模型 ID：{id}"))?;
+        let models_dir = default_models_dir().ok_or_else(|| "无法解析默认模型目录".to_owned())?;
+        let model_id = id.clone();
+        let app_handle = app.clone();
+        let installed_path = download_model(spec, &models_dir, mirror_first, move |p| {
+            let _ = app_handle.emit(
+                "model-download-progress",
+                DownloadProgressPayload {
+                    id: model_id.clone(),
+                    downloaded_bytes: p.downloaded_bytes,
+                    total_bytes: p.total_bytes,
+                    stage: p.stage,
+                },
+            );
+        })?;
+
+        Ok(ModelDownloadResultDto {
+            id,
+            installed_path: installed_path.to_string_lossy().into_owned(),
+            auto_configured_asr: spec.kind == ModelKind::AsrArchive,
+        })
+    })
+    .await
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .manage(Arc::new(MicTestState::default()))
+        .invoke_handler(tauri::generate_handler![
+            get_settings,
+            save_settings,
+            get_usage_stats,
+            get_overview,
+            list_audio_devices,
+            set_autostart,
+            check_for_updates,
+            run_diagnostics,
+            run_mic_test,
+            stop_mic_test,
+            start_model_download,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running miaotype settings");
+}

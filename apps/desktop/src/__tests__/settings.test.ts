@@ -1,0 +1,150 @@
+import { describe, expect, it } from "vitest";
+import { settingsApi } from "../lib/api";
+import {
+  formatChartScaleTicks,
+  formatSavedDuration,
+  normalizeBarHeights,
+  shortDateLabel,
+  toSettingsPatch,
+} from "../lib/format";
+import { buildGlossaryRows } from "../lib/glossary";
+import { createSerialSaveQueue } from "../lib/saveQueue";
+import { stylePreviewSample } from "../lib/stylePreview";
+
+describe("settings pure helpers", () => {
+  it("normalizes 7-day chart bar heights within [8, 92]", () => {
+    expect(normalizeBarHeights([0, 0, 0])).toEqual([8, 8, 8]);
+    expect(normalizeBarHeights([0, 50, 100])).toEqual([8, 50, 92]);
+    expect(formatChartScaleTicks([0, 0])).toEqual(["0 字", "", "0"]);
+    expect(formatChartScaleTicks([10, 100])).toEqual(["100 字", "50", "0"]);
+    expect(formatSavedDuration(45)).toEqual({ value: "45", unit: "秒" });
+    expect(formatSavedDuration(180)).toEqual({ value: "3", unit: "分钟" });
+    expect(shortDateLabel("2027-01-01")).toBe("01/01");
+  });
+
+  it("deduplicates alias targets in All filter while keeping Terms filter independent", () => {
+    const glossary = {
+      terms: ["Qwen3", "SystemVerilog", "Typeless"],
+      aliases: {
+        昆山: "Qwen3",
+        Typelise: "Typeless",
+      },
+    };
+    const all = buildGlossaryRows(glossary, "all", "");
+    expect(all).toHaveLength(3);
+    expect(all.filter((r) => r.kind === "alias")).toHaveLength(2);
+    expect(all.filter((r) => r.kind === "term")).toEqual([
+      { kind: "term", term: "SystemVerilog" },
+    ]);
+
+    const onlyTerms = buildGlossaryRows(glossary, "terms", "");
+    expect(onlyTerms).toHaveLength(3);
+
+    const search = buildGlossaryRows(glossary, "all", "type");
+    expect(search[0]).toEqual({ kind: "alias", from: "Typelise", to: "Typeless" });
+  });
+
+  it("updates style preview deterministically across combinations", () => {
+    const light = stylePreviewSample({
+      conciseness: "light",
+      tone: "balanced",
+      semantic_formatting: true,
+    });
+    expect(light.output).toContain("50 秒");
+    expect(light.output).toContain("别碰 prod");
+
+    const conciseFormal = stylePreviewSample({
+      conciseness: "concise",
+      tone: "formal",
+      semantic_formatting: true,
+    });
+    expect(conciseFormal.output).toContain("请勿修改 prod 环境");
+
+    const verbatimNoBreak = stylePreviewSample({
+      conciseness: "verbatim",
+      tone: "balanced",
+      semantic_formatting: false,
+    });
+    expect(verbatimNoBreak.output).not.toContain("\n");
+  });
+
+  it("omits secret fields from SettingsPatchDto and mock settings", async () => {
+    const loaded = await settingsApi.getSettings();
+    const rawJson = JSON.stringify(loaded);
+    expect(rawJson).not.toContain('"api_key"');
+    expect(rawJson).not.toContain('"api_key_env"');
+
+    const patch = toSettingsPatch(loaded) as unknown as Record<string, unknown>;
+    expect("api_key" in patch).toBe(false);
+    expect("api_key_env" in patch).toBe(false);
+    expect("endpoint" in patch).toBe(false);
+    expect("allow_remote" in patch).toBe(false);
+  });
+
+  it("serializes concurrent saves and preserves valid edits when an earlier save fails", async () => {
+    const initial = await settingsApi.getSettings();
+    const order: string[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let failFirst = true;
+
+    const queue = createSerialSaveQueue(initial, async (next) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      order.push(`start:${next.style.conciseness}:${next.glossary.terms.length}`);
+      await new Promise((r) => setTimeout(r, 15));
+      inFlight -= 1;
+      if (failFirst) {
+        failFirst = false;
+        order.push("fail:first");
+        throw new Error("disk full");
+      }
+      order.push(`ok:${next.style.conciseness}:${next.glossary.terms.length}`);
+      return {
+        settings: next,
+        reload_status: "reloaded",
+        reload_message: null,
+      };
+    });
+
+    const errors: unknown[] = [];
+    const applied: string[] = [];
+
+    // First edit changes style (will fail); second edit adds a glossary term (must survive!).
+    queue.enqueue(
+      (s) => ({ ...s, style: { ...s.style, conciseness: "concise" } }),
+      false,
+      {
+        onApplied: () => applied.push("first"),
+        onError: (err) => errors.push(err),
+      },
+    );
+    queue.enqueue(
+      (s) => ({
+        ...s,
+        glossary: {
+          ...s.glossary,
+          terms: [...s.glossary.terms, "SerialCheck"],
+        },
+      }),
+      true,
+      {
+        onApplied: () => applied.push("second"),
+        onError: (err) => errors.push(err),
+      },
+    );
+
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(maxInFlight).toBe(1);
+    expect(errors).toHaveLength(1);
+    expect(applied).toEqual(["second"]);
+    expect(queue.pendingCount()).toBe(0);
+    // Failed style edit rolled back to `light`, while valid glossary edit persisted!
+    expect(queue.currentConfirmed().style.conciseness).toBe("light");
+    expect(queue.currentConfirmed().glossary.terms).toContain("SerialCheck");
+    expect(order[0]).toBe(`start:concise:${initial.glossary.terms.length}`);
+    expect(order[1]).toBe("fail:first");
+    expect(order[2]).toBe(`start:light:${initial.glossary.terms.length + 1}`);
+  });
+});
