@@ -775,6 +775,7 @@ dependencies = [
 name = "miaotype-eval"
 version = "0.1.0"
 dependencies = [
+ "miaotype-asr",
  "miaotype-core",
  "serde",
  "serde_json",

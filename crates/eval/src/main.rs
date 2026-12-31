@@ -1,7 +1,7 @@
 //! Internal Stage 0 offline evaluation tool for the MiaoType text pipeline.
 //!
-//! Prints aggregate counts, edit distances, and risk-hint confusion stats without
-//! printing raw transcripts, credentials, or private local paths.
+//! Prints aggregate counts, edit distances, latency stats, and risk-hint confusion
+//! stats without printing raw transcripts, credentials, or private local paths.
 
 mod metrics;
 
@@ -9,10 +9,12 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Instant;
 
+use miaotype_asr::{SherpaQwen3AsrEngine, SherpaQwen3Config, read_wav_pcm16_mono_16k};
 use miaotype_core::{
-    Config, GlossaryConfig, OpenAiCompatibleProvider, PolishConfig, apply_layer1, assess_risk,
-    run_pipeline,
+    Config, GlossaryConfig, OpenAiCompatibleProvider, PolishConfig, PolishDegradeReason,
+    PolishProvider, apply_layer1, assess_risk, polish_with_fallback, run_pipeline,
 };
 use serde::Deserialize;
 
@@ -25,6 +27,7 @@ enum EvalMode {
     Rules,
     Candidate,
     OpenAi,
+    WavPipeline,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,10 +53,13 @@ struct EvalCase {
     id: String,
     #[serde(default)]
     category: String,
+    #[serde(default)]
     raw_asr: String,
     reference: String,
     #[serde(default)]
     candidate: Option<String>,
+    #[serde(default)]
+    audio_wav: Option<PathBuf>,
     #[serde(default)]
     expect_risk_flagged: Option<bool>,
 }
@@ -99,11 +105,12 @@ fn parse_args() -> Result<CliArgs, String> {
             "--mode" => {
                 let v = iter
                     .next()
-                    .ok_or("--mode requires rules|candidate|openai")?;
+                    .ok_or("--mode requires rules|candidate|openai|wav-pipeline")?;
                 args.mode = match v.as_str() {
                     "rules" => EvalMode::Rules,
                     "candidate" => EvalMode::Candidate,
                     "openai" => EvalMode::OpenAi,
+                    "wav-pipeline" => EvalMode::WavPipeline,
                     other => return Err(format!("unknown --mode value: {other}")),
                 };
             }
@@ -133,7 +140,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--help" | "-h" => {
                 return Err(
-                    "usage: miaotype-eval [--input <jsonl>] [--mode rules|candidate|openai] [--config <toml>] [--endpoint <url> --model <name> [--api-key-env <ENV>] [--allow-remote]] [--format table|json]".to_owned(),
+                    "usage: miaotype-eval [--input <jsonl>] [--mode rules|candidate|openai|wav-pipeline] [--config <toml>] [--endpoint <url> --model <name> [--api-key-env <ENV>] [--allow-remote]] [--format table|json]".to_owned(),
                 );
             }
             other => return Err(format!("unknown flag: {other}")),
@@ -192,15 +199,39 @@ fn evaluate(args: &CliArgs) -> Result<EvalSummary, String> {
                 .ok_or("openai mode requires --endpoint and --model or [polish] in --config")?,
         };
         Some(OpenAiCompatibleProvider::from_config(&polish_cfg).map_err(|e| e.to_string())?)
+    } else if args.mode == EvalMode::WavPipeline {
+        config
+            .polish
+            .as_ref()
+            .map(OpenAiCompatibleProvider::from_config)
+            .transpose()
+            .map_err(|e| e.to_string())?
+    } else {
+        None
+    };
+
+    let asr_engine = if args.mode == EvalMode::WavPipeline {
+        let model_dir = config
+            .model_dir
+            .clone()
+            .ok_or("wav-pipeline mode requires `model_dir` in --config")?;
+        let engine = SherpaQwen3AsrEngine::load(&SherpaQwen3Config {
+            model_dir,
+            runtime_lib: config.asr_runtime_lib.clone(),
+            num_threads: config.asr_num_threads,
+            hotwords: config.glossary.terms.clone(),
+        })
+        .map_err(|e| e.to_string())?;
+        Some(engine)
     } else {
         None
     };
 
     let mut outcomes = Vec::with_capacity(cases.len());
     for case in cases {
-        let baseline_dist = levenshtein_chars(&case.raw_asr, &case.reference);
         let outcome = match args.mode {
             EvalMode::Rules => {
+                let baseline_dist = levenshtein_chars(&case.raw_asr, &case.reference);
                 let l1 = apply_layer1(&case.raw_asr, &config.glossary);
                 let risk = assess_risk(&l1.text, &l1.text);
                 CaseOutcome {
@@ -213,9 +244,13 @@ fn evaluate(args: &CliArgs) -> Result<EvalSummary, String> {
                     expect_risk_flagged: case.expect_risk_flagged,
                     risk_findings_count: risk.findings().len(),
                     degraded: false,
+                    asr_ms: None,
+                    polish_ms: None,
+                    total_ms: None,
                 }
             }
             EvalMode::Candidate => {
+                let baseline_dist = levenshtein_chars(&case.raw_asr, &case.reference);
                 let l1 = apply_layer1(&case.raw_asr, &config.glossary);
                 let cand = case.candidate.unwrap_or_else(|| l1.text.clone());
                 let risk = assess_risk(&l1.text, &cand);
@@ -229,11 +264,15 @@ fn evaluate(args: &CliArgs) -> Result<EvalSummary, String> {
                     expect_risk_flagged: case.expect_risk_flagged,
                     risk_findings_count: risk.findings().len(),
                     degraded: false,
+                    asr_ms: None,
+                    polish_ms: None,
+                    total_ms: None,
                 }
             }
             EvalMode::OpenAi => {
-                let provider_ref = openai_provider.as_ref().map(|p| p as &_).unwrap();
-                let res = run_pipeline(&case.raw_asr, &config.glossary, Some(provider_ref));
+                let baseline_dist = levenshtein_chars(&case.raw_asr, &case.reference);
+                let provider_ref = openai_provider.as_ref().map(|p| p as &dyn PolishProvider);
+                let res = run_pipeline(&case.raw_asr, &config.glossary, provider_ref);
                 CaseOutcome {
                     id: case.id,
                     category: case.category,
@@ -244,6 +283,55 @@ fn evaluate(args: &CliArgs) -> Result<EvalSummary, String> {
                     expect_risk_flagged: case.expect_risk_flagged,
                     risk_findings_count: res.risk.findings().len(),
                     degraded: res.degrade_reason.is_some(),
+                    asr_ms: None,
+                    polish_ms: None,
+                    total_ms: None,
+                }
+            }
+            EvalMode::WavPipeline => {
+                let wav_path = case
+                    .audio_wav
+                    .as_deref()
+                    .ok_or_else(|| format!("case `{}` missing `audio_wav` field", case.id))?;
+                let wav = read_wav_pcm16_mono_16k(wav_path)
+                    .map_err(|e| format!("case `{}` WAV error: {e}", case.id))?;
+
+                let total_start = Instant::now();
+                let asr_start = Instant::now();
+                let raw_asr = asr_engine
+                    .as_ref()
+                    .unwrap()
+                    .transcribe_with_sample_rate(wav.sample_rate, &wav.samples)
+                    .map_err(|e| format!("case `{}` ASR error: {e}", case.id))?;
+                let asr_ms = asr_start.elapsed().as_millis() as u64;
+
+                let l1 = apply_layer1(&raw_asr, &config.glossary);
+
+                let polish_start = Instant::now();
+                let provider_ref = openai_provider.as_ref().map(|p| p as &dyn PolishProvider);
+                let polish = polish_with_fallback(&l1.text, &l1.matched_terms, provider_ref);
+                let polish_ms = polish_start.elapsed().as_millis() as u64;
+
+                let candidate_text = polish.text().to_owned();
+                let risk = assess_risk(&l1.text, &candidate_text);
+                let total_ms = total_start.elapsed().as_millis() as u64;
+                let degraded = polish
+                    .degrade_reason()
+                    .is_some_and(|r| r != PolishDegradeReason::Disabled);
+
+                CaseOutcome {
+                    id: case.id,
+                    category: case.category,
+                    baseline_edit_distance: levenshtein_chars(&raw_asr, &case.reference),
+                    output_edit_distance: levenshtein_chars(&candidate_text, &case.reference),
+                    exact_match: candidate_text == case.reference,
+                    risk_flagged: risk.is_flagged(),
+                    expect_risk_flagged: case.expect_risk_flagged,
+                    risk_findings_count: risk.findings().len(),
+                    degraded,
+                    asr_ms: Some(asr_ms),
+                    polish_ms: Some(polish_ms),
+                    total_ms: Some(total_ms),
                 }
             }
         };
@@ -254,6 +342,7 @@ fn evaluate(args: &CliArgs) -> Result<EvalSummary, String> {
         EvalMode::Rules => "rules",
         EvalMode::Candidate => "candidate",
         EvalMode::OpenAi => "openai",
+        EvalMode::WavPipeline => "wav-pipeline",
     };
     Ok(EvalSummary::from_outcomes(mode_name.to_owned(), outcomes))
 }
@@ -310,6 +399,16 @@ fn print_table(summary: &EvalSummary) {
             summary.risk_fn
         );
     }
+    if let (Some(asr), Some(polish), Some(p50), Some(p95)) = (
+        summary.avg_asr_ms,
+        summary.avg_polish_ms,
+        summary.p50_total_ms,
+        summary.p95_total_ms,
+    ) {
+        println!(
+            "latency_ms: avg_asr={asr:.1} avg_polish={polish:.1} p50_total={p50} p95_total={p95}"
+        );
+    }
 }
 
 fn main() -> ExitCode {
@@ -360,5 +459,24 @@ mod tests {
         assert!(summary.total_cases >= 12);
         assert_eq!(summary.risk_fp, 0, "unexpected false positive risk hints");
         assert_eq!(summary.risk_fn, 0, "unexpected missed risk hints");
+        assert!(summary.avg_asr_ms.is_none());
+        assert!(summary.p50_total_ms.is_none());
+    }
+
+    #[test]
+    fn wav_pipeline_mode_reports_clear_error_when_model_dir_is_missing() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/sample_cases.jsonl");
+        let args = CliArgs {
+            input: fixture,
+            mode: EvalMode::WavPipeline,
+            config: None,
+            endpoint: None,
+            model: None,
+            api_key_env: None,
+            allow_remote: false,
+            format: OutputFormat::Table,
+        };
+        let err = evaluate(&args).expect_err("wav-pipeline without model_dir must fail");
+        assert!(err.contains("model_dir"), "unexpected error: {err}");
     }
 }

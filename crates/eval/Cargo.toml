@@ -12,6 +12,7 @@ name = "miaotype-eval"
 path = "src/main.rs"
 
 [dependencies]
+miaotype-asr = { path = "../asr" }
 miaotype-core = { path = "../core" }
 serde.workspace = true
 serde_json.workspace = true

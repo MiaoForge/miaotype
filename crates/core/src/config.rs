@@ -453,4 +453,17 @@ api_key = 123456789
         assert!(!msg.contains("123456789"));
         assert!(msg.contains("redacted"));
     }
+
+    #[test]
+    fn config_example_toml_parses_and_validates() {
+        let raw = include_str!("../../../config.example.toml");
+        let cfg = Config::from_toml_str(raw).expect("config.example.toml must parse and validate");
+        assert_eq!(cfg.recording_max_secs, 60);
+        assert_eq!(cfg.draft_ttl_secs, 60);
+        assert!(!cfg.quick_paste_enabled);
+        assert_eq!(cfg.asr_num_threads, 6);
+        assert!(cfg.polish.is_none());
+        assert!(!cfg.glossary.is_empty());
+        assert!(!raw.contains("/home/"));
+    }
 }

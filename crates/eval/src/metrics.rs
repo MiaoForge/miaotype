@@ -1,4 +1,4 @@
-//! Character-level edit distance and summary metrics for Stage 0 evaluation.
+//! Character-level edit distance, latency percentiles, and summary metrics for Stage 0 evaluation.
 
 use serde::Serialize;
 
@@ -31,6 +31,19 @@ pub fn levenshtein_chars(a: &str, b: &str) -> usize {
     prev[n]
 }
 
+/// Nearest-rank percentile (`pct` in `0.0..=100.0`) over a slice of millisecond timings.
+pub fn percentile_nearest_rank(values: &[u64], pct: f64) -> Option<u64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let clamped = pct.clamp(0.0, 100.0);
+    let rank = ((clamped / 100.0) * sorted.len() as f64).ceil() as usize;
+    let idx = rank.clamp(1, sorted.len()) - 1;
+    Some(sorted[idx])
+}
+
 /// Non-sensitive per-case evaluation result (contains no transcript text).
 #[derive(Debug, Clone, Serialize)]
 pub struct CaseOutcome {
@@ -43,6 +56,12 @@ pub struct CaseOutcome {
     pub expect_risk_flagged: Option<bool>,
     pub risk_findings_count: usize,
     pub degraded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asr_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub polish_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_ms: Option<u64>,
 }
 
 /// Aggregate Stage 0 summary across all evaluated cases.
@@ -62,6 +81,10 @@ pub struct EvalSummary {
     pub risk_fp: usize,
     pub risk_fn: usize,
     pub degraded_count: usize,
+    pub avg_asr_ms: Option<f64>,
+    pub avg_polish_ms: Option<f64>,
+    pub p50_total_ms: Option<u64>,
+    pub p95_total_ms: Option<u64>,
     pub cases: Vec<CaseOutcome>,
 }
 
@@ -87,6 +110,23 @@ impl EvalSummary {
             }
         }
 
+        let asr_vals: Vec<u64> = cases.iter().filter_map(|c| c.asr_ms).collect();
+        let polish_vals: Vec<u64> = cases.iter().filter_map(|c| c.polish_ms).collect();
+        let total_vals: Vec<u64> = cases.iter().filter_map(|c| c.total_ms).collect();
+
+        let avg_asr_ms = if asr_vals.is_empty() {
+            None
+        } else {
+            Some(asr_vals.iter().sum::<u64>() as f64 / asr_vals.len() as f64)
+        };
+        let avg_polish_ms = if polish_vals.is_empty() {
+            None
+        } else {
+            Some(polish_vals.iter().sum::<u64>() as f64 / polish_vals.len() as f64)
+        };
+        let p50_total_ms = percentile_nearest_rank(&total_vals, 50.0);
+        let p95_total_ms = percentile_nearest_rank(&total_vals, 95.0);
+
         let denom = if total == 0 { 1.0 } else { total as f64 };
         Self {
             mode,
@@ -103,6 +143,10 @@ impl EvalSummary {
             risk_fp: fp,
             risk_fn: fn_cnt,
             degraded_count,
+            avg_asr_ms,
+            avg_polish_ms,
+            p50_total_ms,
+            p95_total_ms,
             cases,
         }
     }
@@ -121,7 +165,22 @@ mod tests {
     }
 
     #[test]
-    fn summary_computes_confusion_matrix_and_rates() {
+    fn percentile_nearest_rank_computes_p50_and_p95() {
+        assert_eq!(percentile_nearest_rank(&[], 50.0), None);
+        assert_eq!(percentile_nearest_rank(&[42], 50.0), Some(42));
+        assert_eq!(percentile_nearest_rank(&[42], 95.0), Some(42));
+
+        let unsorted = vec![500, 100, 900, 300, 700, 200, 800, 400, 1000, 600];
+        assert_eq!(percentile_nearest_rank(&unsorted, 50.0), Some(500));
+        assert_eq!(percentile_nearest_rank(&unsorted, 95.0), Some(1000));
+
+        let twenty: Vec<u64> = (1..=20).map(|v| v * 10).collect();
+        assert_eq!(percentile_nearest_rank(&twenty, 50.0), Some(100));
+        assert_eq!(percentile_nearest_rank(&twenty, 95.0), Some(190));
+    }
+
+    #[test]
+    fn summary_computes_confusion_matrix_rates_and_latencies() {
         let cases = vec![
             CaseOutcome {
                 id: "1".to_owned(),
@@ -133,6 +192,9 @@ mod tests {
                 expect_risk_flagged: Some(false),
                 risk_findings_count: 0,
                 degraded: false,
+                asr_ms: Some(400),
+                polish_ms: Some(100),
+                total_ms: Some(500),
             },
             CaseOutcome {
                 id: "2".to_owned(),
@@ -144,9 +206,12 @@ mod tests {
                 expect_risk_flagged: Some(true),
                 risk_findings_count: 1,
                 degraded: false,
+                asr_ms: Some(600),
+                polish_ms: Some(200),
+                total_ms: Some(800),
             },
         ];
-        let s = EvalSummary::from_outcomes("candidate".to_owned(), cases);
+        let s = EvalSummary::from_outcomes("wav-pipeline".to_owned(), cases);
         assert_eq!(s.exact_matches, 1);
         assert!((s.no_edit_rate - 0.5).abs() < 1e-9);
         assert!((s.avg_baseline_edit_distance - 3.0).abs() < 1e-9);
@@ -155,5 +220,9 @@ mod tests {
         assert_eq!(s.risk_tn, 1);
         assert_eq!(s.risk_fp, 0);
         assert_eq!(s.risk_fn, 0);
+        assert!((s.avg_asr_ms.unwrap() - 500.0).abs() < 1e-9);
+        assert!((s.avg_polish_ms.unwrap() - 150.0).abs() < 1e-9);
+        assert_eq!(s.p50_total_ms, Some(500));
+        assert_eq!(s.p95_total_ms, Some(800));
     }
 }

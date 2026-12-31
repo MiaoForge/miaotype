@@ -1,0 +1,47 @@
+# MiaoType 示例配置（复制至 ~/.config/miaotype/config.toml 后按需修改）
+#
+# 本文件不包含任何真实密钥或本机私有路径。
+# 所有字段均启用严格校验（deny_unknown_fields），未知字段会直接报错。
+
+# 单次录音最长秒数（到达上限自动停止并强制落入待取草稿，禁止快投）
+recording_max_secs = 60
+
+# 待取草稿在内存中的存活秒数（编辑期间暂停计时；锁屏/注销仍立即清空）
+draft_ttl_secs = 60
+
+# 是否启用快速粘贴（默认关闭，仅建议在已实测验证的桌面与编辑区组合中显式开启）
+quick_paste_enabled = false
+
+# 本地 Qwen3-ASR 0.6B INT8 模型目录（只读使用，不自动联网下载）
+# model_dir = "/path/to/models/qwen3-asr-0.6b-int8"
+
+# 可选：libsherpa-onnx-c-api.so 动态库路径（留空时按系统库名查找，需 2.x ABI）
+# asr_runtime_lib = "/path/to/libsherpa-onnx-c-api.so"
+
+# 本地 ASR 推理 CPU 线程数（1..=64）
+asr_num_threads = 6
+
+# 可选：保守意图整理端点（OpenAI 兼容 /v1/chat/completions，默认关闭即纯离线规则模式）
+# 非 loopback（远端）端点必须显式设置 allow_remote = true。
+# [polish]
+# endpoint = "http://127.0.0.1:8080/v1"
+# model = "qwen-polish"
+# timeout_ms = 8000
+# allow_remote = false
+# api_key_env = "MIAOTYPE_POLISH_API_KEY"
+
+# 个人词典：区分规范术语表（用于大小写与热词提示）与显式纠错别名（单次扫描防级联）
+[glossary]
+terms = [
+    "SystemVerilog",
+    "Vivado",
+    "XDC",
+    "T3 Code",
+    "staging",
+    "prod",
+]
+
+[glossary.aliases]
+"system verilog" = "SystemVerilog"
+"维瓦多" = "Vivado"
+"xdc" = "XDC"
