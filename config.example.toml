@@ -25,10 +25,11 @@ auto_expand_draft = true
 asr_num_threads = 6
 
 # 可选：保守意图整理端点（OpenAI 兼容 /v1/chat/completions，默认关闭即纯离线规则模式）
+# 推荐本地部署：llama-server + Qwen3-4B-Instruct-2507 GGUF（纯指令非思考模型，无 <think> 延迟）。
 # 非 loopback（远端）端点必须显式设置 allow_remote = true。
 # [polish]
 # endpoint = "http://127.0.0.1:8080/v1"
-# model = "qwen-polish"
+# model = "Qwen3-4B-Instruct-2507"
 # timeout_ms = 8000
 # allow_remote = false
 # api_key_env = "MIAOTYPE_POLISH_API_KEY"

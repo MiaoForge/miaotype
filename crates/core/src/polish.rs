@@ -153,24 +153,109 @@ pub fn polish_with_fallback(
 
     let request = PolishRequest::new(layer1_text, matched_terms.to_vec());
     match provider.polish(&request) {
-        Ok(resp) => {
-            let trimmed = resp.text.trim();
-            if trimmed.is_empty() {
-                PolishOutcome::Degraded {
-                    text: layer1_text.to_owned(),
-                    reason: PolishDegradeReason::EmptyOutput,
-                }
-            } else {
-                PolishOutcome::Polished {
-                    text: trimmed.to_owned(),
-                }
-            }
-        }
+        Ok(resp) => match sanitize_polish_output(&resp.text, layer1_text) {
+            Some(cleaned) => PolishOutcome::Polished { text: cleaned },
+            None => PolishOutcome::Degraded {
+                text: layer1_text.to_owned(),
+                reason: PolishDegradeReason::EmptyOutput,
+            },
+        },
         Err(reason) => PolishOutcome::Degraded {
             text: layer1_text.to_owned(),
             reason,
         },
     }
+}
+
+/// Conservatively sanitize local LLM polish outputs before delivery or display.
+///
+/// - Strips paired `<think>...</think>` blocks; truncates unclosed `<think>` tails
+///   so chain-of-thought reasoning never leaks into user input fields.
+/// - Strips accidental outer Markdown code fences when `layer1_text` has none.
+/// - Strips a single symmetric pair of wrapping quotes (`"..."`, `“...”`, `「...」`)
+///   when `layer1_text` does not itself start/end with quotes and the inner text
+///   contains no matching closing quote.
+///
+/// Returns `None` when nothing substantive remains (triggering fallback to Layer 1).
+pub fn sanitize_polish_output(raw: &str, layer1_text: &str) -> Option<String> {
+    let without_think = strip_think_blocks(raw);
+    let mut text = without_think.trim();
+    if text.is_empty() {
+        return None;
+    }
+
+    if !layer1_text.contains("```")
+        && let Some(unwrapped) = strip_outer_code_fence(text)
+    {
+        text = unwrapped.trim();
+    }
+
+    let l1_trimmed = layer1_text.trim();
+    let l1_has_outer_quote = l1_trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '"' | '“' | '「'))
+        || l1_trimmed
+            .chars()
+            .next_back()
+            .is_some_and(|c| matches!(c, '"' | '”' | '」'));
+    if !l1_has_outer_quote {
+        for (open, close) in [('"', '"'), ('“', '”'), ('「', '」')] {
+            if let Some(rest) = text.strip_prefix(open)
+                && let Some(inner) = rest.strip_suffix(close)
+                && !inner.contains(close)
+            {
+                text = inner.trim();
+                break;
+            }
+        }
+    }
+
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_owned())
+    }
+}
+
+fn strip_think_blocks(input: &str) -> String {
+    const OPEN_TAG: &str = "<think>";
+    const CLOSE_TAG: &str = "</think>";
+
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel_open) = lower[cursor..].find(OPEN_TAG) {
+        let open_start = cursor + rel_open;
+        out.push_str(&input[cursor..open_start]);
+        let after_open = open_start + OPEN_TAG.len();
+        match lower[after_open..].find(CLOSE_TAG) {
+            Some(rel_close) => {
+                cursor = after_open + rel_close + CLOSE_TAG.len();
+            }
+            // Unclosed `<think>` (e.g. truncated mid-thought): drop remainder entirely.
+            None => return out,
+        }
+    }
+
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn strip_outer_code_fence(text: &str) -> Option<&str> {
+    let after_open = text.strip_prefix("```")?;
+    let nl_pos = after_open.find('\n')?;
+    let info = after_open[..nl_pos].trim();
+    if info.contains("```") {
+        return None;
+    }
+    let rest = &after_open[nl_pos + 1..];
+    let inner = rest.strip_suffix("```")?;
+    if inner.contains("```") {
+        return None;
+    }
+    Some(inner)
 }
 
 /// Minimal OpenAI-compatible `/chat/completions` HTTP payload.
@@ -521,5 +606,70 @@ mod tests {
             out.degrade_reason(),
             Some(PolishDegradeReason::MissingApiKeyEnv)
         );
+    }
+
+    #[test]
+    fn sanitize_strips_paired_think_blocks_and_degrades_unclosed_think() {
+        let paired = "<think>\n先去掉口癖\n保留否定词\n</think>\n仅将 staging 的超时改为 50 秒。";
+        assert_eq!(
+            sanitize_polish_output(paired, "把 staging 超时改为 50 秒").as_deref(),
+            Some("仅将 staging 的超时改为 50 秒。")
+        );
+
+        let multi = "<THINK>a</THINK>第一行\n<think>b</think>第二行";
+        assert_eq!(
+            sanitize_polish_output(multi, "原文").as_deref(),
+            Some("第一行\n第二行")
+        );
+
+        let unclosed_provider =
+            FakePolishProvider::returning("<think>正在思考超时时间应该保留还是合并");
+        let out = polish_with_fallback("保留 Layer 1 原文", &[], Some(&unclosed_provider));
+        assert_eq!(out.text(), "保留 Layer 1 原文");
+        assert_eq!(out.degrade_reason(), Some(PolishDegradeReason::EmptyOutput));
+    }
+
+    #[test]
+    fn sanitize_strips_accidental_fences_and_quotes_but_preserves_original_wrappers() {
+        assert_eq!(
+            sanitize_polish_output(
+                "```markdown\n1. 检查日志\n2. 跑测试\n```",
+                "第一，检查日志。第二，跑测试。"
+            )
+            .as_deref(),
+            Some("1. 检查日志\n2. 跑测试")
+        );
+        assert_eq!(
+            sanitize_polish_output("\"检查一下 XDC。\"", "检查一下 xdc").as_deref(),
+            Some("检查一下 XDC。")
+        );
+        assert_eq!(
+            sanitize_polish_output("“检查一下 XDC。”", "检查一下 xdc").as_deref(),
+            Some("检查一下 XDC。")
+        );
+        assert_eq!(
+            sanitize_polish_output("「检查一下 XDC。」", "检查一下 xdc").as_deref(),
+            Some("检查一下 XDC。")
+        );
+
+        // Preserve wrappers when layer1_text already has them.
+        assert_eq!(
+            sanitize_polish_output("```\nlet x = 1;\n```", "请保留 ``` 代码块").as_deref(),
+            Some("```\nlet x = 1;\n```")
+        );
+        assert_eq!(
+            sanitize_polish_output("“保留引号”", "“保留引号”").as_deref(),
+            Some("“保留引号”")
+        );
+
+        // Preserve inner matching quotes.
+        assert_eq!(
+            sanitize_polish_output("“不要改”和“别碰”", "不要改和别碰").as_deref(),
+            Some("“不要改”和“别碰”")
+        );
+
+        // Preserve normal multiline list outputs verbatim.
+        let list = "有两点：\n1. 检查日志。\n2. 别改配置。";
+        assert_eq!(sanitize_polish_output(list, list).as_deref(), Some(list));
     }
 }
