@@ -65,17 +65,14 @@ export function shortDateLabel(ymd: string): string {
   return ymd;
 }
 
+/** Match `miaotype_core::format_bytes_human` binary units (`838 MiB`, `2.33 GiB`). */
 export function formatBytesHuman(bytes: number): string {
-  if (bytes >= 1024 * 1024 * 1024) {
-    return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  const GIB = 1024 * 1024 * 1024;
+  const MIB = 1024 * 1024;
+  if (bytes >= GIB) {
+    return `${(bytes / GIB).toFixed(2)} GiB`;
   }
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(0)} MB`;
-  }
-  if (bytes >= 1024) {
-    return `${(bytes / 1024).toFixed(0)} KB`;
-  }
-  return `${bytes} B`;
+  return `${Math.round(bytes / MIB)} MiB`;
 }
 
 export function capabilityStatusLabel(status: CapabilityStatus): string {

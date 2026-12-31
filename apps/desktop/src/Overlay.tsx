@@ -21,6 +21,8 @@ import {
   shouldApplyIncomingDraftText,
   shouldSendOverlaySize,
 } from "./lib/overlay";
+import { CheckIcon, CloseIcon } from "./components/Icons";
+import { platformShortcutLabels, resolveClientPlatform } from "./lib/platform";
 import type {
   OverlayCommand,
   OverlayFrame,
@@ -409,6 +411,9 @@ export function Overlay({ mode }: OverlayProps) {
     };
   }, [snapshot, reportOverlaySize]);
 
+  const platform = resolveClientPlatform();
+  const keys = platformShortcutLabels(platform);
+
   const copySelectedSlice = useCallback((el: HTMLTextAreaElement) => {
     const decision = resolveCopyButtonAction(
       true,
@@ -416,7 +421,7 @@ export function Overlay({ mode }: OverlayProps) {
     );
     if (decision === "selection_unavailable") {
       // Never fall back to CopyFull when the user has an active selection.
-      setCopyFeedback("请聚焦文本框后按 Ctrl+C 复制选区 · 草稿已保留");
+      setCopyFeedback(`请聚焦文本框后按 ${keys.copy} 复制选区 · 草稿已保留`);
       return;
     }
     const selected = el.value.slice(el.selectionStart, el.selectionEnd);
@@ -430,7 +435,7 @@ export function Overlay({ mode }: OverlayProps) {
         setCopyFeedback("选区复制失败 · 草稿已保留");
       },
     );
-  }, [sendCommand]);
+  }, [keys.copy, sendCommand]);
 
   // Window-level capture key listener so shortcuts work across the entire draft window,
   // including when focus moves to any button (matches GTK PropagationPhase::Capture).
@@ -520,7 +525,7 @@ export function Overlay({ mode }: OverlayProps) {
                 title="取消并丢弃录音"
                 onClick={() => sendCommand("Cancel")}
               >
-                ×
+                <CloseIcon size={14} />
               </button>
               <button
                 type="button"
@@ -529,7 +534,7 @@ export function Overlay({ mode }: OverlayProps) {
                 title="结束录音并开始处理"
                 onClick={() => sendCommand("StopRecording")}
               >
-                ✓
+                <CheckIcon size={14} />
               </button>
             </div>
           </div>
@@ -677,6 +682,7 @@ function DraftBarView({
   const stacked = isStackedDraftLayout(localText, snapshot.risk_summaries, effectiveHint);
   const showTtl = snapshot.remaining_ttl_secs <= 15;
   const canPaste = snapshot.capabilities.can_paste;
+  const keys = platformShortcutLabels(resolveClientPlatform());
 
   const handleCopyClick = () => {
     const el = textareaRef.current;
@@ -691,7 +697,7 @@ function DraftBarView({
     }
     if (decision === "selection_unavailable") {
       // Never fall back to CopyFull when the user has an active selection.
-      onCopyFeedback("请按 Ctrl+C 复制选区 · 草稿已保留");
+      onCopyFeedback(`请按 ${keys.copy} 复制选区 · 草稿已保留`);
       return;
     }
     const selected = el!.value.slice(el!.selectionStart, el!.selectionEnd);
@@ -784,7 +790,7 @@ function DraftBarView({
               <button
                 type="button"
                 className="ov-btn-ghost"
-                title="撤销追说修改 (Alt+Z)"
+                title={`撤销追说修改 (${keys.undoVoiceEdit})`}
                 onClick={() => sendCommand("UndoDraftVoiceEdit")}
               >
                 撤销
@@ -795,7 +801,7 @@ function DraftBarView({
               type="button"
               className="ov-btn-ghost"
               disabled={!snapshot.capabilities.can_voice_edit}
-              title={snapshot.capabilities.voice_edit_blocked_reason ?? "追说一句修改草稿 (Alt+R)"}
+              title={snapshot.capabilities.voice_edit_blocked_reason ?? `追说一句修改草稿 (${keys.voiceEdit})`}
               onClick={() => sendCommand("ToggleDraftVoiceEdit")}
             >
               追说
@@ -814,7 +820,7 @@ function DraftBarView({
               <button
                 type="button"
                 className="ov-btn-ghost"
-                title="复制全文或选区 (Ctrl+C)"
+                title={`复制全文或选区 (${keys.copy})`}
                 onMouseDown={(e) => {
                   // Keep textarea selection intact when clicking the Copy button.
                   e.preventDefault();
@@ -830,8 +836,8 @@ function DraftBarView({
               className="ov-btn-primary"
               title={
                 canPaste
-                  ? "粘贴到目标窗口 (Enter)"
-                  : (snapshot.capabilities.paste_blocked_reason ?? "复制全文或选区 (Enter)")
+                  ? `粘贴到目标窗口 (${keys.confirm})`
+                  : (snapshot.capabilities.paste_blocked_reason ?? `复制全文或选区 (${keys.confirm})`)
               }
               onMouseDown={(e) => {
                 if (!canPaste) {

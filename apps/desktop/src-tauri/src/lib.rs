@@ -135,8 +135,8 @@ async fn get_overview() -> Result<SettingsOverviewDto, String> {
         let cfg_path = resolve_config_path().ok_or_else(|| "无法解析配置路径".to_owned())?;
         let (cfg, _) = load_settings_from_path(&cfg_path)?;
         let sock_path = resolve_socket_path();
-        let daemon = probe_daemon_status(&sock_path);
-        let asr = probe_asr_status(&cfg);
+        let mut asr = probe_asr_status(&cfg);
+        let daemon = probe_daemon_status(&sock_path, &mut asr);
         let portal = probe_portal_status(&cfg);
         let autostart = probe_autostart_status();
         let (models_dir, models) = probe_models_catalog(&cfg);
@@ -317,9 +317,82 @@ async fn start_model_download(
     .await
 }
 
+/// Open the config directory in the OS file manager (creates it if missing).
+/// Skipped safely when `MIAOTYPE_DESKTOP_NO_OPEN=1` (CI/tests).
+#[tauri::command]
+async fn open_config_dir() -> Result<(), String> {
+    run_blocking(|| {
+        if std::env::var_os("MIAOTYPE_DESKTOP_NO_OPEN").is_some_and(|v| v == "1") {
+            return Ok(());
+        }
+        let cfg_path = resolve_config_path().ok_or_else(|| "无法解析配置路径".to_owned())?;
+        let dir = cfg_path
+            .parent()
+            .ok_or_else(|| "无法解析配置目录".to_owned())?;
+        std::fs::create_dir_all(dir).map_err(|err| format!("创建配置目录失败：{err}"))?;
+        spawn_os_opener(&dir.to_string_lossy())
+    })
+    .await
+}
+
+/// Open a validated project HTTPS URL in the OS default browser.
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    run_blocking(move || {
+        let allowed = url == GITHUB_REPO_URL || url.starts_with(&format!("{GITHUB_REPO_URL}/"));
+        if !allowed {
+            return Err("仅允许打开项目官方链接".to_owned());
+        }
+        if std::env::var_os("MIAOTYPE_DESKTOP_NO_OPEN").is_some_and(|v| v == "1") {
+            return Ok(());
+        }
+        spawn_os_opener(&url)
+    })
+    .await
+}
+
+fn spawn_os_opener(target: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut cmd = std::process::Command::new("explorer");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("无法打开目标：{err}"))
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(Arc::new(MicTestState::default()))
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                use tauri::Manager;
+                window.state::<Arc<MicTestState>>().cancel_active();
+            }
+        })
+        .setup(|app| {
+            let monitor = app
+                .cursor_position()
+                .ok()
+                .and_then(|p| app.monitor_from_point(p.x, p.y).ok().flatten())
+                .or_else(|| app.primary_monitor().ok().flatten());
+            let area = monitor.map(|m| {
+                let size = m.work_area().size.to_logical::<f64>(m.scale_factor());
+                (size.width.floor() as i32, size.height.floor() as i32)
+            });
+            let size = miaotype_runtime::settings_window::SettingsWindow::fit(area);
+            tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+                .inner_size(size.initial.0.into(), size.initial.1.into())
+                .min_inner_size(size.minimum.0.into(), size.minimum.1.into())
+                .build()?;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_settings,
             save_settings,
@@ -332,6 +405,8 @@ pub fn run() {
             run_mic_test,
             stop_mic_test,
             start_model_download,
+            open_config_dir,
+            open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running miaotype settings");

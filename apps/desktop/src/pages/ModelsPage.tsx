@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { Divider, PageCard, StatusDot, ToggleSwitch } from "../components/Controls";
+import { CheckIcon } from "../components/Icons";
 import { settingsApi } from "../lib/api";
 import { formatBytesHuman } from "../lib/format";
+import { shortModelTag } from "../lib/platform";
 import type {
   ModelDownloadProgressPayload,
   SettingsDto,
@@ -66,7 +68,7 @@ export function ModelsPage({
 
   return (
     <div className="page">
-      <h1 className="page-title">本地模型</h1>
+      <h1 className="page-title" data-tauri-drag-region>本地模型</h1>
 
       <PageCard>
         <span className="card-title">本地引擎</span>
@@ -118,7 +120,7 @@ export function ModelsPage({
       <PageCard>
         <div className="card-head">
           <span className="card-title">模型库</span>
-          <label className="muted" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <label className="checkbox-row muted">
             <input
               type="checkbox"
               checked={mirrorFirst}
@@ -128,57 +130,62 @@ export function ModelsPage({
           </label>
         </div>
 
-        {overview.models.map((model, idx) => {
-          const p = progress[model.id];
-          const pct =
-            p && p.total_bytes > 0
-              ? Math.min(100, Math.round((p.downloaded_bytes / p.total_bytes) * 100))
-              : 0;
-          const isBusy = downloadingId === model.id;
-          return (
-            <div key={model.id} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              {idx > 0 ? <Divider /> : null}
-              <div className="card-row">
-                <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <span className="card-title">{model.display_name}</span>
-                    <span className="badge badge-muted">{model.size_human}</span>
-                    {model.has_sha256 ? (
-                      <span className="badge badge-muted">SHA-256</span>
-                    ) : null}
+        <div className="model-list">
+          {overview.models.map((model) => {
+            const p = progress[model.id];
+            const pct =
+              p && p.total_bytes > 0
+                ? Math.min(100, Math.round((p.downloaded_bytes / p.total_bytes) * 100))
+                : 0;
+            const isBusy = downloadingId === model.id;
+            const shortTag = shortModelTag(model.id, model.description);
+            return (
+              <div key={model.id} className="model-card-row" title={model.description}>
+                <div className="card-row">
+                  <div className="model-info">
+                    <div className="model-title-line">
+                      <span className="card-title">{model.display_name}</span>
+                      <span className="badge badge-muted">{model.size_human}</span>
+                      {model.has_sha256 ? (
+                        <span className="badge badge-muted">SHA-256</span>
+                      ) : null}
+                    </div>
+                    <span className="subtle">{shortTag}</span>
                   </div>
-                  <span className="subtle">{model.description}</span>
+                  {model.installed ? (
+                    <span className="badge badge-green">
+                      <CheckIcon size={12} />
+                      已安装
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-accent btn-download"
+                      disabled={Boolean(downloadingId)}
+                      onClick={() => void handleDownload(model.id)}
+                    >
+                      {isBusy ? "下载中…" : "下载"}
+                    </button>
+                  )}
                 </div>
-                {model.installed ? (
-                  <span className="badge badge-green">✓ 已安装</span>
-                ) : (
-                  <button
-                    type="button"
-                    className="btn btn-accent"
-                    disabled={Boolean(downloadingId)}
-                    onClick={() => void handleDownload(model.id)}
-                  >
-                    {isBusy ? "下载中…" : "下载"}
-                  </button>
-                )}
+                {isBusy && p ? (
+                  <>
+                    <div className="progress">
+                      <div className="progress-fill" style={{ width: `${pct}%` }} />
+                    </div>
+                    <span className="subtle">
+                      {p.stage} · {pct}% ({formatBytesHuman(p.downloaded_bytes)} /{" "}
+                      {formatBytesHuman(p.total_bytes)})
+                    </span>
+                  </>
+                ) : null}
+                {errors[model.id] ? (
+                  <span className="error-text">下载失败：{errors[model.id]}</span>
+                ) : null}
               </div>
-              {isBusy && p ? (
-                <>
-                  <div className="progress">
-                    <div className="progress-fill" style={{ width: `${pct}%` }} />
-                  </div>
-                  <span className="subtle">
-                    {p.stage} · {pct}% ({formatBytesHuman(p.downloaded_bytes)} /{" "}
-                    {formatBytesHuman(p.total_bytes)})
-                  </span>
-                </>
-              ) : null}
-              {errors[model.id] ? (
-                <span className="error-text">下载失败：{errors[model.id]}</span>
-              ) : null}
-            </div>
-          );
-        })}
+            );
+          })}
+        </div>
       </PageCard>
     </div>
   );

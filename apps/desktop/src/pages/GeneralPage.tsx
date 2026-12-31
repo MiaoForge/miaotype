@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Divider, PageCard, SegGroup, StatusDot, SwitchRow, ToggleSwitch } from "../components/Controls";
 import { settingsApi } from "../lib/api";
 import { capabilityStatusLabel } from "../lib/format";
+import { displaySafePath } from "../lib/platform";
 import type {
   AudioDeviceDto,
   PlatformCapabilityReportDto,
@@ -29,6 +30,7 @@ export function GeneralPage({
   const [autostartError, setAutostartError] = useState<string | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckDto | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [diagOpen, setDiagOpen] = useState(false);
   const [diagBusy, setDiagBusy] = useState(false);
   const [diagReport, setDiagReport] = useState<PlatformCapabilityReportDto | null>(null);
@@ -72,6 +74,24 @@ export function GeneralPage({
     }
   };
 
+  const handleOpenConfigDir = async () => {
+    setActionError(null);
+    try {
+      await settingsApi.openConfigDir();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleOpenUrl = async (url: string) => {
+    setActionError(null);
+    try {
+      await settingsApi.openExternalUrl(url);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleDiagnostics = async () => {
     if (diagOpen) {
       setDiagOpen(false);
@@ -87,15 +107,17 @@ export function GeneralPage({
     }
   };
 
+  const safeConfigDir = displaySafePath(settings.config_dir);
+
   return (
-    <div className="page">
-      <h1 className="page-title">通用</h1>
+    <div className="page general-page">
+      <h1 className="page-title" data-tauri-drag-region>通用</h1>
 
       <PageCard>
         <span className="card-title">系统</span>
 
         <div className="card-row" title="登录桌面后自动常驻">
-          <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+          <div className="stack-xs">
             <span className="card-title">开机自动启动</span>
             <span className="subtle">{overview.autostart.detail}</span>
           </div>
@@ -181,7 +203,7 @@ export function GeneralPage({
               onUpdate((prev) => ({ ...prev, recording_max_secs: val }))
             }
             options={[
-              { value: 0, label: "不限" },
+              { value: 0, label: "不限时" },
               { value: 30, label: "30s" },
               { value: 60, label: "60s" },
               { value: 120, label: "120s" },
@@ -210,10 +232,14 @@ export function GeneralPage({
         <Divider />
 
         <div className="card-row">
-          <span className="card-title">配置文件</span>
-          <span className="subtle ellipsis" title={settings.config_path}>
-            {settings.config_path}
-          </span>
+          <span className="card-title" title={safeConfigDir}>配置目录</span>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => void handleOpenConfigDir()}
+          >
+            打开目录
+          </button>
         </div>
         {settings.unknown_keys_preserved ? (
           <span className="subtle">
@@ -230,22 +256,39 @@ export function GeneralPage({
             <span className="badge badge-muted">v{overview.version}</span>
             {updateInfo ? <span className="subtle">{updateInfo.message}</span> : null}
           </div>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={updateChecking}
-            onClick={() => void handleCheckUpdates()}
-          >
-            {updateChecking ? "检查中…" : "检查更新"}
-          </button>
+          <div className="card-row-right">
+            {updateInfo?.release_url ? (
+              <button
+                type="button"
+                className="btn btn-accent"
+                onClick={() => void handleOpenUrl(updateInfo.release_url!)}
+              >
+                打开下载页
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={updateChecking}
+              onClick={() => void handleCheckUpdates()}
+            >
+              {updateChecking ? "检查中…" : "检查更新"}
+            </button>
+          </div>
         </div>
       </PageCard>
 
       <PageCard>
         <div className="card-head">
           <span className="card-title">诊断与关于</span>
-          <div style={{ display: "flex", gap: 8 }}>
-            <span className="badge badge-muted">不开麦 · 不碰剪贴板</span>
+          <div className="card-row-right">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => void handleOpenUrl(overview.repo_url)}
+            >
+              GitHub
+            </button>
             <button
               type="button"
               className="btn btn-secondary"
@@ -255,6 +298,8 @@ export function GeneralPage({
             </button>
           </div>
         </div>
+
+        {actionError ? <span className="error-text">{actionError}</span> : null}
 
         {diagOpen ? (
           diagBusy || !diagReport ? (

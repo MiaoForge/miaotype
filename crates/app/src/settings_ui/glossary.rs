@@ -130,7 +130,7 @@ pub(super) fn build_glossary_page(
 ) -> (GtkBox, ConfigRefresh) {
     const COL_TRIGGER_WIDTH: i32 = 180;
     const COL_TYPE_WIDTH: i32 = 58;
-    const COL_ACTION_WIDTH: i32 = 28;
+    const COL_ACTION_WIDTH: i32 = 36;
 
     let page = GtkBox::new(Orientation::Vertical, 12);
     page.add_css_class("miao-page");

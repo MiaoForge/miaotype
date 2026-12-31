@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Sidebar } from "./components/Sidebar";
+import { Sidebar, SettingsClose } from "./components/Sidebar";
 import { settingsApi } from "./lib/api";
 import { toSettingsPatch } from "./lib/format";
 import { createSerialSaveQueue, type SerialSaveQueue } from "./lib/saveQueue";
@@ -31,6 +31,15 @@ export function App() {
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const saveQueueRef = useRef<SerialSaveQueue | null>(null);
+  const mainScrollRef = useRef<HTMLDivElement | null>(null);
+
+  // Reset shared scroll container strictly when switching pages;
+  // in-page updates preserve the user's current scroll position.
+  useEffect(() => {
+    if (mainScrollRef.current) {
+      mainScrollRef.current.scrollTop = 0;
+    }
+  }, [activePage]);
 
   const showToast = useCallback((tone: ToastState["tone"], text: string) => {
     setToast({ tone, text });
@@ -118,24 +127,20 @@ export function App() {
     [showToast],
   );
 
-  if (loadError) {
+  if (loadError || !settings || !stats || !overview) {
     return (
-      <div className="app-shell" style={{ alignItems: "center", justifyContent: "center" }}>
-        <div className="card" style={{ maxWidth: 420 }}>
-          <span className="card-title">无法加载设置</span>
-          <span className="error-text">{loadError}</span>
-        </div>
+      <div className="app-shell settings-startup" data-tauri-drag-region>
+        <SettingsClose />
+        {loadError ? (
+          <div className="card" role="alert">
+            <span className="card-title">无法加载设置</span>
+            <span className="error-text">{loadError}</span>
+          </div>
+        ) : <span className="muted">正在加载设置…</span>}
       </div>
     );
   }
 
-  if (!settings || !stats || !overview) {
-    return (
-      <div className="app-shell" style={{ alignItems: "center", justifyContent: "center" }}>
-        <span className="muted">正在加载喵言设置…</span>
-      </div>
-    );
-  }
 
   return (
     <div className="app-shell">
@@ -144,11 +149,15 @@ export function App() {
         onSelect={setActivePage}
         version={overview.version}
         isFullyOffline={settings.is_fully_offline}
+        asrState={overview.asr.state}
         daemonOnline={overview.daemon.online}
       />
 
       <main className="main-area">
-        <div className="main-scroll">
+        <div
+          ref={mainScrollRef}
+          className={`main-scroll ${activePage === "glossary" ? "main-scroll-locked" : ""}`}
+        >
           {activePage === "overview" ? (
             <OverviewPage
               settings={settings}

@@ -24,7 +24,7 @@ import tempfile
 import time
 
 
-DEFAULT_BIN = pathlib.Path(__file__).resolve().parent.parent / "apps/desktop/src-tauri/target/debug/overlay"
+DEFAULT_BIN = pathlib.Path(__file__).resolve().parent.parent / "apps/desktop/src-tauri/target/debug/miaotype-overlay"
 
 
 def build_synthetic_draft_frame(seq: int) -> dict:
@@ -115,7 +115,37 @@ def expect_visibility(pid: int, visible: bool) -> None:
     raise RuntimeError(f"expected visible={visible} for draft window")
 
 
-def run_smoke(binary: pathlib.Path, ready_timeout: float, exit_timeout: float) -> None:
+def check_settings_size(binary: pathlib.Path, env: dict[str, str], timeout: float) -> None:
+    """Verify the actual X11 size hints on the CI desktop at 100% scale."""
+    with subprocess.Popen([str(binary)], env={**env, "LC_ALL": "C.UTF-8", "GDK_SCALE": "1"},
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+        try:
+            window = subprocess.check_output(
+                ["xdotool", "search", "--sync", "--onlyvisible", "--all", "--pid",
+                 str(proc.pid), "--name", "^MiaoType Settings$"], timeout=timeout,
+            ).splitlines()[0].decode()
+            geometry = subprocess.check_output(
+                ["xdotool", "getwindowgeometry", "--shell", window], text=True, timeout=3,
+            ).splitlines()
+            hints = subprocess.check_output(
+                ["xprop", "-id", window, "WM_NORMAL_HINTS"], text=True, timeout=3,
+                env={**env, "LC_ALL": "C"},
+            )
+            if not {"WIDTH=1000", "HEIGHT=760"}.issubset(geometry):
+                raise RuntimeError(f"unexpected settings geometry: {geometry}")
+            if "minimum size: 920 by 700" not in hints:
+                raise RuntimeError(f"unexpected settings size hints: {hints}")
+            print("ok: MiaoType Settings opened at 1000x760 with minimum 920x700")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def run_smoke(binary: pathlib.Path, ready_timeout: float, exit_timeout: float,
+              check_settings: bool = False) -> None:
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise FileNotFoundError(
             f"overlay binary not executable: {binary}\n"
@@ -143,6 +173,9 @@ def run_smoke(binary: pathlib.Path, ready_timeout: float, exit_timeout: float) -
         env["MIAOTYPE_DESKTOP_NO_MIC"] = "1"
         # Do not force sandbox bypass flags; rely on the host's Xvfb/D-Bus isolation.
         env.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
+
+        if check_settings:
+            check_settings_size(binary.with_name("miaotype-desktop"), env, ready_timeout)
 
         proc = subprocess.Popen(
             [str(binary), "draft"],
@@ -196,7 +229,7 @@ def main() -> int:
         "--bin",
         type=pathlib.Path,
         default=DEFAULT_BIN,
-        help="Path to the compiled `overlay` binary (default: apps/desktop/src-tauri/target/debug/overlay).",
+        help="Path to the compiled `miaotype-overlay` binary (default: apps/desktop/src-tauri/target/debug/miaotype-overlay).",
     )
     parser.add_argument(
         "--ready-timeout",
@@ -216,6 +249,8 @@ def main() -> int:
         help="Validate synthetic JSON frame schema without launching a GUI process.",
     )
     parser.add_argument("--confirm-isolated-display", action="store_true")
+    parser.add_argument("--check-settings", action="store_true",
+                        help="Also verify settings geometry on a 1280x900 Xvfb desktop")
     args = parser.parse_args()
 
     if args.self_check:
@@ -229,7 +264,7 @@ def main() -> int:
     if not args.confirm_isolated_display or not os.environ.get("DISPLAY"):
         parser.error("use xvfb-run with --confirm-isolated-display")
     try:
-        run_smoke(args.bin.resolve(), args.ready_timeout, args.exit_timeout)
+        run_smoke(args.bin.resolve(), args.ready_timeout, args.exit_timeout, args.check_settings)
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react";
 import { PageCard, SwitchRow } from "../components/Controls";
 import { stylePreviewSample } from "../lib/stylePreview";
 import type { Conciseness, SettingsDto, Tone } from "../types/settings";
@@ -19,16 +20,17 @@ export function StylePage({ settings, onUpdate }: StylePageProps) {
 
   return (
     <div className="page">
-      <h1 className="page-title">表达风格</h1>
+      <h1 className="page-title" data-tauri-drag-region>表达风格</h1>
 
-      <PageCard>
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+      <PageCard className="card-spacious">
+        <div className="slider-group">
           <label className="card-title" htmlFor="conciseness-slider">
             语言精炼度
           </label>
           <input
             id="conciseness-slider"
             className="slider"
+            style={{ "--slider-pct": `${cIdx * 50}%` } as CSSProperties}
             type="range"
             min={0}
             max={2}
@@ -42,6 +44,11 @@ export function StylePage({ settings, onUpdate }: StylePageProps) {
               }));
             }}
           />
+          <div className="tick-marks" aria-hidden="true">
+            <span />
+            <span />
+            <span />
+          </div>
           <div className="ticks-row">
             {CONCISENESS_LABELS.map((lbl, idx) => (
               <span key={lbl} className={idx === cIdx ? "active" : ""}>
@@ -51,13 +58,14 @@ export function StylePage({ settings, onUpdate }: StylePageProps) {
           </div>
         </div>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
+        <div className="slider-group">
           <label className="card-title" htmlFor="tone-slider">
             语气严谨度
           </label>
           <input
             id="tone-slider"
             className="slider"
+            style={{ "--slider-pct": `${tIdx * 50}%` } as CSSProperties}
             type="range"
             min={0}
             max={2}
@@ -71,6 +79,11 @@ export function StylePage({ settings, onUpdate }: StylePageProps) {
               }));
             }}
           />
+          <div className="tick-marks" aria-hidden="true">
+            <span />
+            <span />
+            <span />
+          </div>
           <div className="ticks-row">
             {TONE_LABELS.map((lbl, idx) => (
               <span key={lbl} className={idx === tIdx ? "active" : ""}>
@@ -80,7 +93,7 @@ export function StylePage({ settings, onUpdate }: StylePageProps) {
           </div>
         </div>
 
-        <div className="preview-well" style={{ marginTop: 8 }}>
+        <div className="preview-well">
           <div className="preview-raw">口述：{preview.raw}</div>
           <div className="preview-out">整理：{preview.output}</div>
         </div>

@@ -1,55 +1,63 @@
 import type { SettingsPageId } from "../types/settings";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { isTauriRuntime } from "../lib/api";
+import { BrandMark, CloseIcon, NavIcon } from "./Icons";
 
 interface SidebarProps {
   activePage: SettingsPageId;
   onSelect: (page: SettingsPageId) => void;
   version: string;
   isFullyOffline: boolean;
+  asrState: string;
   daemonOnline: boolean;
 }
 
-const NAV_ITEMS: { id: SettingsPageId; icon: string; label: string }[] = [
-  { id: "overview", icon: "◈", label: "总览" },
-  { id: "style", icon: "✦", label: "表达风格" },
-  { id: "shortcuts", icon: "⌘", label: "快捷键与指令" },
-  { id: "glossary", icon: "◫", label: "个人词表" },
-  { id: "models", icon: "◎", label: "本地模型" },
-  { id: "general", icon: "⚙", label: "通用" },
+const NAV_ITEMS: { id: SettingsPageId; label: string }[] = [
+  { id: "overview", label: "总览" },
+  { id: "style", label: "表达风格" },
+  { id: "shortcuts", label: "快捷键与指令" },
+  { id: "glossary", label: "个人词表" },
+  { id: "models", label: "本地模型" },
+  { id: "general", label: "通用" },
 ];
+
+export function resolveSidebarStatus(
+  isFullyOffline: boolean,
+  asrState: string,
+): { tone: "ok" | "warn"; label: string } {
+  if (!isFullyOffline) {
+    return { tone: "warn", label: "已启用远端整理" };
+  }
+  if (asrState === "ready") {
+    return { tone: "ok", label: "本地离线就绪" };
+  }
+  if (asrState === "files_present") {
+    return { tone: "warn", label: "模型未确认加载" };
+  }
+  if (asrState === "missing_files") {
+    return { tone: "warn", label: "模型文件缺失" };
+  }
+  return { tone: "warn", label: "未配置语音模型" };
+}
 
 export function Sidebar({
   activePage,
   onSelect,
   version,
   isFullyOffline,
+  asrState,
   daemonOnline,
 }: SidebarProps) {
+  const pill = resolveSidebarStatus(isFullyOffline, asrState);
   return (
-    <aside className="sidebar">
-      <div className="brand">
-        <svg
-          className="brand-mark"
-          viewBox="0 0 24 24"
-          fill="none"
-          aria-hidden="true"
-        >
-          <path
-            d="M4 18V7.5L8.2 10.5H15.8L20 7.5V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z"
-            stroke="currentColor"
-            strokeWidth="1.75"
-            strokeLinejoin="round"
-          />
-          <path
-            d="M9 13.5v3M12 11.5v5M15 13.5v3"
-            stroke="currentColor"
-            strokeWidth="1.75"
-            strokeLinecap="round"
-          />
-        </svg>
-        <div>
+    <aside className="sidebar" data-tauri-drag-region>
+      <div className="brand" data-tauri-drag-region>
+        <BrandMark size={26} />
+        <div className="brand-copy">
           <div className="brand-title">MiaoType 喵言</div>
           <div className="brand-sub">v{version}</div>
         </div>
+        <SettingsClose />
       </div>
 
       <nav className="nav-list" aria-label="设置导航">
@@ -62,7 +70,7 @@ export function Sidebar({
             onClick={() => onSelect(item.id)}
           >
             <span className="nav-icon" aria-hidden="true">
-              {item.icon}
+              <NavIcon id={item.id} size={17} />
             </span>
             <span>{item.label}</span>
           </button>
@@ -71,13 +79,23 @@ export function Sidebar({
 
       <div className="sidebar-footer">
         <div
-          className={`status-pill ${isFullyOffline ? "" : "warn"}`}
+          className={`status-pill ${pill.tone === "warn" ? "warn" : ""}`}
           title={daemonOnline ? "本地守护进程在线" : "本地守护进程未连接"}
         >
-          <span className={`dot ${isFullyOffline ? "dot-ok" : "dot-warn"}`} />
-          <span>{isFullyOffline ? "本地离线配置" : "已启用远端整理"}</span>
+          <span className={`dot ${pill.tone === "ok" ? "dot-ok" : "dot-warn"}`} />
+          <span className="ellipsis">{pill.label}</span>
         </div>
       </div>
     </aside>
+  );
+}
+
+export function SettingsClose() {
+  if (!isTauriRuntime()) return null;
+  return (
+    <button type="button" className="settings-close" title="关闭设置" aria-label="关闭设置"
+      onClick={() => void getCurrentWindow().close()}>
+      <CloseIcon size={16} />
+    </button>
   );
 }

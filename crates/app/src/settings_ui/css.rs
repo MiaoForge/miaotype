@@ -15,40 +15,20 @@ window.miao-settings-window {
     border: 1px solid rgba(255, 255, 255, 0.08);
 }
 
-headerbar.miao-headerbar {
-    background-image: none;
-    background-color: #12141E;
+button.miao-settings-close {
+    background: transparent;
     border: none;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
     box-shadow: none;
+    border-radius: 8px;
+    color: #94A3B8;
+    min-width: 36px;
     min-height: 36px;
-    padding: 0 10px;
-}
-
-headerbar.miao-headerbar windowcontrols button {
-    background-image: none;
-    background-color: rgba(255, 255, 255, 0.06);
-    border: none;
-    box-shadow: none;
-    outline: none;
-    border-radius: 999px;
-    color: #94A3B8;
-    min-width: 24px;
-    min-height: 24px;
     padding: 0;
-    margin: 0 2px;
-    transition: all 140ms ease;
 }
 
-headerbar.miao-headerbar windowcontrols button:hover {
-    background-color: rgba(244, 63, 94, 0.24);
+button.miao-settings-close:hover {
+    background: rgba(244, 63, 94, 0.24);
     color: #FFE4E6;
-}
-
-.miao-header-title {
-    color: #94A3B8;
-    font-size: 12px;
-    font-weight: 600;
 }
 
 .miao-settings-root {
@@ -321,8 +301,8 @@ button.miao-card-clickable:hover {
 }
 
 switch.miao-switch {
-    min-width: 40px;
-    min-height: 22px;
+    min-width: 44px;
+    min-height: 24px;
     border-radius: 999px;
     background-image: none;
     background-color: #2A2F42;
@@ -343,8 +323,8 @@ switch.miao-switch:disabled {
 }
 
 switch.miao-switch slider {
-    min-width: 16px;
-    min-height: 16px;
+    min-width: 20px;
+    min-height: 20px;
     border-radius: 999px;
     background-image: none;
     background-color: #F8FAFC;
@@ -391,6 +371,7 @@ button.miao-btn-accent:hover {
     background-image: linear-gradient(135deg, #8B7AFF, #6B78E0);
 }
 
+.miao-settings-window dropdown > button,
 button.miao-btn-secondary {
     background-image: none;
     background-color: rgba(255, 255, 255, 0.06);
@@ -401,11 +382,12 @@ button.miao-btn-secondary {
     outline: none;
     color: #E2E8F0;
     font-size: 12.5px;
-    padding: 4px 11px;
-    min-height: 28px;
+    padding: 4px 13px;
+    min-height: 30px;
     transition: all 140ms ease;
 }
 
+.miao-settings-window dropdown > button:hover,
 button.miao-btn-secondary:hover {
     background-image: none;
     background-color: rgba(255, 255, 255, 0.12);
@@ -421,9 +403,9 @@ button.miao-chip-remove {
     outline: none;
     color: #64748B;
     font-size: 13px;
-    padding: 0 4px;
-    min-width: 24px;
-    min-height: 24px;
+    padding: 0 2px;
+    min-width: 32px;
+    min-height: 32px;
     transition: all 140ms ease;
 }
 
@@ -449,10 +431,10 @@ button.miao-seg-btn {
     text-shadow: none;
     outline: none;
     color: #94A3B8;
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 500;
     padding: 3px 12px;
-    min-height: 24px;
+    min-height: 28px;
     transition: all 140ms ease;
 }
 
@@ -486,7 +468,7 @@ entry.miao-search-entry {
     outline: none;
     color: #F8FAFC;
     padding: 2px 8px;
-    min-height: 32px;
+    min-height: 34px;
     font-size: 12.5px;
     transition: all 140ms ease;
 }
@@ -591,7 +573,7 @@ entry.miao-search-entry image {
 }
 
 button.miao-btn-download {
-    min-height: 28px;
+    min-height: 32px;
     padding: 3px 14px;
 }
 

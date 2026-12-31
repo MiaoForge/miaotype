@@ -1,5 +1,6 @@
 import { useMemo, useState, type FormEvent } from "react";
 import { SegGroup } from "../components/Controls";
+import { CloseIcon, SearchIcon } from "../components/Icons";
 import { buildGlossaryRows, type GlossaryFilter } from "../lib/glossary";
 import type { SettingsDto } from "../types/settings";
 
@@ -55,7 +56,7 @@ export function GlossaryPage({ settings, onUpdateGlossary }: GlossaryPageProps) 
     <div className="page fill-height">
       <div className="page-header-row">
         <div>
-          <h1 className="page-title">个人词表</h1>
+          <h1 className="page-title" data-tauri-drag-region>个人词表</h1>
           <p className="page-sub">
             {settings.glossary.terms.length} 术语 ·{" "}
             {Object.keys(settings.glossary.aliases).length} 纠错
@@ -74,13 +75,16 @@ export function GlossaryPage({ settings, onUpdateGlossary }: GlossaryPageProps) 
       </div>
 
       <form className="dict-toolbar" onSubmit={handleAdd}>
-        <input
-          className="input"
-          type="search"
-          placeholder="搜索术语或听错词…"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
+        <div className="search-wrap">
+          <SearchIcon size={15} className="search-icon" />
+          <input
+            className="input search-input"
+            type="search"
+            placeholder="搜索术语或听错词…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </div>
         <div className="dict-add-row">
           <input
             className="input"
@@ -96,7 +100,7 @@ export function GlossaryPage({ settings, onUpdateGlossary }: GlossaryPageProps) 
             value={trigger}
             onChange={(e) => setTrigger(e.target.value)}
           />
-          <button type="submit" className="btn btn-accent">
+          <button type="submit" className="btn btn-accent btn-primary-lg">
             + 添加
           </button>
         </div>
@@ -121,11 +125,13 @@ export function GlossaryPage({ settings, onUpdateGlossary }: GlossaryPageProps) 
             rows.map((row) =>
               row.kind === "alias" ? (
                 <div key={`a:${row.from}`} className="dict-row">
-                  <span className="ellipsis" title={row.to}>
+                  <span className="dict-target ellipsis" title={row.to}>
                     {row.to}
                   </span>
-                  <span className="muted ellipsis" title={row.from}>
-                    ← {row.from}
+                  <span className="dict-trigger-wrap">
+                    <span className="dict-trigger-pill ellipsis" title={row.from}>
+                      ← {row.from}
+                    </span>
                   </span>
                   <span style={{ textAlign: "center" }}>
                     <span className="badge badge-alias">纠错</span>
@@ -146,15 +152,15 @@ export function GlossaryPage({ settings, onUpdateGlossary }: GlossaryPageProps) 
                       })
                     }
                   >
-                    ×
+                    <CloseIcon size={13} />
                   </button>
                 </div>
               ) : (
                 <div key={`t:${row.term}`} className="dict-row">
-                  <span className="ellipsis" title={row.term}>
+                  <span className="dict-target ellipsis" title={row.term}>
                     {row.term}
                   </span>
-                  <span className="subtle">—</span>
+                  <span className="dict-dash">—</span>
                   <span style={{ textAlign: "center" }}>
                     <span className="badge badge-term">热词</span>
                   </span>
@@ -173,7 +179,7 @@ export function GlossaryPage({ settings, onUpdateGlossary }: GlossaryPageProps) 
                       }))
                     }
                   >
-                    ×
+                    <CloseIcon size={13} />
                   </button>
                 </div>
               ),
@@ -182,7 +188,7 @@ export function GlossaryPage({ settings, onUpdateGlossary }: GlossaryPageProps) 
         </div>
       </div>
 
-      <div style={{ textAlign: "right" }}>
+      <div className="dict-footer">
         <span className="subtle">
           {rows.length} / {totalForFilter}
         </span>

@@ -9,6 +9,7 @@ mod delivery;
 pub mod overlay;
 mod platform;
 mod session;
+pub mod settings_window;
 mod snapshot;
 mod types;
 

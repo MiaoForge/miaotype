@@ -1,3 +1,5 @@
+@import "./tokens.css";
+
 html.overlay-mode,
 html.overlay-mode body,
 html.overlay-mode #root {
@@ -18,7 +20,7 @@ html.overlay-mode #root {
   max-width: none;
 }
 
-/* Status capsules matching crates/app/src/ui/css.rs */
+/* Compact status capsules matching crates/app/src/ui/css.rs */
 .ov-capsule {
   display: inline-flex;
   align-items: center;
@@ -27,8 +29,8 @@ html.overlay-mode #root {
   padding: 8px 18px;
   border-radius: var(--capsule-radius);
   background: var(--bg-card);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  color: #f8fafc;
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
   font-size: 14px;
   font-weight: 500;
   white-space: nowrap;
@@ -36,19 +38,19 @@ html.overlay-mode #root {
 
 .ov-capsule-recording {
   padding: 6px 7px 6px 15px;
-  border-radius: 999px;
-  border-color: #393c4b;
-  background: #181a24;
+  border-radius: var(--radius-pill);
+  border-color: var(--border-recording);
+  background: var(--bg-recording);
 }
 
 .ov-capsule-dispatched {
-  background: #13221d;
-  border-color: rgba(52, 211, 153, 0.32);
-  color: #ecfdf5;
+  background: var(--bg-dispatched);
+  border-color: var(--green-border);
+  color: var(--text-dispatched);
 }
 
 .ov-capsule-pending {
-  border-color: rgba(167, 139, 250, 0.35);
+  border-color: var(--accent-border);
 }
 
 .ov-capsule-risk {
@@ -58,8 +60,8 @@ html.overlay-mode #root {
 .ov-dot-recording {
   width: 8px;
   height: 8px;
-  border-radius: 999px;
-  background: #f43f5e;
+  border-radius: var(--radius-pill);
+  background: var(--rose-solid);
   flex-shrink: 0;
 }
 
@@ -73,7 +75,7 @@ html.overlay-mode #root {
 .ov-wave-bar {
   width: 3px;
   border-radius: 2px;
-  background: #fb7185;
+  background: var(--rose);
   transition: height 60ms linear;
 }
 
@@ -81,7 +83,7 @@ html.overlay-mode #root {
   font-family: var(--font-mono);
   font-size: 13px;
   font-weight: 500;
-  color: #e1e3ef;
+  color: var(--text-timer);
   font-variant-numeric: tabular-nums;
 }
 
@@ -94,45 +96,45 @@ html.overlay-mode #root {
 .ov-rec-btn {
   width: 30px;
   height: 30px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   border: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  font-size: 14px;
   padding: 0;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .ov-rec-cancel {
   background: transparent;
-  color: #a7aabc;
+  color: var(--rec-cancel-text);
 }
 
 .ov-rec-cancel:hover {
-  background: #422735;
-  color: #ff98ab;
+  background: var(--rec-cancel-hover-bg);
+  color: var(--rec-cancel-hover-text);
 }
 
 .ov-rec-finish {
-  background: #bab2ff;
-  color: #211d40;
+  background: var(--rec-finish-bg);
+  color: var(--rec-finish-text);
 }
 
 .ov-rec-finish:hover {
-  background: #d3ceff;
+  background: var(--rec-finish-hover-bg);
 }
 
 .ov-rec-finish:active {
-  background: #9a8cf9;
+  background: var(--rec-finish-active-bg);
 }
 
 .ov-spinner {
   width: 14px;
   height: 14px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   border: 2px solid rgba(129, 140, 248, 0.25);
-  border-top-color: #818cf8;
+  border-top-color: var(--indigo-spinner);
   animation: ov-spin 0.8s linear infinite;
 }
 
@@ -143,14 +145,14 @@ html.overlay-mode #root {
 }
 
 .ov-check {
-  color: #34d399;
+  color: var(--green);
   font-weight: 700;
 }
 
 .ov-link-btn {
   border: none;
   background: transparent;
-  color: #6ee7b7;
+  color: var(--green-text);
   font: inherit;
   font-size: 13px;
   cursor: pointer;
@@ -158,10 +160,13 @@ html.overlay-mode #root {
 }
 
 .ov-link-pending {
-  color: #c4b5fd;
+  color: var(--lavender-soft);
 }
 
 .ov-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: none;
   background: transparent;
   color: #8b94a8;
@@ -173,7 +178,7 @@ html.overlay-mode #root {
 }
 
 .ov-icon-btn:hover {
-  color: #f8fafc;
+  color: var(--text-primary);
 }
 
 /* Expanded Draft Bar — single persistent textarea tree across compact & stacked layouts */
@@ -181,9 +186,9 @@ html.overlay-mode #root {
   display: flex;
   flex-direction: column;
   background: var(--bg-card);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  border: 1px solid var(--border-strong);
   border-radius: 15px;
-  color: #f8fafc;
+  color: var(--text-primary);
   min-width: 580px;
   max-width: 776px;
 }
@@ -194,7 +199,7 @@ html.overlay-mode #root {
 }
 
 .ov-draft-card.risk {
-  border-color: rgba(245, 158, 11, 0.3);
+  border-color: var(--amber-border);
 }
 
 .ov-risk-strip {
@@ -202,7 +207,7 @@ html.overlay-mode #root {
   align-items: center;
   gap: 10px;
   padding: 9px 16px;
-  background: rgba(245, 158, 11, 0.08);
+  background: var(--amber-soft);
   border-bottom: 1px solid rgba(245, 158, 11, 0.18);
   border-radius: 14px 14px 0 0;
 }
@@ -211,12 +216,12 @@ html.overlay-mode #root {
   width: 3px;
   height: 15px;
   border-radius: 2px;
-  background: #f59e0b;
+  background: var(--amber-solid);
   flex-shrink: 0;
 }
 
 .ov-risk-title {
-  color: #fbbf24;
+  color: var(--amber);
   font-size: 12.5px;
   font-weight: 600;
   white-space: nowrap;
@@ -224,7 +229,7 @@ html.overlay-mode #root {
 
 .ov-risk-text {
   flex: 1;
-  color: rgba(253, 230, 138, 0.9);
+  color: var(--amber-text);
   font-size: 12.5px;
   line-height: 1.45;
   min-width: 0;
@@ -238,7 +243,7 @@ html.overlay-mode #root {
   border: 1px solid transparent;
   border-radius: 7px;
   background: transparent;
-  color: #fde68a;
+  color: var(--amber-text);
   font: inherit;
   font-size: 12px;
   font-weight: 500;
@@ -286,8 +291,8 @@ html.overlay-mode #root {
   resize: none;
   overflow-y: auto;
   background: transparent;
-  color: #f8fafc;
-  caret-color: #a78bfa;
+  color: var(--text-primary);
+  caret-color: var(--lavender);
   font-family: var(--font-sans);
   font-size: 15px;
   line-height: 1.5;
@@ -296,7 +301,7 @@ html.overlay-mode #root {
 
 .ov-draft-card.stacked .ov-draft-textarea {
   font-size: 16px;
-  color: #e7e9f2;
+  color: var(--text-editor);
   min-height: 54px;
 }
 
@@ -310,7 +315,7 @@ html.overlay-mode #root {
 .ov-draft-card.stacked .ov-draft-controls {
   justify-content: space-between;
   padding: 10px 14px 10px 18px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-top: 1px solid var(--border-subtle);
   background: rgba(255, 255, 255, 0.02);
   border-radius: 0 0 14px 14px;
 }
@@ -332,14 +337,14 @@ html.overlay-mode #root {
 .ov-mode-badge {
   padding: 2px 7px;
   border-radius: 6px;
-  background: rgba(255, 255, 255, 0.06);
-  color: #94a3b8;
+  background: var(--bg-control);
+  color: var(--text-secondary);
   font-size: 11.5px;
   white-space: nowrap;
 }
 
 .ov-hint {
-  color: #94a3b8;
+  color: var(--text-secondary);
   font-size: 11.5px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -349,10 +354,10 @@ html.overlay-mode #root {
 .ov-btn-ghost {
   height: 28px;
   padding: 0 11px;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.06);
-  color: #e2e8f0;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-control);
+  background: var(--bg-control);
+  color: var(--text-strong);
   font: inherit;
   font-size: 12.5px;
   cursor: pointer;
@@ -360,7 +365,7 @@ html.overlay-mode #root {
 }
 
 .ov-btn-ghost:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.11);
+  background: var(--bg-control-hover);
 }
 
 .ov-btn-ghost:disabled {
@@ -371,10 +376,10 @@ html.overlay-mode #root {
 .ov-btn-learn {
   height: 28px;
   padding: 0 9px;
-  border-radius: 8px;
-  border: 1px solid rgba(167, 139, 250, 0.42);
-  background: rgba(123, 104, 255, 0.16);
-  color: #ddd6fe;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--accent-border-strong);
+  background: var(--accent-soft);
+  color: var(--accent-chip-text);
   font: inherit;
   font-size: 12px;
   font-weight: 500;
@@ -385,7 +390,7 @@ html.overlay-mode #root {
 .ov-btn-primary {
   height: 28px;
   padding: 0 12px;
-  border-radius: 8px;
+  border-radius: var(--radius-control);
   border: none;
   background: var(--accent-gradient);
   color: #ffffff;
@@ -399,6 +404,6 @@ html.overlay-mode #root {
 .ov-ttl {
   font-family: var(--font-mono);
   font-size: 11.5px;
-  color: #94a3b8;
+  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
 }

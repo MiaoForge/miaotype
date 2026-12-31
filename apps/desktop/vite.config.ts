@@ -8,6 +8,9 @@ export default defineConfig({
     port: 1420,
     strictPort: true,
     host: "127.0.0.1",
+    fs: {
+      allow: [".", "../../assets/icons"],
+    },
   },
   build: {
     target: "es2022",

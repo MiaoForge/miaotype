@@ -30,8 +30,8 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, HeaderBar, Label, Orientation,
-    Stack, StackTransitionType,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, Label, Orientation, Stack,
+    StackTransitionType,
 };
 use miaotype_core::{Config, UsageStats};
 
@@ -72,23 +72,26 @@ impl SettingsWindow {
     pub fn build(app: &Application, backend: SettingsBackend) -> Self {
         load_settings_css();
 
-        let header_bar = HeaderBar::builder().show_title_buttons(true).build();
-        header_bar.add_css_class("miao-headerbar");
-        header_bar.set_decoration_layout(Some(":close"));
-        let title_widget = Label::new(Some("喵言设置"));
-        title_widget.add_css_class("miao-header-title");
-        header_bar.set_title_widget(Some(&title_widget));
-
+        let area = gtk4::gdk::Display::default()
+            .and_then(|display| display.monitors().item(0))
+            .and_then(|m| m.downcast::<gtk4::gdk::Monitor>().ok())
+            .map(|m| (m.geometry().width(), m.geometry().height()));
+        let size = miaotype_runtime::settings_window::SettingsWindow::fit(area);
         let window = ApplicationWindow::builder()
             .application(app)
             .title("MiaoType Settings")
-            .default_width(840)
-            .default_height(650)
+            .default_width(size.initial.0)
+            .default_height(size.initial.1)
+            .width_request(size.minimum.0)
+            .height_request(size.minimum.1)
             .resizable(true)
             .hide_on_close(!backend.is_demo)
             .build();
         window.add_css_class("miao-settings-window");
-        window.set_titlebar(Some(&header_bar));
+        // Keep client-side resize borders without a separate title row.
+        let empty_bar = GtkBox::new(Orientation::Horizontal, 0);
+        empty_bar.set_visible(false);
+        window.set_titlebar(Some(&empty_bar));
 
         let root = GtkBox::new(Orientation::Horizontal, 0);
         root.add_css_class("miao-settings-root");
@@ -129,7 +132,21 @@ impl SettingsWindow {
         brand_text.append(&title);
         brand_text.append(&sub);
         brand.append(&brand_text);
-        sidebar.append(&brand);
+        brand_text.set_hexpand(true);
+        let close = Button::from_icon_name("window-close-symbolic");
+        close.add_css_class("miao-settings-close");
+        close.set_tooltip_text(Some("关闭设置"));
+        close.set_valign(Align::Center);
+        let weak_window = window.downgrade();
+        close.connect_clicked(move |_| {
+            if let Some(window) = weak_window.upgrade() {
+                window.close();
+            }
+        });
+        brand.append(&close);
+        let handle = gtk4::WindowHandle::new();
+        handle.set_child(Some(&brand));
+        sidebar.append(&handle);
 
         let nav_specs = [
             ("overview", "◈", "总览"),
@@ -541,9 +558,8 @@ mod tests {
             &PortalShortcutsStatus::Disabled,
         );
         assert!(!unready.asr_ok);
-        assert_eq!(unready.asr_action_label, Some("去下载模型"));
+        assert_eq!(unready.asr_detail, "未配置语音模型");
         assert!(unready.shortcut_ok);
-        assert!(unready.needs_recovery);
 
         let ready = summarize_overview_readiness(
             &cfg,
@@ -551,9 +567,8 @@ mod tests {
             &PortalShortcutsStatus::Bound,
         );
         assert!(ready.asr_ok);
-        assert_eq!(ready.asr_action_label, None);
+        assert!(ready.asr_detail.starts_with("已就绪"));
         assert!(ready.shortcut_ok);
-        assert!(!ready.needs_recovery);
 
         let portal_err = summarize_overview_readiness(
             &cfg,
@@ -561,6 +576,6 @@ mod tests {
             &PortalShortcutsStatus::Failed("denied".to_owned()),
         );
         assert!(!portal_err.shortcut_ok);
-        assert!(portal_err.needs_recovery);
+        assert!(portal_err.shortcut_detail.contains("denied"));
     }
 }

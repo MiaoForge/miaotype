@@ -1,0 +1,86 @@
+/* Shared design tokens for settings & overlay surfaces.
+ * Base palette & capsule tokens come from Rust-generated `./theme.css`
+ * (single source of truth extracted from the GTK4 reference theme).
+ */
+@import "./theme.css";
+
+:root {
+  color-scheme: dark;
+
+  /* Surfaces & borders */
+  --bg-well: #10121b;
+  --bg-card-hover: #1e2231;
+  --bg-recording: #181a24;
+  --bg-dispatched: #13221d;
+  --bg-toast: #1e2230;
+  --bg-control: rgba(255, 255, 255, 0.06);
+  --bg-control-hover: rgba(255, 255, 255, 0.12);
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-control: rgba(255, 255, 255, 0.12);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --border-divider: rgba(255, 255, 255, 0.06);
+  --border-recording: #393c4b;
+
+  /* Text */
+  --text-strong: #e2e8f0;
+  --text-editor: #e7e9f2;
+  --text-timer: #e1e3ef;
+  --text-dispatched: #ecfdf5;
+  --text-dim: #475569;
+
+  /* Brand & semantic accents */
+  --accent: #7b68ff;
+  --accent-hover: #8977ff;
+  --accent-soft: rgba(123, 104, 255, 0.18);
+  --accent-soft-strong: rgba(123, 104, 255, 0.22);
+  --accent-text: #ede9fe;
+  --accent-chip-text: #ddd6fe;
+  --accent-border: rgba(167, 139, 250, 0.34);
+  --accent-border-strong: rgba(167, 139, 250, 0.45);
+  --lavender: #a78bfa;
+  --lavender-soft: #c4b5fd;
+  --indigo: #6366f1;
+  --indigo-spinner: #818cf8;
+  --cyan-border: rgba(34, 211, 238, 0.3);
+
+  --green-soft: rgba(52, 211, 153, 0.12);
+  --green-border: rgba(52, 211, 153, 0.32);
+  --green-text: #6ee7b7;
+
+  --amber-soft: rgba(245, 158, 11, 0.1);
+  --amber-border: rgba(245, 158, 11, 0.3);
+  --amber-text: #fde68a;
+  --amber-solid: #f59e0b;
+
+  --rose: #fb7185;
+  --rose-solid: #f43f5e;
+  --rose-soft: rgba(244, 63, 94, 0.14);
+  --rose-border: rgba(244, 63, 94, 0.32);
+  --rose-text: #fca5a5;
+
+  /* Recording action pills */
+  --rec-cancel-text: #a7aabc;
+  --rec-cancel-hover-bg: #422735;
+  --rec-cancel-hover-text: #ff98ab;
+  --rec-finish-bg: #bab2ff;
+  --rec-finish-hover-bg: #d3ceff;
+  --rec-finish-active-bg: #9a8cf9;
+  --rec-finish-text: #211d40;
+
+  /* Tracks & bars */
+  --track-bg: #2a2f42;
+  --bar-bg: #2b3046;
+  --bar-hover-bg: #3b425e;
+
+  /* Radii & sizing */
+  --radius-card: 12px;
+  --radius-well: 9px;
+  --radius-control: 8px;
+  --radius-pill: 999px;
+  --control-height: 36px;
+  --control-height-lg: 40px;
+
+  /* Typography */
+  --font-sans: "Inter", "PingFang SC", "Noto Sans CJK SC", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+}

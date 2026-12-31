@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Divider, MetricCard, PageCard, StatusDot } from "../components/Controls";
+import { ArrowRightIcon } from "../components/Icons";
 import { settingsApi } from "../lib/api";
 import {
   concisenessLabel,
@@ -42,24 +43,25 @@ export function OverviewPage({
   const [micError, setMicError] = useState<string | null>(null);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void settingsApi.listenMicTestLevel((payload) => {
       setLiveLevel(rmsToMeterPercent(payload.current_rms));
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) fn();
+      else unlisten = fn;
     });
     return () => {
+      disposed = true;
       unlisten?.();
       // Release any active mic test capture handle immediately when leaving this page.
       void settingsApi.stopMicTest();
     };
   }, []);
 
-  const asrFilesOk = overview.asr.state === "files_present" || overview.asr.state === "ready";
   const portalConfirmed = overview.portal.state === "available";
   const portalWarn =
     overview.portal.state === "unavailable" || overview.portal.state === "probe_only";
-  const needsRecovery = !asrFilesOk || overview.portal.state === "unavailable";
 
   const saved = formatSavedDuration(stats.estimated_saved_secs);
   const dayValues = stats.last_7_days.map((d) => d.chars);
@@ -88,19 +90,10 @@ export function OverviewPage({
 
   return (
     <div className="page">
-      <h1 className="page-title">总览</h1>
+      <h1 className="page-title" data-tauri-drag-region>总览</h1>
 
-      <PageCard>
-        <div className="card-head">
-          <span className="card-title">当前就绪状态</span>
-          <button
-            type="button"
-            className={`btn ${needsRecovery ? "btn-accent" : "btn-secondary"}`}
-            onClick={() => onNavigate("general")}
-          >
-            诊断自检
-          </button>
-        </div>
+      <PageCard className="readiness-card">
+        <span className="card-title">当前就绪状态</span>
 
         <div className="card-row">
           <div className="card-row-left">
@@ -109,21 +102,12 @@ export function OverviewPage({
           </div>
           <div className="card-row-right">
             <span className="muted ellipsis">{overview.asr.label}</span>
-            {!asrFilesOk ? (
-              <button
-                type="button"
-                className="btn btn-accent"
-                onClick={() => onNavigate("models")}
-              >
-                去配置模型
-              </button>
-            ) : null}
           </div>
         </div>
 
         <Divider />
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        <div className="stack-xs">
           <div className="card-row">
             <div className="card-row-left">
               <StatusDot
@@ -155,8 +139,8 @@ export function OverviewPage({
           </div>
           {testingMic ? (
             <>
-              <div className="progress" aria-label="麦克风实时电平">
-                <div className="progress-fill" style={{ width: `${liveLevel}%` }} />
+              <div className="progress mic-meter" aria-label="麦克风实时电平">
+                <div className="progress-fill mic-meter-fill" style={{ width: `${liveLevel}%` }} />
               </div>
               <span className="subtle">正在检测麦克风音量（5 秒自动停止，不保存音频）…</span>
             </>
@@ -245,17 +229,23 @@ export function OverviewPage({
 
       <div className="grid-2">
         <button type="button" className="quick-jump" onClick={() => onNavigate("style")}>
-          <span className="muted">当前风格</span>
-          <span className="card-title">
-            {concisenessLabel(settings.style.conciseness)} · {toneLabel(settings.style.tone)}
-          </span>
+          <div className="quick-jump-text">
+            <span className="quick-jump-label">当前风格</span>
+            <span className="quick-jump-value">
+              {concisenessLabel(settings.style.conciseness)} · {toneLabel(settings.style.tone)}
+            </span>
+          </div>
+          <ArrowRightIcon size={16} className="quick-jump-arrow" />
         </button>
         <button type="button" className="quick-jump" onClick={() => onNavigate("glossary")}>
-          <span className="muted">个人词表</span>
-          <span className="card-title">
-            {settings.glossary.terms.length} 术语 ·{" "}
-            {Object.keys(settings.glossary.aliases).length} 纠错
-          </span>
+          <div className="quick-jump-text">
+            <span className="quick-jump-label">个人词表</span>
+            <span className="quick-jump-value">
+              {settings.glossary.terms.length} 术语 ·{" "}
+              {Object.keys(settings.glossary.aliases).length} 纠错
+            </span>
+          </div>
+          <ArrowRightIcon size={16} className="quick-jump-arrow" />
         </button>
       </div>
     </div>

@@ -81,7 +81,7 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             libssl-dev \
-            xauth xdotool xvfb \
+            xauth xdotool x11-utils xvfb \
             dbus
 
       - name: Set up Node.js
@@ -120,10 +120,10 @@ jobs:
           cargo test --locked
           cargo build --bins --locked --features tauri/custom-protocol
 
-      - name: Run isolated headless overlay smoke test
+      - name: Run isolated settings and overlay smoke tests
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           WEBKIT_DISABLE_DMABUF_RENDERER: "1"
         run: |
-          dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" \
-            python3 scripts/smoke-desktop.py --confirm-isolated-display --bin apps/desktop/src-tauri/target/debug/overlay
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" \
+            python3 scripts/smoke-desktop.py --confirm-isolated-display --check-settings --bin apps/desktop/src-tauri/target/debug/miaotype-overlay

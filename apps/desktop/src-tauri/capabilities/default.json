@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Minimal permissions for the MiaoType settings client.",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "core:window:allow-start-dragging", "core:window:allow-close"]
 }

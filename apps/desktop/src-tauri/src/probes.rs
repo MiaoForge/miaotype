@@ -114,15 +114,7 @@ pub fn probe_audio_devices() -> AudioDevicesResultDto {
             Duration::from_secs(2),
         ) {
             Ok(out) if out.status.success() => None,
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                Some(if stderr.is_empty() {
-                    format!("枚举音频输入设备失败（pactl 退出码 {}）", out.status)
-                } else {
-                    format!("枚举音频输入设备失败：{stderr}")
-                })
-            }
-            Err(msg) => Some(format!("枚举音频输入设备失败：{msg}")),
+            _ => Some("无法列出输入设备，请检查音频服务或麦克风权限。".to_owned()),
         }
     } else {
         None
@@ -132,11 +124,19 @@ pub fn probe_audio_devices() -> AudioDevicesResultDto {
     AudioDevicesResultDto { devices, error }
 }
 
-pub fn probe_daemon_status(socket_path: &Path) -> DaemonStatusDto {
+pub fn probe_daemon_status(socket_path: &Path, asr: &mut AsrStatusDto) -> DaemonStatusDto {
     #[cfg(unix)]
     {
         match send_request_with_timeout(socket_path, IpcRequest::Ping, Duration::from_millis(400)) {
             Ok(resp) if resp.ok => {
+                if resp.asr_ready == Some(true) && asr.state == "files_present" {
+                    asr.state = "ready".into();
+                    asr.label = "已就绪".into();
+                    asr.detail = format!(
+                        "{} · 已就绪",
+                        asr.model_name.as_deref().unwrap_or("本地模型")
+                    );
+                }
                 let phase = resp.status.map(|s| format!("{:?}", s.phase));
                 DaemonStatusDto {
                     online: true,
@@ -160,7 +160,7 @@ pub fn probe_daemon_status(socket_path: &Path) -> DaemonStatusDto {
     }
     #[cfg(not(unix))]
     {
-        let _ = socket_path;
+        let _ = (socket_path, asr);
         DaemonStatusDto {
             online: false,
             phase: None,
@@ -243,24 +243,39 @@ pub fn probe_models_catalog(cfg: &Config) -> (Option<String>, Vec<ModelEntryDto>
 #[cfg(target_os = "linux")]
 pub fn probe_portal_status(cfg: &Config) -> PortalStatusDto {
     let ver = miaotype_linux::portal_version();
-    format_portal_status(cfg.features.global_shortcuts_portal_enabled, ver)
+    format_portal_status_for("linux", cfg.features.global_shortcuts_portal_enabled, ver)
 }
 
 #[cfg(not(target_os = "linux"))]
 pub fn probe_portal_status(cfg: &Config) -> PortalStatusDto {
-    format_portal_status(cfg.features.global_shortcuts_portal_enabled, None)
+    format_portal_status_for(
+        std::env::consts::OS,
+        cfg.features.global_shortcuts_portal_enabled,
+        None,
+    )
 }
 
-fn format_portal_status(enabled: bool, ver: Option<u32>) -> PortalStatusDto {
+pub(crate) fn format_portal_status_for(
+    platform: &str,
+    enabled: bool,
+    ver: Option<u32>,
+) -> PortalStatusDto {
+    if platform != "linux" {
+        return PortalStatusDto {
+            state: "disabled".to_owned(),
+            label: "由系统快捷键托管（当前平台尚未接入应用内注册）".to_owned(),
+            version: None,
+        };
+    }
     match (enabled, ver) {
         (false, Some(v)) => PortalStatusDto {
             state: "disabled".to_owned(),
-            label: format!("未启用（检测到 Portal v{v}）"),
+            label: "由桌面管理快捷键".into(),
             version: Some(v),
         },
         (false, None) => PortalStatusDto {
             state: "disabled".to_owned(),
-            label: "未启用（使用 WM 外部快捷键）".to_owned(),
+            label: "由桌面管理快捷键".into(),
             version: None,
         },
         (true, Some(v)) if v >= 1 => PortalStatusDto {
@@ -426,5 +441,21 @@ mod tests {
             Duration::from_secs(1),
         );
         assert!(missing.is_err());
+    }
+
+    #[test]
+    fn portal_status_avoids_linux_jargon_on_windows_and_macos() {
+        let win = format_portal_status_for("windows", false, None);
+        assert_eq!(win.state, "disabled");
+        assert!(!win.label.contains("WM"));
+        assert!(!win.label.contains("Portal"));
+
+        let mac = format_portal_status_for("macos", true, None);
+        assert_eq!(mac.state, "disabled");
+        assert!(!mac.label.contains("Portal"));
+
+        let linux = format_portal_status_for("linux", false, Some(1));
+        assert_eq!(linux.label, "由桌面管理快捷键");
+        assert_eq!(linux.version, Some(1));
     }
 }

@@ -102,7 +102,7 @@ function makeMockOverview(): SettingsOverviewDto {
     },
     portal: {
       state: "disabled",
-      label: "未启用（使用 WM 外部快捷键）",
+      label: "未启用（使用外部快捷键）",
       version: null,
     },
     autostart: {
@@ -118,7 +118,7 @@ function makeMockOverview(): SettingsOverviewDto {
         description: "中英混排本地语音识别（sherpa-onnx）",
         kind: "asr_archive",
         size_bytes: 878_702_423,
-        size_human: "838 MB",
+        size_human: "838 MiB",
         installed: false,
         has_sha256: false,
       },
@@ -128,7 +128,7 @@ function makeMockOverview(): SettingsOverviewDto {
         description: "推荐 · 纯指令无思考延迟，适合独显/高配本地整理",
         kind: "llm_gguf",
         size_bytes: 2_497_281_120,
-        size_human: "2.3 GB",
+        size_human: "2.33 GiB",
         installed: false,
         has_sha256: true,
       },
@@ -138,7 +138,7 @@ function makeMockOverview(): SettingsOverviewDto {
         description: "轻量 · 低显存/核显本地整理模型",
         kind: "llm_gguf",
         size_bytes: 1_107_409_472,
-        size_human: "1.0 GB",
+        size_human: "1.03 GiB",
         installed: false,
         has_sha256: true,
       },
@@ -325,5 +325,15 @@ export const settingsApi = {
     return listen<ModelDownloadProgressPayload>("model-download-progress", (ev) => {
       cb(ev.payload);
     });
+  },
+
+  async openConfigDir(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>("open_config_dir");
+  },
+
+  async openExternalUrl(url: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>("open_external_url", { url });
   },
 };

@@ -30,11 +30,9 @@ const MIC_TEST_DURATION_SECS: u64 = 5;
 pub struct OverviewReadinessSummary {
     pub asr_ok: bool,
     pub asr_detail: String,
-    pub asr_action_label: Option<&'static str>,
     pub mic_label: String,
     pub shortcut_ok: bool,
     pub shortcut_detail: String,
-    pub needs_recovery: bool,
 }
 
 /// Compute honest, user-facing readiness summary from live runtime status and config.
@@ -43,25 +41,21 @@ pub fn summarize_overview_readiness(
     asr: &AsrEngineStatus,
     portal: &PortalShortcutsStatus,
 ) -> OverviewReadinessSummary {
-    let (asr_ok, asr_detail, asr_action_label) = match asr {
+    let (asr_ok, asr_detail) = match asr {
         AsrEngineStatus::Ready { .. } => {
             let polish_note = match &cfg.polish {
                 Some(pc) if pc.enabled && pc.is_remote() => "已就绪 · 远端整理已配置",
                 Some(pc) if pc.enabled => "已就绪 · 本地整理已启用",
                 _ => "已就绪 · 纯离线规则",
             };
-            (true, polish_note.to_owned(), None)
+            (true, polish_note.to_owned())
         }
-        AsrEngineStatus::Loading => (false, "语音模型加载中…".to_owned(), None),
-        AsrEngineStatus::Unconfigured => (false, "未配置语音模型".to_owned(), Some("去下载模型")),
-        AsrEngineStatus::MissingFiles(missing) => (
-            false,
-            format!("模型文件缺失（{}）", missing.join(", ")),
-            Some("去修复模型"),
-        ),
-        AsrEngineStatus::LoadFailed(reason) => {
-            (false, format!("加载失败：{reason}"), Some("查看模型页"))
+        AsrEngineStatus::Loading => (false, "语音模型加载中…".to_owned()),
+        AsrEngineStatus::Unconfigured => (false, "未配置语音模型".to_owned()),
+        AsrEngineStatus::MissingFiles(missing) => {
+            (false, format!("模型文件缺失（{}）", missing.join(", ")))
         }
+        AsrEngineStatus::LoadFailed(reason) => (false, format!("加载失败：{reason}")),
     };
 
     let mic_label = cfg
@@ -93,15 +87,12 @@ pub fn summarize_overview_readiness(
             }
         };
 
-    let needs_recovery = !asr_ok || !shortcut_ok;
     OverviewReadinessSummary {
         asr_ok,
         asr_detail,
-        asr_action_label,
         mic_label,
         shortcut_ok,
         shortcut_detail,
-        needs_recovery,
     }
 }
 
@@ -148,21 +139,10 @@ pub(super) fn build_overview_page(
     // Priority Card 1: Live readiness, built-in mic test, shortcuts status & error recovery.
     let ready_card = GtkBox::new(Orientation::Vertical, 10);
     ready_card.add_css_class("miao-card");
-    let ready_head = GtkBox::new(Orientation::Horizontal, 8);
     let ready_title = Label::new(Some("当前就绪状态"));
     ready_title.add_css_class("miao-card-title");
-    ready_title.set_hexpand(true);
     ready_title.set_halign(Align::Start);
-    let recovery_diag_btn = Button::with_label("诊断自检");
-    recovery_diag_btn.add_css_class("miao-btn-secondary");
-    recovery_diag_btn.set_valign(Align::Center);
-    {
-        let sw = Rc::clone(&switch_page);
-        recovery_diag_btn.connect_clicked(move |_| sw("general"));
-    }
-    ready_head.append(&ready_title);
-    ready_head.append(&recovery_diag_btn);
-    ready_card.append(&ready_head);
+    ready_card.append(&ready_title);
 
     // Row 1: ASR & polish readiness
     let asr_row = GtkBox::new(Orientation::Horizontal, 10);
@@ -176,18 +156,9 @@ pub(super) fn build_overview_page(
     asr_detail.set_hexpand(true);
     asr_detail.set_halign(Align::End);
     asr_detail.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-    let asr_fix_btn = Button::with_label("去下载模型");
-    asr_fix_btn.add_css_class("miao-btn-accent");
-    asr_fix_btn.set_valign(Align::Center);
-    asr_fix_btn.set_visible(false);
-    {
-        let sw = Rc::clone(&switch_page);
-        asr_fix_btn.connect_clicked(move |_| sw("models"));
-    }
     asr_row.append(&asr_dot);
     asr_row.append(&asr_lbl);
     asr_row.append(&asr_detail);
-    asr_row.append(&asr_fix_btn);
     ready_card.append(&asr_row);
     ready_card.append(&row_divider());
 
@@ -206,6 +177,7 @@ pub(super) fn build_overview_page(
     mic_detail.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     let mic_test_btn = Button::with_label("试音");
     mic_test_btn.add_css_class("miao-btn-secondary");
+    mic_test_btn.set_width_request(88);
     mic_test_btn.set_valign(Align::Center);
     mic_test_btn.set_tooltip_text(Some("测试麦克风音量 5 秒（自动停止，不保存也不识别音频）"));
     mic_row.append(&mic_dot);
@@ -242,6 +214,7 @@ pub(super) fn build_overview_page(
     sc_detail.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     let sc_btn = Button::with_label("去配置");
     sc_btn.add_css_class("miao-btn-secondary");
+    sc_btn.set_width_request(88);
     sc_btn.set_valign(Align::Center);
     {
         let sw = Rc::clone(&switch_page);
@@ -616,25 +589,10 @@ pub(super) fn build_overview_page(
 
         set_dot_state(&asr_dot, summary.asr_ok);
         asr_detail.set_text(&summary.asr_detail);
-        if let Some(action_lbl) = summary.asr_action_label {
-            asr_fix_btn.set_label(action_lbl);
-            asr_fix_btn.set_visible(true);
-        } else {
-            asr_fix_btn.set_visible(false);
-        }
-
         mic_detail.set_text(&summary.mic_label);
 
         set_dot_state(&sc_dot, summary.shortcut_ok);
         sc_detail.set_text(&summary.shortcut_detail);
-
-        if summary.needs_recovery {
-            recovery_diag_btn.add_css_class("miao-btn-accent");
-            recovery_diag_btn.remove_css_class("miao-btn-secondary");
-        } else {
-            recovery_diag_btn.remove_css_class("miao-btn-accent");
-            recovery_diag_btn.add_css_class("miao-btn-secondary");
-        }
 
         let today = miaotype_core::today_local_date_string();
         today_num.set_text(&stats.today_chars(&today).to_string());

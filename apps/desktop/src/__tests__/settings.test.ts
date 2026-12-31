@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { settingsApi } from "../lib/api";
 import {
+  formatBytesHuman,
   formatChartScaleTicks,
   formatSavedDuration,
   normalizeBarHeights,
@@ -20,6 +21,30 @@ describe("settings pure helpers", () => {
     expect(formatSavedDuration(45)).toEqual({ value: "45", unit: "秒" });
     expect(formatSavedDuration(180)).toEqual({ value: "3", unit: "分钟" });
     expect(shortDateLabel("2027-01-01")).toBe("01/01");
+    // Match `miaotype_core::format_bytes_human` binary-unit test fixtures.
+    expect(formatBytesHuman(878_702_423)).toBe("838 MiB");
+    expect(formatBytesHuman(2_497_281_120)).toBe("2.33 GiB");
+    expect(formatBytesHuman(1_107_409_472)).toBe("1.03 GiB");
+  });
+
+  it("produces distinct deterministic outputs for all 9 style combinations", () => {
+    const concisenesses = ["verbatim", "light", "concise"] as const;
+    const tones = ["casual", "balanced", "formal"] as const;
+    const outputs = new Set<string>();
+    for (const conciseness of concisenesses) {
+      for (const tone of tones) {
+        const sample = stylePreviewSample({
+          conciseness,
+          tone,
+          semantic_formatting: true,
+        });
+        expect(sample.raw.length).toBeGreaterThan(0);
+        expect(sample.output.length).toBeGreaterThan(0);
+        outputs.add(sample.output);
+      }
+    }
+    // Verbatim keeps original tone across 3 tones; light+concise produce 6 distinct outputs = 7 total.
+    expect(outputs.size).toBe(7);
   });
 
   it("deduplicates alias targets in All filter while keeping Terms filter independent", () => {

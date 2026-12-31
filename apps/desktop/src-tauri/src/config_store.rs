@@ -60,24 +60,43 @@ const KNOWN_TABLE_KEYS: &[(&str, &[&str])] = &[
 ];
 
 pub fn resolve_config_path() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("MIAOTYPE_CONFIG")
-        && !explicit.is_empty()
-    {
-        return Some(PathBuf::from(explicit));
+    resolve_config_path_from(
+        std::env::var_os("MIAOTYPE_CONFIG").as_deref(),
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("APPDATA").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        std::env::consts::OS,
+    )
+}
+
+pub(crate) fn resolve_config_path_from(
+    explicit: Option<&std::ffi::OsStr>,
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    appdata: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    os: &str,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(p));
     }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
+    if os == "windows"
+        && let Some(dir) = appdata.filter(|v| !v.is_empty())
     {
+        return Some(PathBuf::from(dir).join("miaotype").join("config.toml"));
+    }
+    if let Some(xdg) = xdg_config_home.filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(xdg).join("miaotype").join("config.toml"));
     }
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(|home| {
-            PathBuf::from(home)
-                .join(".config")
+    let home = home.filter(|h| !h.is_empty()).map(PathBuf::from)?;
+    if os == "macos" {
+        return Some(
+            home.join("Library")
+                .join("Application Support")
                 .join("miaotype")
-                .join("config.toml")
-        })
+                .join("config.toml"),
+        );
+    }
+    Some(home.join(".config").join("miaotype").join("config.toml"))
 }
 
 pub fn resolve_socket_path() -> PathBuf {
@@ -645,6 +664,7 @@ future_glossary_tag = "keep-glossary"
             let req: IpcRequest = serde_json::from_str(line.trim()).unwrap();
             seen_srv.lock().unwrap().push(req);
             let resp = miaotype_ipc::IpcResponse {
+                asr_ready: None,
                 ok: true,
                 exit_code: miaotype_ipc::EXIT_OK,
                 notice: None,
@@ -685,5 +705,49 @@ future_glossary_tag = "keep-glossary"
         assert_eq!(res_off.reload_status, ReloadStatus::DaemonOffline);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn resolve_config_path_supports_linux_macos_and_windows() {
+        use std::ffi::OsStr;
+
+        assert_eq!(
+            resolve_config_path_from(
+                Some(OsStr::new("/custom/config.toml")),
+                Some(OsStr::new("/xdg")),
+                Some(OsStr::new("C:\\AppData")),
+                Some(OsStr::new("/home/u")),
+                "linux",
+            ),
+            Some(PathBuf::from("/custom/config.toml"))
+        );
+        assert_eq!(
+            resolve_config_path_from(
+                None,
+                None,
+                Some(OsStr::new("C:\\Users\\u\\AppData\\Roaming")),
+                None,
+                "windows",
+            ),
+            Some(
+                PathBuf::from("C:\\Users\\u\\AppData\\Roaming")
+                    .join("miaotype")
+                    .join("config.toml")
+            )
+        );
+        assert_eq!(
+            resolve_config_path_from(None, None, None, Some(OsStr::new("/Users/u")), "macos"),
+            Some(PathBuf::from(
+                "/Users/u/Library/Application Support/miaotype/config.toml"
+            ))
+        );
+        assert_eq!(
+            resolve_config_path_from(None, Some(OsStr::new("/xdg")), None, None, "linux"),
+            Some(PathBuf::from("/xdg/miaotype/config.toml"))
+        );
+        assert_eq!(
+            resolve_config_path_from(None, None, None, Some(OsStr::new("/home/u")), "linux"),
+            Some(PathBuf::from("/home/u/.config/miaotype/config.toml"))
+        );
     }
 }
