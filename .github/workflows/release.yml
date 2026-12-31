@@ -13,6 +13,8 @@ env:
   CARGO_TERM_COLOR: always
   ARCHIVE_NAME: miaotype-linux-x86_64.tar.gz
   PACKAGE_DIR: miaotype-linux-x86_64
+  NFPM_URL: https://github.com/goreleaser/nfpm/releases/download/v2.41.2/nfpm_2.41.2_Linux_x86_64.tar.gz
+  APPIMAGETOOL_URL: https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
 
 jobs:
   release:
@@ -23,7 +25,6 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Verify tag, workspace version, and release notes
-        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           python3 - <<'PY'
           import os
@@ -31,24 +32,31 @@ jobs:
           import sys
           import tomllib
 
-          ref_name = os.environ["GITHUB_REF_NAME"]
-          expected = ref_name.removeprefix("v")
           with open("Cargo.toml", "rb") as f:
               data = tomllib.load(f)
           actual = data["workspace"]["package"]["version"]
-          if actual != expected:
-              print(f"ERROR: tag `{ref_name}` ({expected}) != Cargo.toml version `{actual}`")
-              sys.exit(1)
 
-          notes_path = pathlib.Path(f"docs/release/releasenote-{expected}.md")
-          if not notes_path.is_file() or not notes_path.read_text(encoding="utf-8").strip():
-              print(f"ERROR: missing or empty release notes file `{notes_path}`")
-              sys.exit(1)
+          ref = os.environ.get("GITHUB_REF", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          is_tag = ref.startswith("refs/tags/v")
 
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
-              env_file.write(f"RELEASE_NOTES_PATH={notes_path}\n")
-
-          print(f"OK: tag `{ref_name}` matches workspace version `{actual}` and found `{notes_path}`.")
+          if is_tag:
+              expected = ref_name.removeprefix("v")
+              if actual != expected:
+                  print(f"ERROR: tag `{ref_name}` ({expected}) != Cargo.toml version `{actual}`")
+                  sys.exit(1)
+              notes_path = pathlib.Path(f"docs/release/releasenote-{expected}.md")
+              if not notes_path.is_file() or not notes_path.read_text(encoding="utf-8").strip():
+                  print(f"ERROR: missing or empty release notes file `{notes_path}`")
+                  sys.exit(1)
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+                  env_file.write(f"VERSION={actual}\n")
+                  env_file.write(f"RELEASE_NOTES_PATH={notes_path}\n")
+              print(f"OK: tag `{ref_name}` matches workspace version `{actual}` and found `{notes_path}`.")
+          else:
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+                  env_file.write(f"VERSION={actual}\n")
+              print(f"OK: workflow_dispatch using workspace version `{actual}`.")
           PY
 
       - name: Install system dependencies
@@ -57,7 +65,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libgtk-4-dev \
             pkg-config \
-            build-essential
+            build-essential \
+            file \
+            desktop-file-utils \
+            curl
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -65,16 +76,38 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Install nfpm and appimagetool
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="$(mktemp -d)"
+          curl -fsSL "${NFPM_URL}" -o "${TOOLS_DIR}/nfpm.tar.gz"
+          tar -xzf "${TOOLS_DIR}/nfpm.tar.gz" -C "${TOOLS_DIR}" nfpm
+          sudo install -m 0755 "${TOOLS_DIR}/nfpm" /usr/local/bin/nfpm
+          curl -fsSL "${APPIMAGETOOL_URL}" -o "${TOOLS_DIR}/appimagetool"
+          sudo install -m 0755 "${TOOLS_DIR}/appimagetool" /usr/local/bin/appimagetool
+          rm -rf "${TOOLS_DIR}"
+          nfpm --version
+
       - name: Run tests
         run: cargo test --workspace
 
       - name: Build release binaries
         run: cargo build --workspace --release
 
-      - name: Package archive and verify safety invariants
+      - name: Package tar.gz, deb, rpm, Arch pkg.tar.zst, and AppImage
         run: |
           set -euo pipefail
-          rm -rf dist "${ARCHIVE_NAME}" "${ARCHIVE_NAME}.sha256" SHA256SUMS
+          DEB_NAME="miaotype_${VERSION}_amd64.deb"
+          RPM_NAME="miaotype-${VERSION}-1.x86_64.rpm"
+          ARCH_NAME="miaotype-${VERSION}-1-x86_64.pkg.tar.zst"
+          APPIMAGE_NAME="MiaoType-${VERSION}-x86_64.AppImage"
+
+          rm -rf dist AppDir \
+                 "${ARCHIVE_NAME}" "${ARCHIVE_NAME}.sha256" \
+                 "${DEB_NAME}" "${RPM_NAME}" "${ARCH_NAME}" "${APPIMAGE_NAME}" \
+                 SHA256SUMS
+
+          # 1. Portable tar.gz (strictly regular files & dirs for in-app updater)
           mkdir -p "dist/${PACKAGE_DIR}/assets/icons" \
                    "dist/${PACKAGE_DIR}/packaging/desktop" \
                    "dist/${PACKAGE_DIR}/packaging/systemd"
@@ -89,12 +122,6 @@ jobs:
 
           tar --no-same-owner -czf "${ARCHIVE_NAME}" -C dist "${PACKAGE_DIR}"
 
-          sha256sum "${ARCHIVE_NAME}" > SHA256SUMS
-          sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256"
-
-          sha256sum -c SHA256SUMS
-          sha256sum -c "${ARCHIVE_NAME}.sha256"
-
           listing="$(tar -tvzf "${ARCHIVE_NAME}")"
           echo "${listing}"
           if echo "${listing}" | grep -qE '^[^-d]'; then
@@ -102,14 +129,57 @@ jobs:
             exit 1
           fi
 
+          # 2–4. Native Linux packages via nfpm (.deb, .rpm, Arch .pkg.tar.zst)
+          nfpm package --config packaging/nfpm.yaml --packager deb --target "${DEB_NAME}"
+          nfpm package --config packaging/nfpm.yaml --packager rpm --target "${RPM_NAME}"
+          nfpm package --config packaging/nfpm.yaml --packager archlinux --target "${ARCH_NAME}"
+
+          # 5. Portable AppImage (uses host GTK4 / PipeWire / Wayland)
+          mkdir -p AppDir/usr/bin \
+                   AppDir/usr/share/applications \
+                   AppDir/usr/share/icons/hicolor/scalable/apps \
+                   AppDir/usr/share/doc/miaotype
+
+          install -m 0755 packaging/appimage/AppRun AppDir/AppRun
+          install -m 0755 target/release/miaotype AppDir/usr/bin/miaotype
+          install -m 0755 target/release/miaotyped AppDir/usr/bin/miaotyped
+          install -m 0644 assets/icons/miaotype.svg AppDir/miaotype.svg
+          install -m 0644 assets/icons/miaotype.svg AppDir/.DirIcon
+          install -m 0644 assets/icons/miaotype.svg AppDir/usr/share/icons/hicolor/scalable/apps/miaotype.svg
+          install -m 0644 config.example.toml AppDir/usr/share/doc/miaotype/config.example.toml
+          install -m 0644 packaging/systemd/miaotype-llm.service.example AppDir/usr/share/doc/miaotype/miaotype-llm.service.example
+
+          sed 's|^Exec=.*|Exec=AppRun|' packaging/desktop/miaotype.desktop > AppDir/miaotype.desktop
+          install -m 0644 AppDir/miaotype.desktop AppDir/usr/share/applications/miaotype.desktop
+          desktop-file-validate AppDir/miaotype.desktop
+
+          APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 appimagetool --no-appstream AppDir "${APPIMAGE_NAME}"
+
+          # Checksums (unified SHA256SUMS + standalone tar.gz sidecar for updater.rs)
+          sha256sum \
+            "${ARCHIVE_NAME}" \
+            "${DEB_NAME}" \
+            "${RPM_NAME}" \
+            "${ARCH_NAME}" \
+            "${APPIMAGE_NAME}" \
+            > SHA256SUMS
+          sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256"
+
+          sha256sum -c SHA256SUMS
+          sha256sum -c "${ARCHIVE_NAME}.sha256"
+
       - name: Upload release artifacts (workflow_dispatch)
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.PACKAGE_DIR }}
+          name: miaotype-linux-x86_64-packages
           path: |
             miaotype-linux-x86_64.tar.gz
             miaotype-linux-x86_64.tar.gz.sha256
+            miaotype_*_amd64.deb
+            miaotype-*-1.x86_64.rpm
+            miaotype-*-1-x86_64.pkg.tar.zst
+            MiaoType-*-x86_64.AppImage
             SHA256SUMS
 
       - name: Publish GitHub Release
@@ -121,4 +191,8 @@ jobs:
           files: |
             miaotype-linux-x86_64.tar.gz
             miaotype-linux-x86_64.tar.gz.sha256
+            miaotype_*_amd64.deb
+            miaotype-*-1.x86_64.rpm
+            miaotype-*-1-x86_64.pkg.tar.zst
+            MiaoType-*-x86_64.AppImage
             SHA256SUMS

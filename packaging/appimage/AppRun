@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+
+HERE="$(dirname "$(readlink -f "$0")")"
+export PATH="$HERE/usr/bin:${PATH:-/usr/bin:/bin}"
+
+if [ "$#" -eq 0 ]; then
+    if ! "$HERE/usr/bin/miaotype" status >/dev/null 2>&1; then
+        "$HERE/usr/bin/miaotyped" >/dev/null 2>&1 &
+        i=0
+        while [ "$i" -lt 20 ]; do
+            if "$HERE/usr/bin/miaotype" status >/dev/null 2>&1; then
+                break
+            fi
+            sleep 0.1
+            i=$((i + 1))
+        done
+    fi
+    exec "$HERE/usr/bin/miaotype" settings
+fi
+
+case "$1" in
+    daemon)
+        shift
+        exec "$HERE/usr/bin/miaotyped" "$@"
+        ;;
+    --*)
+        exec "$HERE/usr/bin/miaotyped" "$@"
+        ;;
+    *)
+        exec "$HERE/usr/bin/miaotype" "$@"
+        ;;
+esac

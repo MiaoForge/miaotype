@@ -1,0 +1,14 @@
+[Unit]
+Description=MiaoType resident voice dictation daemon
+After=graphical-session.target pipewire.service miaotype-llm.service
+Wants=miaotype-llm.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/miaotyped
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

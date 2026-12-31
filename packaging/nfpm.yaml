@@ -1,0 +1,59 @@
+name: miaotype
+arch: amd64
+platform: linux
+version: "${VERSION}"
+release: "1"
+maintainer: "MiaoForge <https://github.com/MiaoForge/miaotype>"
+homepage: "https://github.com/MiaoForge/miaotype"
+license: "MIT OR Apache-2.0"
+description: "Local-first Linux Wayland voice dictation and editable draft assistant."
+
+contents:
+  - src: target/release/miaotype
+    dst: /usr/bin/miaotype
+    file_info:
+      mode: 0755
+  - src: target/release/miaotyped
+    dst: /usr/bin/miaotyped
+    file_info:
+      mode: 0755
+  - src: packaging/desktop/miaotype.desktop
+    dst: /usr/share/applications/miaotype.desktop
+    file_info:
+      mode: 0644
+  - src: assets/icons/miaotype.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/miaotype.svg
+    file_info:
+      mode: 0644
+  - src: packaging/systemd/miaotyped.pkg.service
+    dst: /usr/lib/systemd/user/miaotyped.service
+    file_info:
+      mode: 0644
+  - src: config.example.toml
+    dst: /usr/share/doc/miaotype/config.example.toml
+    file_info:
+      mode: 0644
+  - src: packaging/systemd/miaotype-llm.service.example
+    dst: /usr/share/doc/miaotype/miaotype-llm.service.example
+    file_info:
+      mode: 0644
+
+overrides:
+  deb:
+    depends:
+      - libgtk-4-1
+    recommends:
+      - pipewire
+      - wl-clipboard
+  rpm:
+    depends:
+      - gtk4
+    recommends:
+      - pipewire
+      - wl-clipboard
+  archlinux:
+    depends:
+      - gtk4
+    recommends:
+      - pipewire
+      - wl-clipboard
