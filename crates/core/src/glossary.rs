@@ -74,7 +74,8 @@ pub fn apply_layer1(input: &str, glossary: &GlossaryConfig) -> Layer1Output {
     }
 
     let normalized = normalize_segments(&segments);
-    let cleaned = normalized
+    let unwrapped = strip_spurious_asr_outer_quotes(&normalized);
+    let cleaned = unwrapped
         .split('\n')
         .map(|line| {
             let no_fillers = strip_standalone_fillers_line(line);
@@ -740,6 +741,23 @@ fn needs_space_between(prev: char, next: char) -> bool {
     (is_cjk(prev) && next.is_ascii_alphanumeric()) || (prev.is_ascii_alphanumeric() && is_cjk(next))
 }
 
+fn strip_spurious_asr_outer_quotes(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.contains('\n') {
+        return text.to_owned();
+    }
+    for (open, close) in [('“', '”'), ('"', '"'), ('「', '」')] {
+        if let Some(rest) = trimmed.strip_prefix(open)
+            && let Some(inner) = rest.strip_suffix(close)
+            && !inner.contains(close)
+            && has_substantive_content(inner)
+        {
+            return inner.trim().to_owned();
+        }
+    }
+    text.to_owned()
+}
+
 fn is_cjk_or_ascii_substantive(ch: char) -> bool {
     ch.is_alphanumeric() || is_cjk(ch)
 }
@@ -1220,6 +1238,23 @@ mod tests {
         assert_eq!(
             apply_layer1("首先我想说一下，但没有第二点", &g).text,
             "首先我想说一下，但没有第二点"
+        );
+    }
+
+    #[test]
+    fn strips_spurious_asr_full_utterance_outer_quotes_only() {
+        let g = GlossaryConfig::default();
+        assert_eq!(
+            apply_layer1("“我希望他能够去跑步。”", &g).text,
+            "我希望他能够去跑步。"
+        );
+        assert_eq!(
+            apply_layer1("他说：“我希望他能够去跑步。”", &g).text,
+            "他说：“我希望他能够去跑步。”"
+        );
+        assert_eq!(
+            apply_layer1("“不要改”和“别碰”", &g).text,
+            "“不要改”和“别碰”"
         );
     }
 }
