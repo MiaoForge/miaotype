@@ -1,0 +1,29 @@
+name: 功能建议
+description: 提出新功能、体验改进或桌面兼容性建议
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点
+      description: 描述你遇到的问题，以及当前为什么不好用。
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望交互与方案
+      description: 描述你期望的交互方式、配置项或降级行为。
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: boundaries
+    attributes:
+      label: 产品边界确认
+      options:
+        - label: 我了解 MiaoType 保持独立于输入法框架、默认本地离线，且绝不自动发送回车。
+          required: true

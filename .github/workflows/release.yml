@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  ARCHIVE_NAME: miaotype-linux-x86_64.tar.gz
+  PACKAGE_DIR: miaotype-linux-x86_64
+
+jobs:
+  release:
+    name: Build, Package & Publish (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches workspace version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          import tomllib
+
+          ref_name = os.environ["GITHUB_REF_NAME"]
+          expected = ref_name.removeprefix("v")
+          with open("Cargo.toml", "rb") as f:
+              data = tomllib.load(f)
+          actual = data["workspace"]["package"]["version"]
+          if actual != expected:
+              print(f"ERROR: tag `{ref_name}` ({expected}) != Cargo.toml version `{actual}`")
+              sys.exit(1)
+          print(f"OK: tag `{ref_name}` matches workspace version `{actual}`.")
+          PY
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev \
+            pkg-config \
+            build-essential
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --workspace --release
+
+      - name: Package archive and verify safety invariants
+        run: |
+          set -euo pipefail
+          rm -rf dist "${ARCHIVE_NAME}" "${ARCHIVE_NAME}.sha256" SHA256SUMS
+          mkdir -p "dist/${PACKAGE_DIR}/assets/icons" \
+                   "dist/${PACKAGE_DIR}/packaging/desktop" \
+                   "dist/${PACKAGE_DIR}/packaging/systemd"
+
+          install -m 0755 target/release/miaotype "dist/${PACKAGE_DIR}/miaotype"
+          install -m 0755 target/release/miaotyped "dist/${PACKAGE_DIR}/miaotyped"
+          install -m 0644 config.example.toml "dist/${PACKAGE_DIR}/config.example.toml"
+          install -m 0644 README.md "dist/${PACKAGE_DIR}/README.md"
+          install -m 0644 assets/icons/miaotype.svg "dist/${PACKAGE_DIR}/assets/icons/miaotype.svg"
+          install -m 0644 packaging/desktop/miaotype.desktop "dist/${PACKAGE_DIR}/packaging/desktop/miaotype.desktop"
+          install -m 0644 packaging/systemd/*.example "dist/${PACKAGE_DIR}/packaging/systemd/"
+
+          tar --no-same-owner -czf "${ARCHIVE_NAME}" -C dist "${PACKAGE_DIR}"
+
+          sha256sum "${ARCHIVE_NAME}" > SHA256SUMS
+          sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256"
+
+          sha256sum -c SHA256SUMS
+          sha256sum -c "${ARCHIVE_NAME}.sha256"
+
+          listing="$(tar -tvzf "${ARCHIVE_NAME}")"
+          echo "${listing}"
+          if echo "${listing}" | grep -qE '^[^-d]'; then
+            echo "ERROR: archive contains non-regular file or link!"
+            exit 1
+          fi
+
+      - name: Upload release artifacts (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE_DIR }}
+          path: |
+            miaotype-linux-x86_64.tar.gz
+            miaotype-linux-x86_64.tar.gz.sha256
+            SHA256SUMS
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            miaotype-linux-x86_64.tar.gz
+            miaotype-linux-x86_64.tar.gz.sha256
+            SHA256SUMS
