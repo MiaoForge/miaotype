@@ -126,7 +126,7 @@ fn is_executable(_path: &std::path::Path) -> bool {
     true
 }
 
-type StopCallback = Box<dyn FnOnce() + Send>;
+type StopCallback = Box<dyn FnOnce(bool) + Send>;
 
 /// RAII handle guarding a single active audio capture stream.
 ///
@@ -191,7 +191,7 @@ impl CaptureHandle {
             self.stopped.store(true, Ordering::Release);
         }
         if let Some(cb) = self.stop_cb.take() {
-            cb();
+            cb(drain);
         }
         let res = if let Some(worker) = self.worker.take() {
             worker.join().unwrap_or(Err(AudioError::CaptureFailed {
@@ -402,6 +402,8 @@ impl SystemAudioCapture {
             let mut cmd = Command::new("pw-record");
             cmd.args([
                 "--raw",
+                "--latency",
+                "20ms",
                 "--rate",
                 "16000",
                 "--channels",
@@ -426,7 +428,13 @@ impl SystemAudioCapture {
 
         if command_in_path("parecord") {
             let mut cmd = Command::new("parecord");
-            cmd.args(["--rate=16000", "--channels=1", "--format=s16le", "--raw"]);
+            cmd.args([
+                "--latency-msec=20",
+                "--rate=16000",
+                "--channels=1",
+                "--format=s16le",
+                "--raw",
+            ]);
             if let Some(dev) = target_device {
                 cmd.args(["--device", dev]);
             }
@@ -462,16 +470,30 @@ impl SystemAudioCapture {
             reason: "missing stdout pipe on capture child".to_owned(),
         })?;
 
-        let child_arc = Arc::new(Mutex::new(child));
-        let stop_child = Arc::clone(&child_arc);
         let graceful_stop = Arc::new(AtomicBool::new(false));
         let cb_graceful = Arc::clone(&graceful_stop);
-        let stop_cb: StopCallback = Box::new(move || {
+        let stop_cb: StopCallback = Box::new(move |drain| {
             cb_graceful.store(true, Ordering::Release);
-            if let Ok(mut proc_guard) = stop_child.lock() {
-                let _ = proc_guard.kill();
-                let _ = proc_guard.wait();
+
+            // Interrupt immediately so the recorder can flush its last PCM block.
+            // Cancellation bypasses the grace period and discards queued data.
+            #[cfg(unix)]
+            if drain {
+                use rustix::process::{Pid, Signal, kill_process};
+                use std::time::{Duration, Instant};
+                if kill_process(Pid::from_child(&child), Signal::INT).is_ok() {
+                    let deadline = Instant::now() + Duration::from_millis(150);
+                    while Instant::now() < deadline {
+                        match child.try_wait() {
+                            Ok(Some(_)) => return,
+                            Ok(None) => thread::sleep(Duration::from_millis(3)),
+                            Err(_) => break,
+                        }
+                    }
+                }
             }
+            let _ = child.kill();
+            let _ = child.wait();
         });
 
         let stopped = Arc::new(AtomicBool::new(false));
@@ -488,8 +510,8 @@ impl SystemAudioCapture {
             let mut saw_first_frame = false;
 
             loop {
-                if worker_stopped.load(Ordering::Acquire) || worker_graceful.load(Ordering::Acquire)
-                {
+                // Normal stop must read until EOF, including bytes queued before SIGINT.
+                if worker_stopped.load(Ordering::Acquire) {
                     break;
                 }
                 match stdout.read(&mut buf) {
@@ -539,10 +561,6 @@ impl SystemAudioCapture {
                         });
                     }
                 }
-            }
-            if let Ok(mut proc_guard) = child_arc.lock() {
-                let _ = proc_guard.kill();
-                let _ = proc_guard.wait();
             }
             Ok(())
         });
@@ -852,7 +870,7 @@ impl AudioCapture for FakeAudioCapture {
 
         self.active_streams.fetch_add(1, Ordering::AcqRel);
         let active_counter = Arc::clone(&self.active_streams);
-        let stop_cb: StopCallback = Box::new(move || {
+        let stop_cb: StopCallback = Box::new(move |_| {
             active_counter.fetch_sub(1, Ordering::AcqRel);
         });
 
@@ -913,6 +931,38 @@ impl AudioCapture for FakeAudioCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn normal_stop_keeps_final_buffer_flushed_by_recorder() {
+        // Simulate a recorder with more than one read chunk buffered at shutdown.
+        let child = Command::new("sh")
+            .args([
+                "-c",
+                r#"trap 'printf "%04096d" 0; exit 0' INT
+                printf "AB"
+                read -r line"#,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = SystemAudioCapture
+            .wrap_child_handle(
+                child,
+                Box::new(move |event| {
+                    if event == AudioEvent::FirstFrame {
+                        tx.send(()).unwrap();
+                    }
+                }),
+            )
+            .unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        let captured = handle.stop().unwrap();
+        assert_eq!(captured.len(), 1 + 4096 / 2);
+        assert_eq!(captured[1..], s16le_bytes_to_f32(&[b'0'; 4096]));
+    }
 
     #[test]
     fn fake_capture_emits_first_frame_rms_and_releases_on_drop() {

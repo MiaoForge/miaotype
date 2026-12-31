@@ -9,3 +9,6 @@ description = "Audio capture abstraction, PipeWire/PulseAudio CLI backend, RMS c
 [dependencies]
 serde.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
