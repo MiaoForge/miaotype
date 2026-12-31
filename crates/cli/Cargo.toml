@@ -19,4 +19,4 @@ miaotype-ipc = { path = "../ipc" }
 miaotype-runtime = { path = "../runtime" }
 serde.workspace = true
 serde_json.workspace = true
-zbus.workspace = true
+miaotype-linux = { path = "../linux" }

@@ -1066,10 +1066,10 @@ dependencies = [
  "miaotype-core",
  "miaotype-delivery",
  "miaotype-ipc",
+ "miaotype-linux",
  "miaotype-runtime",
  "serde",
  "serde_json",
- "zbus",
 ]
 
 [[package]]
@@ -1111,6 +1111,17 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "miaotype-linux"
+version = "0.1.3"
+dependencies = [
+ "miaotype-audio",
+ "miaotype-core",
+ "miaotype-delivery",
+ "miaotype-runtime",
+ "zbus",
 ]
 
 [[package]]
