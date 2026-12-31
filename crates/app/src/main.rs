@@ -13,9 +13,12 @@ use std::time::Duration;
 
 use miaotype_app::lock_screen::spawn_lock_screen_watcher;
 use miaotype_app::mpris::DbusMprisController;
-use miaotype_app::portal::spawn_global_shortcuts_watcher;
+use miaotype_app::portal::{
+    PortalShortcutsStatus, PortalStatusHandle, spawn_global_shortcuts_watcher,
+};
 use miaotype_app::runtime::{
-    DaemonRuntime, NoopUiSink, RuntimeDeps, UiCommand, UiSink, default_monotonic_clock,
+    AsrEngineStatus, DaemonRuntime, NoopUiSink, RuntimeDeps, UiCommand, UiSink,
+    default_monotonic_clock,
 };
 use miaotype_app::settings_ui::SettingsBackend;
 use miaotype_app::tray::spawn_tray;
@@ -114,36 +117,54 @@ fn load_config(path_override: Option<PathBuf>) -> Result<(Config, Option<PathBuf
     }
 }
 
+fn load_sherpa_asr_engine(config: &Config) -> (Arc<dyn AsrEngine>, AsrEngineStatus) {
+    match config.model_dir.clone() {
+        None => (
+            Arc::new(UnwiredAsrEngine {
+                reason: "ASR model_dir is not configured".to_owned(),
+            }),
+            AsrEngineStatus::Unconfigured,
+        ),
+        Some(dir) => {
+            let report = inspect_qwen3_asr_model_dir(&dir);
+            if !report.valid {
+                (
+                    Arc::new(UnwiredAsrEngine {
+                        reason: format!("ASR model_dir missing: {}", report.missing.join(", ")),
+                    }),
+                    AsrEngineStatus::MissingFiles(report.missing),
+                )
+            } else {
+                match SherpaQwen3AsrEngine::load(&SherpaQwen3Config {
+                    model_dir: dir.clone(),
+                    runtime_lib: config.asr_runtime_lib.clone(),
+                    num_threads: config.asr_num_threads,
+                    hotwords: config.glossary.terms.clone(),
+                }) {
+                    Ok(engine) => (
+                        Arc::new(engine),
+                        AsrEngineStatus::Ready {
+                            model_dir: Some(dir),
+                        },
+                    ),
+                    Err(err) => (
+                        Arc::new(UnwiredAsrEngine {
+                            reason: err.to_string(),
+                        }),
+                        AsrEngineStatus::LoadFailed(err.to_string()),
+                    ),
+                }
+            }
+        }
+    }
+}
+
 fn build_runtime(
     config: Config,
     config_path: Option<PathBuf>,
     ui_sink: Arc<dyn UiSink>,
 ) -> DaemonRuntime {
-    let asr: Arc<dyn AsrEngine> = match config.model_dir.clone() {
-        None => Arc::new(UnwiredAsrEngine {
-            reason: "ASR model_dir is not configured".to_owned(),
-        }),
-        Some(dir) => {
-            let report = inspect_qwen3_asr_model_dir(&dir);
-            if !report.valid {
-                Arc::new(UnwiredAsrEngine {
-                    reason: format!("ASR model_dir missing: {}", report.missing.join(", ")),
-                })
-            } else {
-                match SherpaQwen3AsrEngine::load(&SherpaQwen3Config {
-                    model_dir: dir,
-                    runtime_lib: config.asr_runtime_lib.clone(),
-                    num_threads: config.asr_num_threads,
-                    hotwords: config.glossary.terms.clone(),
-                }) {
-                    Ok(engine) => Arc::new(engine),
-                    Err(err) => Arc::new(UnwiredAsrEngine {
-                        reason: err.to_string(),
-                    }),
-                }
-            }
-        }
-    };
+    let (asr, asr_status) = load_sherpa_asr_engine(&config);
     let polish: Option<Arc<dyn PolishProvider>> = config.polish.as_ref().and_then(|pc| {
         if !pc.enabled {
             return None;
@@ -164,6 +185,8 @@ fn build_runtime(
         ui_sink,
         clock: default_monotonic_clock(),
     })
+    .with_asr_status(asr_status)
+    .with_asr_loader(Arc::new(load_sherpa_asr_engine))
     .with_mpris(Arc::new(DbusMprisController::new()))
 }
 
@@ -211,6 +234,7 @@ fn main() -> ExitCode {
             let load_cfg = Rc::clone(&cfg_cell);
             let save_cfg = Rc::clone(&cfg_cell);
             let stats_rc = Rc::new(stats);
+            let demo_asr_cfg = Rc::clone(&cfg_cell);
             let backend = SettingsBackend {
                 load_config: Rc::new(move || load_cfg.borrow().clone()),
                 save_config: Rc::new(move |next| {
@@ -220,6 +244,19 @@ fn main() -> ExitCode {
                     Ok(())
                 }),
                 load_stats: Rc::new(move || (*stats_rc).clone()),
+                asr_status: Rc::new(move || match demo_asr_cfg.borrow().model_dir.clone() {
+                    Some(dir) if inspect_qwen3_asr_model_dir(&dir).valid => {
+                        AsrEngineStatus::Ready {
+                            model_dir: Some(dir),
+                        }
+                    }
+                    Some(dir) => {
+                        let rep = inspect_qwen3_asr_model_dir(&dir);
+                        AsrEngineStatus::MissingFiles(rep.missing)
+                    }
+                    None => AsrEngineStatus::Unconfigured,
+                }),
+                portal_status: Rc::new(|| PortalShortcutsStatus::Disabled),
                 is_demo: true,
             };
             run_settings_demo(backend, initial_page, stop_flag);
@@ -262,7 +299,7 @@ fn main() -> ExitCode {
         let runtime = build_runtime(config, config_path, Arc::new(NoopUiSink));
         let lock_rt = runtime.clone();
         let _lock_watcher = spawn_lock_screen_watcher(
-            runtime.session_locked_flag(),
+            runtime.lock_state_flag(),
             move || lock_rt.handle_ui_command(UiCommand::SensitiveOrLock),
             Arc::clone(&stop_flag),
         );
@@ -293,15 +330,17 @@ fn main() -> ExitCode {
 
     let lock_rt = runtime.clone();
     let _lock_watcher = spawn_lock_screen_watcher(
-        runtime.session_locked_flag(),
+        runtime.lock_state_flag(),
         move || lock_rt.handle_ui_command(UiCommand::SensitiveOrLock),
         Arc::clone(&stop_flag),
     );
 
+    let portal_status = PortalStatusHandle::new(PortalShortcutsStatus::Disabled);
     let _portal_watcher = if portal_enabled {
         let toggle_rt = runtime.clone();
         let cmd_rt = runtime.clone();
         spawn_global_shortcuts_watcher(
+            portal_status.clone(),
             Arc::clone(&stop_flag),
             move || {
                 let _ = toggle_rt.handle_ipc(IpcRequest::Toggle);
@@ -338,18 +377,51 @@ fn main() -> ExitCode {
     });
 
     let cmd_rt = runtime.clone();
+    let (ui_cmd_tx, ui_cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
+    let ui_cmd_thread = thread::Builder::new()
+        .name("miaotype-ui-cmd".to_owned())
+        .spawn(move || {
+            while let Ok(cmd) = ui_cmd_rx.recv() {
+                cmd_rt.handle_ui_command(cmd);
+            }
+        })
+        .ok();
+
     let tick_rt = runtime.clone();
+    let tick_stop = Arc::clone(&stop_flag);
+    let tray_tick_handle = tray_handle.clone();
+    let tick_thread = thread::Builder::new()
+        .name("miaotype-ticker".to_owned())
+        .spawn(move || {
+            let mut last_tray_state = (SessionPhase::Idle, false);
+            while !tick_stop.load(Ordering::Acquire) {
+                tick_rt.tick();
+                if let Some(ref tray) = tray_tick_handle
+                    && let Some(status) = tick_rt.handle_ipc(IpcRequest::Ping).status
+                {
+                    let next = (status.phase, status.draft_risk_flagged);
+                    if next != last_tray_state {
+                        last_tray_state = next;
+                        tray.update_status(next.0, next.1);
+                    }
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+        })
+        .ok();
+
     let cfg_rt = runtime.clone();
     let save_rt = runtime.clone();
     let stats_rt = runtime.clone();
-    let tray_tick_handle = tray_handle.clone();
-    let last_tray_state = std::cell::Cell::new((SessionPhase::Idle, false));
+    let asr_status_rt = runtime.clone();
     let live_rms = runtime.live_rms_atomic();
     let open_settings_flag = runtime.open_settings_flag();
     let settings_backend = SettingsBackend {
         load_config: Rc::new(move || cfg_rt.current_config()),
         save_config: Rc::new(move |next| save_rt.save_and_apply_config(next)),
         load_stats: Rc::new(move || stats_rt.current_stats()),
+        asr_status: Rc::new(move || asr_status_rt.asr_engine_status()),
+        portal_status: Rc::new(move || portal_status.get()),
         is_demo: false,
     };
     run_gtk_loop(
@@ -359,19 +431,10 @@ fn main() -> ExitCode {
         live_rms,
         open_settings_flag,
         Some(settings_backend),
-        move |cmd| cmd_rt.handle_ui_command(cmd),
-        move || {
-            tick_rt.tick();
-            if let Some(ref tray) = tray_tick_handle
-                && let Some(status) = tick_rt.handle_ipc(IpcRequest::Ping).status
-            {
-                let next = (status.phase, status.draft_risk_flagged);
-                if next != last_tray_state.get() {
-                    last_tray_state.set(next);
-                    tray.update_status(next.0, next.1);
-                }
-            }
+        move |cmd| {
+            let _ = ui_cmd_tx.send(cmd);
         },
+        || {},
     );
 
     if let Some(tray) = tray_handle
@@ -380,6 +443,12 @@ fn main() -> ExitCode {
         owned.shutdown();
     }
     stop_flag.store(true, Ordering::Release);
+    if let Some(handle) = tick_thread {
+        let _ = handle.join();
+    }
+    if let Some(handle) = ui_cmd_thread {
+        let _ = handle.join();
+    }
     let _ = ipc_thread.join();
     runtime.shutdown();
     ExitCode::SUCCESS

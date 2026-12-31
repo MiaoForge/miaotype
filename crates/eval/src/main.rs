@@ -466,6 +466,26 @@ mod tests {
     }
 
     #[test]
+    fn zh_en_mixed_v02_fixture_has_perfect_risk_confusion_in_candidate_mode() {
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/zh_en_mixed_v02.jsonl");
+        let args = CliArgs {
+            input: fixture,
+            mode: EvalMode::Candidate,
+            config: None,
+            endpoint: None,
+            model: None,
+            api_key_env: None,
+            allow_remote: false,
+            format: OutputFormat::Json,
+        };
+        let summary = evaluate(&args).expect("evaluate zh_en_mixed_v02 fixture");
+        assert_eq!(summary.total_cases, 10);
+        assert_eq!(summary.risk_fp, 0, "unexpected false positive risk hints");
+        assert_eq!(summary.risk_fn, 0, "unexpected missed risk hints");
+    }
+
+    #[test]
     fn wav_pipeline_mode_reports_clear_error_when_model_dir_is_missing() {
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/sample_cases.jsonl");
         let args = CliArgs {

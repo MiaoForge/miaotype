@@ -15,8 +15,8 @@ MiaoType 的配置文件位于 `$XDG_CONFIG_HOME/miaotype/config.toml`（默认 
 | --- | --- | --- | --- |
 | `recording_max_secs` | 整数（> 0） | `60` | 单次录音最长秒数；到达上限自动停录并落入待取草稿，禁止自动快投 |
 | `draft_ttl_secs` | 整数（> 0） | `60` | 待取草稿在内存中的存活秒数；聚焦编辑期间暂停计时，剩余 ≤ 15 秒时显示倒计时 |
-| `quick_paste_enabled` | 布尔 | `false` | 是否在安全条件下（非终端、未切窗、纯文本剪贴板、无风险提示）自动单次粘贴 |
-| `auto_expand_draft` | 布尔 | `true` | 落入待取草稿时是否直接展开底部草稿条（设为 `false` 则保留隐藏正文的折叠胶囊） |
+| `quick_paste_enabled` | 布尔 | `false` | 是否在安全条件下（已确认解锁、普通窗口、未切窗，排除已识别的浏览器、多编辑区 IDE 及终端、纯文本且未变更的剪贴板、无风险提示）自动单次粘贴；含 `text/html` 等多格式富文本剪贴板默认受保护不自动覆盖 |
+| `auto_expand_draft` | 布尔 | `true` | 落入待取草稿时是否直接展开底部草稿条（设为 `false` 则保留隐藏正文的折叠胶囊；切窗或目标不确定时无论该值如何均强制保持隐藏） |
 | `audio_input_device` | 字符串（可选） | `None` | 指定麦克风输入源 ID（留空 = 系统默认麦克风，非空校验） |
 | `audio_fallback_to_default` | 布尔 | `true` | 指定麦克风不可用/拔出时是否自动回退系统默认麦克风（`false` 时直接报错拒绝） |
 | `model_dir` | 路径（可选） | `None` | 本地 `Qwen3-ASR 0.6B INT8` 模型目录（只读使用，建议使用绝对路径） |
@@ -130,9 +130,15 @@ bind  = SUPER CTRL, F8, exec, miaotype cancel
 
 ---
 
-## 3. 其他 Wayland 桌面通用绑定方式
+## 3. 其他 Wayland 桌面兼容性与通用绑定方式
 
-在 Sway、KDE Plasma、GNOME 等桌面中，可将以下薄 CLI 命令绑定到任意全局快捷键：
+| Wayland 桌面 | 快捷键绑定 | 焦点探测与终端识别 | 快速粘贴执行路径 | 当前验证状态 |
+| --- | --- | --- | --- | --- |
+| **Hyprland** | WM 绑定薄 CLI 或 Portal（可选） | `hyprctl activewindow -j`（含 IDE 内嵌终端标题瞬时检测，不落盘） | 优先 `hyprctl eval` 原生 `send_shortcut`，不发回车 | **已实机验证**（CachyOS + Hyprland 0.57.2） |
+| **Sway / Niri / River** | WM 绑定薄 CLI 或 Portal（可选） | 无 `hyprctl` 时视为目标不确定，默认降级待取草稿 | 显式主动粘贴回退 `wtype`（缺工具则仅复制） | 待实机验证 |
+| **KDE Plasma / GNOME** | 系统快捷键绑定薄 CLI 或开启 XDG `GlobalShortcuts` Portal | 无 `hyprctl` 时默认降级待取草稿保护焦点与剪贴板 | 依赖 `wl-copy`/`wl-paste` 手动复制或 `wtype`（若合成器支持） | 待实机验证 |
+
+在 Sway、Niri、KDE Plasma、GNOME 等桌面中，可将以下薄 CLI 命令绑定到任意全局快捷键：
 
 | 命令 | 说明 |
 | --- | --- |

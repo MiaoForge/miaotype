@@ -787,6 +787,7 @@ fn normalize_quiet_audio(samples: &mut [f32]) {
 pub struct FakeAudioCapture {
     chunks: Arc<Vec<Vec<f32>>>,
     fail_with: Option<AudioError>,
+    fail_on_stop: Option<AudioError>,
     available_devices: Option<Arc<Vec<AudioInputDevice>>>,
     active_streams: Arc<AtomicUsize>,
 }
@@ -796,6 +797,7 @@ impl FakeAudioCapture {
         Self {
             chunks: Arc::new(chunks),
             fail_with: None,
+            fail_on_stop: None,
             available_devices: None,
             active_streams: Arc::new(AtomicUsize::new(0)),
         }
@@ -805,6 +807,7 @@ impl FakeAudioCapture {
         Self {
             chunks: Arc::new(chunks),
             fail_with: None,
+            fail_on_stop: None,
             available_devices: Some(Arc::new(devices)),
             active_streams: Arc::new(AtomicUsize::new(0)),
         }
@@ -814,6 +817,19 @@ impl FakeAudioCapture {
         Self {
             chunks: Arc::new(Vec::new()),
             fail_with: Some(error),
+            fail_on_stop: None,
+            available_devices: None,
+            active_streams: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Emit `chunks` (triggering `FirstFrame`/`Level`), then return `error` when stopped
+    /// (simulates USB microphone hot-unplug / unexpected capture EOF mid-session).
+    pub fn failing_after_start(chunks: Vec<Vec<f32>>, error: AudioError) -> Self {
+        Self {
+            chunks: Arc::new(chunks),
+            fail_with: None,
+            fail_on_stop: Some(error),
             available_devices: None,
             active_streams: Arc::new(AtomicUsize::new(0)),
         }
@@ -861,12 +877,17 @@ impl AudioCapture for FakeAudioCapture {
             }
         }
 
+        let worker = self
+            .fail_on_stop
+            .clone()
+            .map(|err| thread::spawn(move || Err(err)));
+
         Ok(CaptureHandle::new(
             stopped,
             samples,
             last_rms_bits,
             Some(stop_cb),
-            None,
+            worker,
         ))
     }
 

@@ -5,9 +5,8 @@
 //! registering match rules/calling Portal methods, and bounds response waits with a timeout.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -58,19 +57,79 @@ pub fn is_global_shortcuts_portal_available() -> bool {
     query_global_shortcuts_portal_version().is_some_and(|v| v >= 1)
 }
 
+/// Live runtime status of the optional XDG `GlobalShortcuts` Portal adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortalShortcutsStatus {
+    Disabled,
+    Connecting,
+    Unavailable,
+    Bound,
+    Failed(String),
+}
+
+impl PortalShortcutsStatus {
+    pub fn short_label(&self) -> String {
+        match self {
+            Self::Disabled => "未启用（使用 WM 外部快捷键）".to_owned(),
+            Self::Connecting => "正在连接桌面 Portal…".to_owned(),
+            Self::Unavailable => "当前桌面不支持 GlobalShortcuts Portal".to_owned(),
+            Self::Bound => "已绑定（Portal 切换模式）".to_owned(),
+            Self::Failed(reason) => format!("Portal 绑定未完成：{reason}"),
+        }
+    }
+}
+
+/// Thread-safe handle storing the live [`PortalShortcutsStatus`].
+#[derive(Clone, Debug)]
+pub struct PortalStatusHandle {
+    inner: Arc<Mutex<PortalShortcutsStatus>>,
+}
+
+impl Default for PortalStatusHandle {
+    fn default() -> Self {
+        Self::new(PortalShortcutsStatus::Disabled)
+    }
+}
+
+impl PortalStatusHandle {
+    pub fn new(initial: PortalShortcutsStatus) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(initial)),
+        }
+    }
+
+    pub fn get(&self) -> PortalShortcutsStatus {
+        self.inner
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(PortalShortcutsStatus::Unavailable)
+    }
+
+    pub fn set(&self, next: PortalShortcutsStatus) {
+        if let Ok(mut g) = self.inner.lock() {
+            *g = next;
+        }
+    }
+}
+
 /// Spawn a toggle-only XDG `GlobalShortcuts` listener off the main thread.
 ///
 /// Never blocks the caller with synchronous D-Bus probes; returns `None` only if thread
 /// creation fails.
 pub fn spawn_global_shortcuts_watcher(
+    status: PortalStatusHandle,
     stop_flag: Arc<AtomicBool>,
     on_toggle: impl Fn() + Send + 'static,
     on_command: impl Fn() + Send + 'static,
 ) -> Option<JoinHandle<()>> {
+    status.set(PortalShortcutsStatus::Connecting);
     thread::Builder::new()
         .name("miaotype-portal-shortcuts".to_owned())
         .spawn(move || {
-            let _ = run_portal_loop(stop_flag, on_toggle, on_command);
+            let res = run_portal_loop(&status, stop_flag, on_toggle, on_command);
+            if let Err(err) = res {
+                status.set(err);
+            }
         })
         .ok()
 }
@@ -173,18 +232,19 @@ fn wait_for_request_response(
 }
 
 fn run_portal_loop(
+    status: &PortalStatusHandle,
     stop_flag: Arc<AtomicBool>,
     on_toggle: impl Fn(),
     on_command: impl Fn(),
-) -> Result<(), ()> {
+) -> Result<(), PortalShortcutsStatus> {
     let conn = zbus::blocking::connection::Builder::session()
-        .map_err(|_| ())?
+        .map_err(|_| PortalShortcutsStatus::Unavailable)?
         .method_timeout(Duration::from_secs(5))
         .build()
-        .map_err(|_| ())?;
+        .map_err(|_| PortalShortcutsStatus::Unavailable)?;
 
     if !query_portal_version_on(&conn).is_some_and(|v| v >= 1) {
-        return Err(());
+        return Err(PortalShortcutsStatus::Unavailable);
     }
 
     // Create the message receiver BEFORE subscribing/calling so fast signals cannot be missed.
@@ -194,7 +254,8 @@ fn run_portal_loop(
     let create_token = unique_token("miaotype_create");
     let expected_create_path = expected_request_path(&conn, &create_token);
     if let Some(ref p) = expected_create_path {
-        subscribe_request_response(&conn, p)?;
+        subscribe_request_response(&conn, p)
+            .map_err(|_| PortalShortcutsStatus::Failed("订阅会话响应失败".to_owned()))?;
     }
     let session_token = unique_token("miaotype_session");
     let mut create_opts: HashMap<&str, Value<'_>> = HashMap::new();
@@ -212,23 +273,30 @@ fn run_portal_loop(
             "CreateSession",
             &(create_opts,),
         )
-        .map_err(|_| ())?;
-    let create_req_path: OwnedObjectPath = create_reply.body().deserialize().map_err(|_| ())?;
+        .map_err(|_| PortalShortcutsStatus::Failed("CreateSession 调用失败".to_owned()))?;
+    let create_req_path: OwnedObjectPath = create_reply
+        .body()
+        .deserialize()
+        .map_err(|_| PortalShortcutsStatus::Failed("解析请求路径失败".to_owned()))?;
     if expected_create_path.as_ref() != Some(&create_req_path) {
-        subscribe_request_response(&conn, &create_req_path)?;
+        subscribe_request_response(&conn, &create_req_path)
+            .map_err(|_| PortalShortcutsStatus::Failed("订阅会话响应失败".to_owned()))?;
     }
     let (create_code, create_res) =
         wait_for_request_response(&conn, &create_req_path, &stop_flag, PORTAL_RESPONSE_TIMEOUT)
-            .ok_or(())?;
+            .ok_or_else(|| PortalShortcutsStatus::Failed("等待会话响应超时".to_owned()))?;
     if create_code != 0 {
-        return Err(());
+        return Err(PortalShortcutsStatus::Failed("桌面拒绝创建会话".to_owned()));
     }
-    let session_handle_val = create_res.get("session_handle").ok_or(())?;
+    let session_handle_val = create_res
+        .get("session_handle")
+        .ok_or_else(|| PortalShortcutsStatus::Failed("缺少 session_handle".to_owned()))?;
     let session_handle_str = session_handle_val
         .downcast_ref::<Str<'_>>()
-        .map_err(|_| ())?
+        .map_err(|_| PortalShortcutsStatus::Failed("无效 session_handle".to_owned()))?
         .to_string();
-    let session_path = OwnedObjectPath::try_from(session_handle_str).map_err(|_| ())?;
+    let session_path = OwnedObjectPath::try_from(session_handle_str)
+        .map_err(|_| PortalShortcutsStatus::Failed("无效会话对象路径".to_owned()))?;
 
     // 2. Subscribe to Activated signals (toggle mode only — never rely on Deactivated).
     let activated_rule = MatchRule::builder()
@@ -243,7 +311,7 @@ fn run_portal_loop(
         .and_then(|b| b.member(MemberName::from_static_str_unchecked("Activated")))
         .ok()
         .map(|b| b.build())
-        .ok_or(())?;
+        .ok_or_else(|| PortalShortcutsStatus::Failed("构造信号规则失败".to_owned()))?;
     conn.call_method(
         Some("org.freedesktop.DBus"),
         "/org/freedesktop/DBus",
@@ -251,13 +319,14 @@ fn run_portal_loop(
         "AddMatch",
         &(activated_rule.to_string(),),
     )
-    .map_err(|_| ())?;
+    .map_err(|_| PortalShortcutsStatus::Failed("订阅 Activated 信号失败".to_owned()))?;
 
     // 3. BindShortcuts
     let bind_token = unique_token("miaotype_bind");
     let expected_bind_path = expected_request_path(&conn, &bind_token);
     if let Some(ref p) = expected_bind_path {
-        subscribe_request_response(&conn, p)?;
+        subscribe_request_response(&conn, p)
+            .map_err(|_| PortalShortcutsStatus::Failed("订阅绑定响应失败".to_owned()))?;
     }
     let mut bind_opts: HashMap<&str, Value<'_>> = HashMap::new();
     bind_opts.insert("handle_token", Value::from(Str::from(bind_token)));
@@ -280,17 +349,25 @@ fn run_portal_loop(
             "BindShortcuts",
             &(&session_path, shortcuts, "", bind_opts),
         )
-        .map_err(|_| ())?;
-    let bind_req_path: OwnedObjectPath = bind_reply.body().deserialize().map_err(|_| ())?;
+        .map_err(|_| PortalShortcutsStatus::Failed("BindShortcuts 调用失败".to_owned()))?;
+    let bind_req_path: OwnedObjectPath = bind_reply
+        .body()
+        .deserialize()
+        .map_err(|_| PortalShortcutsStatus::Failed("解析绑定路径失败".to_owned()))?;
     if expected_bind_path.as_ref() != Some(&bind_req_path) {
-        subscribe_request_response(&conn, &bind_req_path)?;
+        subscribe_request_response(&conn, &bind_req_path)
+            .map_err(|_| PortalShortcutsStatus::Failed("订阅绑定响应失败".to_owned()))?;
     }
     let (bind_code, _) =
         wait_for_request_response(&conn, &bind_req_path, &stop_flag, PORTAL_RESPONSE_TIMEOUT)
-            .ok_or(())?;
+            .ok_or_else(|| PortalShortcutsStatus::Failed("绑定等待超时或已取消".to_owned()))?;
     if bind_code != 0 {
-        return Err(());
+        return Err(PortalShortcutsStatus::Failed(
+            "用户取消或桌面拒绝绑定".to_owned(),
+        ));
     }
+
+    status.set(PortalShortcutsStatus::Bound);
 
     // 4. Listen for Activated events on the pre-created iterator until shutdown.
     for msg in iter {
@@ -298,7 +375,7 @@ fn run_portal_loop(
             break;
         }
         let Ok(msg) = msg else {
-            break;
+            return Err(PortalShortcutsStatus::Failed("D-Bus 连接断开".to_owned()));
         };
         let header = msg.header();
         if header.message_type() == MessageType::Signal

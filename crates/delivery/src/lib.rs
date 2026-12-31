@@ -22,6 +22,8 @@ const DEFAULT_RESTORE_DELAY_MS: u64 = 250;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WindowClass {
     Regular,
+    /// Window identity alone cannot identify the active tab or editor pane.
+    MultiSurface,
     Terminal,
     Unknown,
 }
@@ -86,6 +88,14 @@ pub trait DeliveryBackend: Send + Sync {
     fn read_plain_clipboard_text(&self) -> Option<String> {
         None
     }
+    /// Return a privacy-safe non-reversible fingerprint of the current clipboard
+    /// (`Ok(None)` when empty, `Ok(Some(hash))` when non-empty, `Err` when unreadable).
+    ///
+    /// Used to detect whether the user copied new content during recording/processing
+    /// without retaining raw clipboard contents.
+    fn clipboard_fingerprint(&self) -> Result<Option<u64>, DeliveryError> {
+        Ok(None)
+    }
 }
 
 /// Internal seam allowing deterministic offline testing of Wayland clipboard/paste logic.
@@ -123,7 +133,7 @@ pub fn evaluate_target_trust(
     if current.handle_hash != start.handle_hash {
         return TargetTrust::FocusChanged;
     }
-    if current.class == WindowClass::Regular {
+    if start.class == WindowClass::Regular && current.class == WindowClass::Regular {
         TargetTrust::TrustedRegular
     } else {
         TargetTrust::Uncertain
@@ -131,6 +141,10 @@ pub fn evaluate_target_trust(
 }
 
 /// Parse `hyprctl activewindow -j` output into a title-free [`WindowRef`].
+///
+/// Inspects `title` transiently solely to detect embedded terminals inside known
+/// IDE/editor host windows (e.g. VS Code / Cursor / Zed / JetBrains); the raw title
+/// is never stored, returned, or logged.
 pub fn parse_hyprctl_active_window(json_str: &str) -> Option<WindowRef> {
     let trimmed = json_str.trim();
     if trimmed.is_empty() || trimmed == "{}" {
@@ -144,15 +158,97 @@ pub fn parse_hyprctl_active_window(json_str: &str) -> Option<WindowRef> {
         class: String,
         #[serde(rename = "initialClass", default)]
         initial_class: String,
-        // Intentionally do NOT deserialize or retain `title` / `initialTitle`.
+        #[serde(default)]
+        title: String,
     }
     let parsed: HyprWindow = serde_json::from_str(trimmed).ok()?;
     if parsed.address.trim().is_empty() {
         return None;
     }
     let handle_hash = fnv1a_64(parsed.address.trim().as_bytes());
-    let class = classify_window_class(&parsed.class, &parsed.initial_class);
+    let mut class = classify_window_class(&parsed.class, &parsed.initial_class);
+    if class == WindowClass::MultiSurface
+        && is_embedded_terminal_host(&parsed.class, &parsed.initial_class)
+        && title_indicates_embedded_terminal(&parsed.title)
+    {
+        class = WindowClass::Terminal;
+    }
     Some(WindowRef { handle_hash, class })
+}
+
+fn is_embedded_terminal_host(class: &str, initial_class: &str) -> bool {
+    const IDE_HOSTS: &[&str] = &[
+        "code",
+        "code-oss",
+        "codium",
+        "vscodium",
+        "cursor",
+        "windsurf",
+        "zed",
+        "dev.zed.zed",
+        "jetbrains-idea",
+        "jetbrains-clion",
+        "jetbrains-rustrover",
+        "jetbrains-pycharm",
+        "jetbrains-goland",
+        "jetbrains-webstorm",
+        "t3-code",
+    ];
+    let p = class.trim().to_ascii_lowercase();
+    let f = initial_class.trim().to_ascii_lowercase();
+    IDE_HOSTS.contains(&p.as_str()) || IDE_HOSTS.contains(&f.as_str())
+}
+
+fn is_browser_or_electron(class: &str) -> bool {
+    // Hyprland reports both desktop IDs and short application classes.
+    let name = class.rsplit('.').next().unwrap_or(class);
+    [
+        "chromium",
+        "chrome",
+        "google-chrome",
+        "firefox",
+        "brave",
+        "brave-browser",
+        "microsoft-edge",
+        "msedge",
+        "vivaldi",
+        "opera",
+        "librewolf",
+        "waterfox",
+        "zen",
+        "zen-browser",
+        "floorp",
+        "epiphany",
+        "qutebrowser",
+        "electron",
+        "t3code",
+        "t3 code",
+    ]
+    .iter()
+    .any(|id| {
+        name == *id
+            || name
+                .strip_prefix(id)
+                .is_some_and(|tail| tail.starts_with('-'))
+    })
+}
+
+fn title_indicates_embedded_terminal(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    // Check explicit terminal panel markers without over-matching normal source files.
+    lower.starts_with("terminal")
+        || lower.contains("— terminal")
+        || lower.contains("- terminal")
+        || lower.contains("[terminal]")
+        || lower.contains("(terminal)")
+        || lower.contains("integrated terminal")
+        || lower.contains(" - zsh")
+        || lower.contains(" - bash")
+        || lower.contains(" - fish")
+        || lower.contains(" - tmux")
 }
 
 /// Classify a window as a known terminal or regular app from compositor class fields.
@@ -164,6 +260,11 @@ pub fn classify_window_class(class: &str, initial_class: &str) -> WindowClass {
     }
     if is_known_terminal_class(&primary) || is_known_terminal_class(&fallback) {
         WindowClass::Terminal
+    } else if is_embedded_terminal_host(&primary, &fallback)
+        || is_browser_or_electron(&primary)
+        || is_browser_or_electron(&fallback)
+    {
+        WindowClass::MultiSurface
     } else {
         WindowClass::Regular
     }
@@ -199,13 +300,14 @@ fn is_known_terminal_class(app_class: &str) -> bool {
     TERMINALS.contains(&app_class)
 }
 
-/// Classify `wl-paste --list-types` output.
+/// Classify `wl-paste --list-types` output for automatic quick-paste safety (PRD R07).
 ///
-/// Browser/Electron/editor plain-text copies routinely include `text/html`,
-/// `chromium/x-web-custom-data`, `text/x-vscode-editor-data`, and X11 selection
-/// metadata (`TARGETS`, `TIMESTAMP`, etc.) alongside `text/plain`. Only genuinely
-/// binary/media/file clipboards are treated as `NonText` so auto-paste is not
-/// permanently blocked after copying text in Chrome, VS Code, or T3 Code.
+/// Only empty clipboards or strictly plain-text clipboards (plain text MIME types plus
+/// harmless X11 selection metadata like `TARGETS`/`TIMESTAMP`) are classified as
+/// `SafePlainText`. Rich multi-MIME sources (such as `text/plain` + `text/html`,
+/// `chromium/x-web-custom-data`, or `text/x-vscode-editor-data`) and media/file
+/// clipboards are classified as `NonText` so automatic quick-paste never overwrites
+/// rich representations that cannot be restored with plain text.
 pub fn classify_clipboard_mime_types(output: &str) -> ClipboardState {
     let types: Vec<String> = output
         .lines()
@@ -229,18 +331,35 @@ pub fn classify_clipboard_mime_types(output: &str) -> ClipboardState {
         }
     }
 
-    let has_plain = types.iter().any(|lower| {
-        matches!(
-            lower.as_str(),
-            "text/plain" | "text/plain;charset=utf-8" | "utf8_string" | "string" | "text"
-        ) || lower.starts_with("text/plain;")
-    });
+    let has_plain = types.iter().any(|lower| is_plain_text_mime(lower));
+    if !has_plain {
+        return ClipboardState::Uncertain;
+    }
 
-    if has_plain {
+    let all_plain_or_meta = types
+        .iter()
+        .all(|lower| is_plain_text_mime(lower) || is_harmless_x11_meta_mime(lower));
+    if all_plain_or_meta {
         ClipboardState::SafePlainText
     } else {
-        ClipboardState::Uncertain
+        // Multi-MIME source (e.g. text/plain + text/html or custom editor data):
+        // protect from automatic overwrite because plain-text restore would drop formats.
+        ClipboardState::NonText
     }
+}
+
+fn is_plain_text_mime(lower: &str) -> bool {
+    matches!(
+        lower,
+        "text/plain" | "text/plain;charset=utf-8" | "utf8_string" | "string" | "text"
+    ) || lower.starts_with("text/plain;")
+}
+
+fn is_harmless_x11_meta_mime(lower: &str) -> bool {
+    matches!(
+        lower,
+        "targets" | "timestamp" | "multiple" | "save_targets" | "compound_text"
+    )
 }
 
 /// Return `true` only when all MIME entries are strictly plain text (no `text/html`,
@@ -254,12 +373,27 @@ pub fn is_strictly_plain_text_mime_types(output: &str) -> bool {
     if types.is_empty() {
         return false;
     }
-    types.iter().all(|lower| {
-        matches!(
-            lower.as_str(),
-            "text/plain" | "text/plain;charset=utf-8" | "utf8_string" | "string" | "text"
-        ) || lower.starts_with("text/plain;")
-    })
+    types.iter().any(|lower| is_plain_text_mime(lower))
+        && types
+            .iter()
+            .all(|lower| is_plain_text_mime(lower) || is_harmless_x11_meta_mime(lower))
+}
+
+fn compute_clipboard_fingerprint<O: WaylandOps>(ops: &O) -> Result<Option<u64>, DeliveryError> {
+    let types = ops.list_clipboard_types()?;
+    let trimmed_types = types.trim();
+    if trimmed_types.is_empty() {
+        return Ok(None);
+    }
+    let mut hash = fnv1a_64(trimmed_types.as_bytes());
+    if classify_clipboard_mime_types(trimmed_types) == ClipboardState::SafePlainText {
+        let plain = ops.read_plain_clipboard()?;
+        if let Some(text) = plain {
+            hash ^= 0x9e37_79b9_7f4a_7c15;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3) ^ fnv1a_64(text.as_bytes());
+        }
+    }
+    Ok(Some(hash))
 }
 
 fn is_wl_paste_empty_stderr(stderr: &str) -> bool {
@@ -665,6 +799,10 @@ impl DeliveryBackend for WaylandDeliveryBackend {
         }
         self.read_plain_clipboard().ok().flatten()
     }
+
+    fn clipboard_fingerprint(&self) -> Result<Option<u64>, DeliveryError> {
+        compute_clipboard_fingerprint(self)
+    }
 }
 
 const MAX_SELECTION_CHARS: usize = 8_000;
@@ -795,7 +933,7 @@ impl FakeDeliveryBackend {
                     quick_paste_ready: true,
                 },
                 active_window_json: Some(
-                    r#"{"address":"0x1234","class":"code","title":"PRIVATE_TITLE"}"#.to_owned(),
+                    r#"{"address":"0x1234","class":"editor","title":"PRIVATE_TITLE"}"#.to_owned(),
                 ),
                 mime_types: Ok("text/plain;charset=utf-8\n".to_owned()),
                 clipboard_text: Some("original-clipboard".to_owned()),
@@ -955,6 +1093,10 @@ impl DeliveryBackend for FakeDeliveryBackend {
         }
         self.read_plain_clipboard().ok().flatten()
     }
+
+    fn clipboard_fingerprint(&self) -> Result<Option<u64>, DeliveryError> {
+        compute_clipboard_fingerprint(self)
+    }
 }
 
 #[cfg(test)]
@@ -973,9 +1115,31 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_windows_cannot_establish_field_identity() {
+        for host in [
+            "Chromium",
+            "org.mozilla.firefox",
+            "google-chrome-stable",
+            "code",
+            "t3-code",
+            "Electron",
+        ] {
+            let win = WindowRef {
+                handle_hash: 1,
+                class: classify_window_class("custom", host),
+            };
+            assert_eq!(
+                evaluate_target_trust(Some(&win), Some(&win)),
+                TargetTrust::Uncertain,
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
     fn detects_focus_change_between_regular_windows() {
-        let start = parse_hyprctl_active_window(r#"{"address":"0x111","class":"code"}"#).unwrap();
-        let other = parse_hyprctl_active_window(r#"{"address":"0x222","class":"code"}"#).unwrap();
+        let start = parse_hyprctl_active_window(r#"{"address":"0x111","class":"editor"}"#).unwrap();
+        let other = parse_hyprctl_active_window(r#"{"address":"0x222","class":"editor"}"#).unwrap();
         assert_eq!(
             evaluate_target_trust(Some(&start), Some(&start)),
             TargetTrust::TrustedRegular
@@ -991,24 +1155,28 @@ mod tests {
     }
 
     #[test]
-    fn classifies_non_text_and_plain_clipboard_mime_types() {
+    fn classifies_non_text_multi_mime_and_plain_clipboard_mime_types() {
         assert_eq!(
             classify_clipboard_mime_types("image/png\ntext/plain"),
             ClipboardState::NonText
         );
-        // Browser / Electron / VS Code plain-text copies attach HTML and custom metadata.
+        // Multi-MIME rich text (text/plain + text/html or custom editor metadata) MUST be
+        // protected as NonText so automatic quick-paste never destroys rich formats.
         assert_eq!(
             classify_clipboard_mime_types(
                 "text/plain;charset=utf-8\ntext/html\nchromium/x-web-custom-data\ntext/x-vscode-editor-data\nTARGETS\nTIMESTAMP"
             ),
-            ClipboardState::SafePlainText
+            ClipboardState::NonText
         );
         assert_eq!(
             classify_clipboard_mime_types("text/uri-list"),
             ClipboardState::NonText
         );
+        // Strictly plain text plus harmless X11 selection metadata stays SafePlainText.
         assert_eq!(
-            classify_clipboard_mime_types("text/plain;charset=utf-8\nUTF8_STRING"),
+            classify_clipboard_mime_types(
+                "text/plain;charset=utf-8\nUTF8_STRING\nTARGETS\nTIMESTAMP"
+            ),
             ClipboardState::SafePlainText
         );
         assert_eq!(
@@ -1121,22 +1289,70 @@ mod tests {
     }
 
     #[test]
-    fn restore_skips_when_original_clipboard_is_multi_mime() {
+    fn auto_paste_protects_multi_mime_clipboard_while_explicit_paste_skips_degraded_restore() {
         let backend = FakeDeliveryBackend::new();
         backend.set_mime_types(Ok("text/plain;charset=utf-8\ntext/html\n".to_owned()));
         backend.set_clipboard_text(Some("rich-origin".to_owned()));
+
+        // Automatic quick-paste MUST NOT overwrite a multi-MIME (`text/plain` + `text/html`) clipboard.
         assert_eq!(
             backend.attempt_single_paste("dictated"),
-            DeliveryOutcome::Dispatched
+            DeliveryOutcome::NotSent(NotSentReason::NonTextClipboard)
         );
-        // Because the original clipboard carried multi-MIME (`text/html`), we do NOT
-        // overwrite it with plain text after pasting.
-        assert_eq!(backend.clipboard_text().as_deref(), Some("dictated"));
+        assert_eq!(backend.paste_count(), 0);
+        assert_eq!(backend.clipboard_text().as_deref(), Some("rich-origin"));
         assert!(!is_strictly_plain_text_mime_types(
             "text/plain;charset=utf-8\ntext/html\n"
         ));
         assert!(is_strictly_plain_text_mime_types(
-            "text/plain;charset=utf-8\nutf8_string\n"
+            "text/plain;charset=utf-8\nutf8_string\nTARGETS\n"
         ));
+
+        // Explicit user-initiated paste may proceed once and must NOT try to restore rich HTML as plain text.
+        assert_eq!(
+            backend.attempt_explicit_paste("dictated"),
+            DeliveryOutcome::Dispatched
+        );
+        assert_eq!(backend.paste_count(), 1);
+        assert_eq!(backend.clipboard_text().as_deref(), Some("dictated"));
+    }
+
+    #[test]
+    fn detects_embedded_terminal_in_ide_without_retaining_title() {
+        let editor = parse_hyprctl_active_window(
+            r#"{"address":"0x111","class":"code","title":"main.rs - miaotype - Visual Studio Code"}"#,
+        )
+        .unwrap();
+        assert_eq!(editor.class, WindowClass::MultiSurface);
+
+        let embedded = parse_hyprctl_active_window(
+            r#"{"address":"0x111","class":"code","title":"miaotype — Terminal - zsh"}"#,
+        )
+        .unwrap();
+        assert_eq!(embedded.class, WindowClass::Terminal);
+        assert!(!format!("{embedded:?}").contains("miaotype"));
+        assert_eq!(
+            evaluate_target_trust(Some(&editor), Some(&embedded)),
+            TargetTrust::Terminal
+        );
+    }
+
+    #[test]
+    fn clipboard_fingerprint_detects_new_copy_and_read_failure() {
+        let backend = FakeDeliveryBackend::new();
+        let fp1 = backend.clipboard_fingerprint().unwrap();
+        backend.set_clipboard_text(Some("copied-during-processing".to_owned()));
+        let fp2 = backend.clipboard_fingerprint().unwrap();
+        assert_ne!(fp1, fp2);
+
+        backend.set_mime_types(Err(DeliveryError::ClipboardReadFailed {
+            reason: "wayland disconnect".to_owned(),
+        }));
+        assert!(backend.clipboard_fingerprint().is_err());
+        assert_eq!(
+            backend.attempt_single_paste("dictated"),
+            DeliveryOutcome::NotSent(NotSentReason::ClipboardUncertain)
+        );
+        assert_eq!(backend.paste_count(), 0);
     }
 }

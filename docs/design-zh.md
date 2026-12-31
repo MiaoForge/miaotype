@@ -150,7 +150,7 @@ enum DeliveryOutcome {
    - 因此，快速粘贴路径完成后只向用户展示 **「已发出粘贴 · 查看草稿」**，绝不宣称「已输入」，也不模拟跨应用 `Ctrl+Z` 撤销。
 3. **同窗切框不可观测性**：
    - 脱离 IME 后，仅靠窗口管理器层面的活动窗口事件，无法证明 Chrome / Electron / T3 Code 同一窗口内的焦点没有从对话框切到内嵌终端或搜索框。
-   - 因此快速粘贴必须由用户**显式开启**；若无法观测目标或用户切走窗口，默认转待取胶囊，并支持「切回目标后再按快捷键粘到当前处」。
+   - 快速粘贴须显式开启且锁屏状态确认为已解锁。已识别的浏览器、Electron 和多编辑区 IDE 按输入框不确定处理，只允许手动复制。此分类依赖窗口类名，无法覆盖自定义类名或所有应用。启动时没有 logind 会话时仅保留手动取稿，后台重试；已连接后失联时立即清空并暂停录音。
 4. **虚拟键盘与 `uinput`**：
    - Wayland `zwp_virtual_keyboard_v1` 与 `uinput` 本质都只发送按键事件，不绑定特定输入框。
    - 若合成器支持虚拟键盘，可按能力启用作为粘贴快捷键（如 `Ctrl+V`）触发器；**`uinput` 不作为默认强依赖**（避免要求 `input` 组或提权配置才能启动）。
@@ -201,9 +201,13 @@ Processing ──(cancel / 锁屏)──► Idle（作废 session_id，迟到结
 │   ├── core/                   # 纯逻辑：词表、保守整理、有序片段风险提示、状态机（无 UI 依赖）
 │   ├── audio/                  # PipeWire 采音、重采样、静音判定
 │   ├── asr/                    # sherpa-onnx 适配（只读加载本地 Qwen3-ASR）
-│   ├── delivery/               # 目标能力探测、剪贴板保护、单次粘贴/手动待取
-│   ├── app/                    # 单常驻进程（IPC 监听 + 内嵌 GTK4 胶囊与瞬态草稿卡）
-│   └── cli/                    # 薄 CLI（start/stop/toggle/cancel/eval）
+│   ├── delivery/               # 目标能力探测、多格式与处理中复制保护、单次粘贴/手动待取
+│   ├── app/                    # 单常驻进程（IPC + 独立后台 ticker/UI 命令线程 + GTK4 浮窗与设置）
+│   │   ├── runtime/            # 按职责拆分：types（集中状态所有权）/ session / delivery / snapshot
+│   │   ├── ui/                 # 按职责拆分：css / capsule / draft_bar（原地刷新 + 保留光标选区）
+│   │   └── settings_ui/        # 按页拆分 + async_jobs（超时与代际防过期，外部命令移出 GTK 主线程）
+│   ├── cli/                    # 薄 CLI（start/stop/toggle/cancel/status/show/paste/discard/settings）
+│   └── eval/                   # 仓内离线/本地模型评测工具（sample_cases + zh_en_mixed_v02）
 ├── eval/                       # Stage 0 评测脚本与指标汇总（不提交隐私录音）
 └── docs/
     ├── prd-zh.md

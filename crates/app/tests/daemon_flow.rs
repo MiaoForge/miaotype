@@ -1019,19 +1019,29 @@ fn offline_quick_ask_answers_without_selection_and_uses_copy_primary_action() {
             original_text,
             pending_hint,
             delivery_attempts,
+            capabilities,
             ..
         } => {
             assert_eq!(text, "使用 git revert <commit> 生成反向提交。");
             assert_eq!(original_text, "git revert 怎么用");
             assert_eq!(pending_hint.as_deref(), Some("本地快问 · ^C 复制"));
-            // Hides paste button so random windows never receive long answers accidentally.
-            assert!(delivery_attempts >= 1);
+            // Explicit permission disables paste cleanly without faking delivery_attempts.
+            assert_eq!(delivery_attempts, 0);
+            assert!(!capabilities.can_paste);
+            assert!(
+                capabilities
+                    .paste_blocked_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("Ctrl+C"))
+            );
         }
         _ => unreachable!(),
     }
 
-    // Even if RequestDelayedPaste fires, quick-ask copies instead of emitting Ctrl+V.
+    // RequestDelayedPaste is blocked without emitting Ctrl+V or hiding the draft; CopyFull copies cleanly.
     rt.handle_ui_command(UiCommand::RequestDelayedPaste);
+    assert_eq!(delivery.paste_count(), 0);
+    rt.handle_ui_command(UiCommand::CopyFull);
     assert_eq!(delivery.paste_count(), 0);
     assert_eq!(
         delivery.clipboard_text().as_deref(),
@@ -1367,12 +1377,12 @@ fn locked_session_blocks_start_toggle_command_and_clears_active_state() {
         ui_sink: Arc::clone(&sink) as Arc<dyn UiSink>,
         clock: clock_fn,
     });
-    let locked = rt.session_locked_flag();
+    let locked = rt.lock_state_flag();
 
     // Start recording, then lock session -> stops capture and clears memory immediately.
     assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
     assert_eq!(audio.active_streams(), 1);
-    locked.store(true, Ordering::Release);
+    locked.store(miaotype_app::lock_screen::LockScreenState::Locked);
     rt.handle_ui_command(UiCommand::SensitiveOrLock);
     assert_eq!(audio.active_streams(), 0);
     assert_eq!(
@@ -1380,17 +1390,19 @@ fn locked_session_blocks_start_toggle_command_and_clears_active_state() {
         SessionPhase::Idle
     );
 
-    // While locked, Start / Toggle / CommandToggle are all blocked.
+    // While locked OR unknown, Start / Toggle / CommandToggle are all blocked (fail-closed).
     assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_BLOCKED);
     assert_eq!(rt.handle_ipc(IpcRequest::Toggle).exit_code, EXIT_BLOCKED);
     assert_eq!(
         rt.handle_ipc(IpcRequest::CommandToggle).exit_code,
         EXIT_BLOCKED
     );
+    locked.store(miaotype_app::lock_screen::LockScreenState::Unknown);
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_BLOCKED);
     assert_eq!(audio.active_streams(), 0);
 
     // Unlock restores normal recording.
-    locked.store(false, Ordering::Release);
+    locked.store(miaotype_app::lock_screen::LockScreenState::Unlocked);
     assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
     assert_eq!(audio.active_streams(), 1);
     rt.handle_ui_command(UiCommand::Cancel);
@@ -1934,7 +1946,7 @@ fn lock_during_blocked_llm_draft_edit_never_resurrects_draft_on_late_failure_or_
     }
 
     // Lock screen clears memory and discards the rollback copy completely.
-    rt.session_locked_flag().store(true, Ordering::Release);
+    rt.set_session_locked(true);
     rt.handle_ui_command(UiCommand::SensitiveOrLock);
     assert_eq!(
         rt.handle_ipc(IpcRequest::Status).status.unwrap().phase,
@@ -1953,4 +1965,919 @@ fn lock_during_blocked_llm_draft_edit_never_resurrects_draft_on_late_failure_or_
         SessionPhase::Idle
     );
     assert!(matches!(sink.all().last(), Some(UiSnapshot::Hidden)));
+}
+
+#[test]
+fn auto_paste_blocks_on_multi_mime_clipboard_copy_during_processing_and_embedded_terminal() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let clock_fn: miaotype_app::runtime::ClockFn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+
+    // Case 1: Multi-MIME (text/plain + text/html) clipboard is protected from auto-paste.
+    let delivery = FakeDeliveryBackend::new();
+    delivery.set_mime_types(Ok("text/plain;charset=utf-8\ntext/html\n".to_owned()));
+    delivery.set_clipboard_text(Some("rich-html-content".to_owned()));
+    let sink = CollectingUiSink::new();
+    let cfg = Config {
+        quick_paste_enabled: true,
+        ..Default::default()
+    };
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: cfg.clone(),
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+        asr: Arc::new(FakeAsrEngine::returning("把超时改成 50 秒")),
+        polish: None,
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: Arc::clone(&sink) as Arc<dyn UiSink>,
+        clock: Arc::clone(&clock_fn),
+    });
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { .. })
+    });
+    assert_eq!(delivery.paste_count(), 0);
+    assert_eq!(
+        delivery.clipboard_text().as_deref(),
+        Some("rich-html-content")
+    );
+
+    // Case 2: User copies newer plain text DURING processing -> must NOT overwrite.
+    let delivery2 = FakeDeliveryBackend::new();
+    delivery2.set_clipboard_text(Some("before-dictation".to_owned()));
+    let sink2 = CollectingUiSink::new();
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    struct BlockingAsr {
+        entered: Arc<(Mutex<bool>, Condvar)>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl miaotype_asr::AsrEngine for BlockingAsr {
+        fn transcribe(&self, _pcm_16k: &[f32]) -> Result<String, miaotype_asr::AsrError> {
+            {
+                let (m, cv) = &*self.entered;
+                *m.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            {
+                let (m, cv) = &*self.release;
+                let mut g = m.lock().unwrap();
+                while !*g {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            Ok("新的听写草稿".to_owned())
+        }
+    }
+    let rt2 = DaemonRuntime::new(RuntimeDeps {
+        config: cfg.clone(),
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+        asr: Arc::new(BlockingAsr {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        }),
+        polish: None,
+        delivery: Arc::new(delivery2.clone()),
+        ui_sink: Arc::clone(&sink2) as Arc<dyn UiSink>,
+        clock: Arc::clone(&clock_fn),
+    });
+    assert_eq!(rt2.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt2.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    {
+        let (m, cv) = &*entered;
+        let mut g = m.lock().unwrap();
+        while !*g {
+            g = cv.wait_timeout(g, Duration::from_secs(2)).unwrap().0;
+        }
+    }
+    // User copies newer text mid-processing.
+    delivery2.set_clipboard_text(Some("user-copied-during-asr".to_owned()));
+    {
+        let (m, cv) = &*release;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    sink2.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { .. })
+    });
+    assert_eq!(delivery2.paste_count(), 0);
+    assert_eq!(
+        delivery2.clipboard_text().as_deref(),
+        Some("user-copied-during-asr")
+    );
+
+    // Case 3: Same-window switch to IDE embedded terminal blocks auto-paste & retains draft.
+    let delivery3 = FakeDeliveryBackend::new();
+    delivery3.set_active_window_json(Some(
+        r#"{"address":"0x555","class":"code","title":"main.rs - Visual Studio Code"}"#.to_owned(),
+    ));
+    let sink3 = CollectingUiSink::new();
+    let entered3 = Arc::new((Mutex::new(false), Condvar::new()));
+    let release3 = Arc::new((Mutex::new(false), Condvar::new()));
+    let rt3 = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+        asr: Arc::new(BlockingAsr {
+            entered: Arc::clone(&entered3),
+            release: Arc::clone(&release3),
+        }),
+        polish: None,
+        delivery: Arc::new(delivery3.clone()),
+        ui_sink: Arc::clone(&sink3) as Arc<dyn UiSink>,
+        clock: clock_fn,
+    });
+    assert_eq!(rt3.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt3.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    {
+        let (m, cv) = &*entered3;
+        let mut g = m.lock().unwrap();
+        while !*g {
+            g = cv.wait_timeout(g, Duration::from_secs(2)).unwrap().0;
+        }
+    }
+    delivery3.set_active_window_json(Some(
+        r#"{"address":"0x555","class":"code","title":"miaotype — Terminal - zsh"}"#.to_owned(),
+    ));
+    {
+        let (m, cv) = &*release3;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    sink3.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { .. })
+    });
+    assert_eq!(delivery3.paste_count(), 0);
+}
+
+#[test]
+fn quick_paste_disabled_does_not_hide_draft_on_explicit_paste_request() {
+    let clock = Arc::new(AtomicU64::new(100));
+    let clock_fn: miaotype_app::runtime::ClockFn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    let delivery = FakeDeliveryBackend::new();
+    let sink = CollectingUiSink::new();
+    let cfg = Config::default(); // quick_paste_enabled = false
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+        asr: Arc::new(FakeAsrEngine::returning("保留在草稿里的文字")),
+        polish: None,
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: Arc::clone(&sink) as Arc<dyn UiSink>,
+        clock: clock_fn,
+    });
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    let expanded = sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { .. })
+    });
+    match expanded {
+        UiSnapshot::ExpandedDraftBar { capabilities, .. } => {
+            assert!(!capabilities.can_paste);
+            assert!(
+                capabilities
+                    .paste_blocked_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("未开启快速粘贴"))
+            );
+        }
+        other => panic!("unexpected snapshot: {other:?}"),
+    }
+
+    // RequestDelayedPaste MUST NOT emit Hidden or silently lose the draft.
+    let before_count = sink.all().len();
+    rt.handle_ui_command(UiCommand::RequestDelayedPaste);
+    let after = sink.all();
+    assert!(
+        !after[before_count..]
+            .iter()
+            .any(|s| matches!(s, UiSnapshot::Hidden)),
+        "RequestDelayedPaste must never hide draft when quick_paste_enabled=false"
+    );
+    assert!(matches!(
+        after.last(),
+        Some(UiSnapshot::ExpandedDraftBar {
+            pending_hint: Some(h),
+            ..
+        }) if h.contains("未开启快速粘贴")
+    ));
+    assert_eq!(delivery.paste_count(), 0);
+}
+
+#[test]
+fn unwired_asr_blocks_recording_until_model_hot_loaded_via_config_save() {
+    let clock = Arc::new(AtomicU64::new(100));
+    let clock_fn: miaotype_app::runtime::ClockFn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    let audio = FakeAudioCapture::with_chunks(speech_pcm());
+    let sink = CollectingUiSink::new();
+    let loader: miaotype_app::runtime::AsrLoaderFn = Arc::new(|cfg| {
+        if let Some(dir) = cfg.model_dir.clone() {
+            (
+                Arc::new(FakeAsrEngine::returning("热加载后的识别结果")),
+                miaotype_app::runtime::AsrEngineStatus::Ready {
+                    model_dir: Some(dir),
+                },
+            )
+        } else {
+            (
+                Arc::new(FakeAsrEngine::failing(
+                    miaotype_asr::AsrError::RuntimeUnavailable {
+                        reason: "unconfigured".to_owned(),
+                    },
+                )),
+                miaotype_app::runtime::AsrEngineStatus::Unconfigured,
+            )
+        }
+    });
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: Config::default(),
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(audio.clone()),
+        asr: Arc::new(FakeAsrEngine::failing(
+            miaotype_asr::AsrError::RuntimeUnavailable {
+                reason: "unconfigured".to_owned(),
+            },
+        )),
+        polish: None,
+        delivery: Arc::new(FakeDeliveryBackend::new()),
+        ui_sink: Arc::clone(&sink) as Arc<dyn UiSink>,
+        clock: clock_fn,
+    })
+    .with_asr_status(miaotype_app::runtime::AsrEngineStatus::Unconfigured)
+    .with_asr_loader(loader);
+
+    // Before download/config: recording is blocked immediately without opening the mic.
+    let blocked = rt.handle_ipc(IpcRequest::Start);
+    assert_eq!(blocked.exit_code, EXIT_BLOCKED);
+    assert_eq!(audio.active_streams(), 0);
+
+    // Simulating first-time model download saving model_dir -> hot-loads real ASR engine.
+    let mut next_cfg = rt.current_config();
+    next_cfg.model_dir = Some(std::path::PathBuf::from("/tmp/fake-downloaded-asr"));
+    rt.save_and_apply_config(next_cfg).unwrap();
+
+    // Wait briefly for background ASR hot-reload thread to swap in Ready engine.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !rt.asr_engine_status().is_ready() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(rt.asr_engine_status().is_ready());
+
+    // Now recording & transcription succeed using the newly hot-loaded engine!
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    let snap = sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { .. })
+    });
+    match snap {
+        UiSnapshot::ExpandedDraftBar { text, .. } => assert_eq!(text, "热加载后的识别结果"),
+        other => panic!("unexpected snapshot: {other:?}"),
+    }
+}
+
+#[test]
+fn late_clipboard_learn_probe_cannot_resurrect_after_lock_or_cancel() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let clock_fn: miaotype_app::runtime::ClockFn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    let delivery = FakeDeliveryBackend::new();
+    let sink = CollectingUiSink::new();
+    let mut cfg = Config {
+        quick_paste_enabled: true,
+        ..Default::default()
+    };
+    cfg.features.clipboard_learn_enabled = true;
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+        asr: Arc::new(FakeAsrEngine::returning("请检查 Typelise 配置")),
+        polish: None,
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: Arc::clone(&sink) as Arc<dyn UiSink>,
+        clock: Arc::clone(&clock_fn),
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::CapsuleDispatched { .. })
+    });
+
+    // User copies corrected phrase, then screen locks BEFORE tick runs.
+    delivery.set_clipboard_text(Some("请检查 Typeless 配置".to_owned()));
+    rt.set_session_locked(true);
+    rt.handle_ui_command(UiCommand::SensitiveOrLock);
+
+    // Unlock and advance several ticks: cleared watch MUST NOT resurrect a learn suggestion.
+    rt.set_session_locked(false);
+    for step in 1..=6 {
+        clock.store(1_000 + step * 300, Ordering::Release);
+        rt.tick();
+    }
+    assert!(
+        !sink
+            .all()
+            .iter()
+            .any(|s| matches!(s, UiSnapshot::CapsuleLearnSuggestion { .. })),
+        "cleared watch must never resurrect learn suggestion"
+    );
+}
+
+#[test]
+fn draft_voice_edit_reevaluates_risk_preserves_original_and_supports_undo() {
+    let clock = Arc::new(AtomicU64::new(100));
+    let clock_fn: miaotype_app::runtime::ClockFn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    let polish =
+        SequentialPolish::new(&["把超时改成 15 秒，不要改生产环境。", "把超时改成 50 秒。"]);
+    let sink = CollectingUiSink::new();
+    let cfg = Config {
+        auto_expand_draft: true,
+        quick_paste_enabled: false,
+        polish: Some(miaotype_core::PolishConfig {
+            enabled: true,
+            endpoint: "http://127.0.0.1:18080/v1".to_owned(),
+            model: "qwen3-4b".to_owned(),
+            api_key_env: None,
+            api_key: None,
+            timeout_ms: 5_000,
+            allow_remote: false,
+        }),
+        ..Config::default()
+    };
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+        asr: Arc::new(FakeAsrEngine::returning("把超时改成 15 秒，不要改生产环境")),
+        polish: Some(polish),
+        delivery: Arc::new(FakeDeliveryBackend::new()),
+        ui_sink: Arc::clone(&sink) as Arc<dyn UiSink>,
+        clock: clock_fn,
+    });
+
+    // 1. Dictate initial draft.
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    let initial = sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { .. })
+    });
+    match initial {
+        UiSnapshot::ExpandedDraftBar {
+            text,
+            original_text,
+            capabilities,
+            risk_summaries,
+            ..
+        } => {
+            assert_eq!(text, "把超时改成 15 秒，不要改生产环境。");
+            assert_eq!(original_text, "把超时改成 15 秒，不要改生产环境");
+            assert!(risk_summaries.is_empty());
+            assert!(capabilities.can_voice_edit);
+            assert!(!capabilities.can_undo_voice_edit);
+        }
+        other => panic!("unexpected initial snapshot: {other:?}"),
+    }
+
+    // 2. Start follow-up voice edit and finish via explicit UiCommand::StopRecording button.
+    rt.handle_ui_command(UiCommand::ToggleDraftVoiceEdit);
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::CapsuleRecording { .. })
+    });
+    rt.handle_ui_command(UiCommand::StopRecording);
+
+    let revised = sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(
+            s,
+            UiSnapshot::ExpandedDraftBar { text, .. } if text == "把超时改成 50 秒。"
+        )
+    });
+    match revised {
+        UiSnapshot::ExpandedDraftBar {
+            text,
+            original_text,
+            risk_summaries,
+            capabilities,
+            ..
+        } => {
+            assert_eq!(text, "把超时改成 50 秒。");
+            assert_eq!(original_text, "把超时改成 15 秒，不要改生产环境");
+            assert!(
+                !risk_summaries.is_empty(),
+                "follow-up voice edit must re-run semantic risk checks"
+            );
+            assert!(capabilities.can_undo_voice_edit);
+        }
+        other => panic!("unexpected revised snapshot: {other:?}"),
+    }
+
+    // 3. Undo most recent follow-up edit -> exact pre-edit text & cleared undo capability.
+    rt.handle_ui_command(UiCommand::UndoDraftVoiceEdit);
+    let undone = sink.all().into_iter().last().unwrap();
+    match undone {
+        UiSnapshot::ExpandedDraftBar {
+            text,
+            original_text,
+            risk_summaries,
+            capabilities,
+            pending_hint,
+            ..
+        } => {
+            assert_eq!(text, "把超时改成 15 秒，不要改生产环境。");
+            assert_eq!(original_text, "把超时改成 15 秒，不要改生产环境");
+            assert!(risk_summaries.is_empty());
+            assert!(!capabilities.can_undo_voice_edit);
+            assert!(pending_hint.as_deref().is_some_and(|h| h.contains("撤销")));
+        }
+        other => panic!("unexpected undone snapshot: {other:?}"),
+    }
+}
+
+#[test]
+fn draft_capabilities_explain_why_voice_edit_is_unavailable_without_local_polish() {
+    let clock = Arc::new(AtomicU64::new(100));
+    let clock_fn: miaotype_app::runtime::ClockFn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    let sink = CollectingUiSink::new();
+    let cfg = Config {
+        auto_expand_draft: true,
+        quick_paste_enabled: false,
+        polish: None,
+        ..Default::default()
+    };
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+        asr: Arc::new(FakeAsrEngine::returning("15 秒还是 50 秒，先不定")),
+        polish: None,
+        delivery: Arc::new(FakeDeliveryBackend::new()),
+        ui_sink: Arc::clone(&sink) as Arc<dyn UiSink>,
+        clock: clock_fn,
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    let snap = sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { .. })
+    });
+    match snap {
+        UiSnapshot::ExpandedDraftBar { capabilities, .. } => {
+            assert!(!capabilities.can_voice_edit);
+            assert!(
+                capabilities
+                    .voice_edit_blocked_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("本地整理模型"))
+            );
+        }
+        other => panic!("unexpected snapshot: {other:?}"),
+    }
+}
+
+#[test]
+fn focus_change_during_processing_keeps_draft_body_hidden_even_with_auto_expand() {
+    let clock = Arc::new(AtomicU64::new(100));
+    let clock_fn: miaotype_app::runtime::ClockFn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    let delivery = FakeDeliveryBackend::new();
+    let sink = CollectingUiSink::new();
+    let cfg = Config {
+        auto_expand_draft: true,
+        quick_paste_enabled: true,
+        ..Default::default()
+    };
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+        asr: Arc::new(FakeAsrEngine::returning("敏感的草稿正文不应自动露在新窗口")),
+        polish: None,
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: Arc::clone(&sink) as Arc<dyn UiSink>,
+        clock: clock_fn,
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    // Switch active window before Stop/ProcessingCompleted.
+    delivery.set_active_window_json(Some(
+        r#"{"address":"0xother","class":"firefox","initialClass":"firefox","title":"Docs"}"#
+            .to_owned(),
+    ));
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+
+    // Must land in CapsulePending (body hidden), NOT auto-expand into the switched window!
+    let pending = sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::CapsulePending { .. })
+    });
+    assert!(matches!(pending, UiSnapshot::CapsulePending { .. }));
+    assert!(
+        !sink
+            .all()
+            .iter()
+            .any(|s| matches!(s, UiSnapshot::ExpandedDraftBar { .. })),
+        "focus change must suppress auto_expand_draft so draft body stays hidden until explicitly shown"
+    );
+    assert_eq!(delivery.paste_count(), 0);
+}
+
+#[test]
+fn first_run_e2e_unconfigured_to_model_hotload_correction_and_unresolved_choice() {
+    let clock = Arc::new(AtomicU64::new(100));
+    let clock_fn: miaotype_app::runtime::ClockFn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    let audio = FakeAudioCapture::with_chunks(speech_pcm());
+    let delivery = FakeDeliveryBackend::new();
+    let sink = CollectingUiSink::new();
+
+    struct SeqAsr(std::sync::Mutex<std::collections::VecDeque<String>>);
+    impl miaotype_asr::AsrEngine for SeqAsr {
+        fn transcribe(&self, _pcm: &[f32]) -> Result<String, miaotype_asr::AsrError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| "fallback".to_owned()))
+        }
+    }
+
+    let asr_after_download = Arc::new(SeqAsr(std::sync::Mutex::new(
+        std::collections::VecDeque::from([
+            "改成 15 秒，不，50 秒".to_owned(),
+            "15 秒还是 50 秒，先不定".to_owned(),
+        ]),
+    )));
+    let loader_asr = Arc::clone(&asr_after_download);
+    let loader: miaotype_app::runtime::AsrLoaderFn = Arc::new(move |cfg| {
+        if let Some(dir) = cfg.model_dir.clone() {
+            (
+                Arc::clone(&loader_asr) as Arc<dyn miaotype_asr::AsrEngine>,
+                miaotype_app::runtime::AsrEngineStatus::Ready {
+                    model_dir: Some(dir),
+                },
+            )
+        } else {
+            (
+                Arc::new(FakeAsrEngine::failing(
+                    miaotype_asr::AsrError::RuntimeUnavailable {
+                        reason: "unconfigured".to_owned(),
+                    },
+                )),
+                miaotype_app::runtime::AsrEngineStatus::Unconfigured,
+            )
+        }
+    });
+
+    // Polish collapses both utterances to "改为 50 秒" -> Layer 3 MUST flag both so user reviews!
+    let polish = SequentialPolish::new(&["改为 50 秒", "改为 50 秒"]);
+    let cfg = Config {
+        quick_paste_enabled: true,
+        auto_expand_draft: true,
+        polish: Some(miaotype_core::PolishConfig {
+            enabled: true,
+            endpoint: "http://127.0.0.1:18080/v1".to_owned(),
+            model: "local".to_owned(),
+            api_key_env: None,
+            api_key: None,
+            timeout_ms: 5_000,
+            allow_remote: false,
+        }),
+        ..Config::default()
+    };
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(audio.clone()),
+        asr: Arc::new(FakeAsrEngine::failing(
+            miaotype_asr::AsrError::RuntimeUnavailable {
+                reason: "unconfigured".to_owned(),
+            },
+        )),
+        polish: Some(polish),
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: Arc::clone(&sink) as Arc<dyn UiSink>,
+        clock: Arc::clone(&clock_fn),
+    })
+    .with_asr_status(miaotype_app::runtime::AsrEngineStatus::Unconfigured)
+    .with_asr_loader(loader);
+
+    // 1. Fresh install: Start blocked cleanly without opening mic.
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_BLOCKED);
+    assert_eq!(audio.active_streams(), 0);
+
+    // 2. First-run model download saves model_dir -> hot-loads real ASR engine.
+    let mut cfg_next = rt.current_config();
+    cfg_next.model_dir = Some(std::path::PathBuf::from("/tmp/first-run-asr"));
+    rt.save_and_apply_config(cfg_next).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !rt.asr_engine_status().is_ready() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(rt.asr_engine_status().is_ready());
+
+    // 3. Explicit self-correction: "改成 15 秒，不，50 秒" -> flagged for review, never silently pasted.
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    let corr_snap = sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(
+            s,
+            UiSnapshot::ExpandedDraftBar { original_text, .. } if original_text == "改成 15 秒，不，50 秒"
+        )
+    });
+    match corr_snap {
+        UiSnapshot::ExpandedDraftBar {
+            text,
+            risk_summaries,
+            ..
+        } => {
+            assert_eq!(text, "改为 50 秒");
+            assert!(!risk_summaries.is_empty());
+        }
+        other => panic!("unexpected correction snapshot: {other:?}"),
+    }
+    assert_eq!(delivery.paste_count(), 0);
+    rt.handle_ui_command(UiCommand::CopyFull);
+    assert_eq!(delivery.clipboard_text().as_deref(), Some("改为 50 秒"));
+
+    // 4. Unresolved choice: "15 秒还是 50 秒，先不定" -> bad collapse flagged, user toggles Tab to verbatim original!
+    clock.store(1_500, Ordering::Release);
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    let choice_snap = sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(
+            s,
+            UiSnapshot::ExpandedDraftBar { original_text, .. } if original_text == "15 秒还是 50 秒，先不定"
+        )
+    });
+    match choice_snap {
+        UiSnapshot::ExpandedDraftBar {
+            risk_summaries,
+            showing_original,
+            ..
+        } => {
+            assert!(!risk_summaries.is_empty());
+            assert!(!showing_original);
+        }
+        other => panic!("unexpected unresolved-choice snapshot: {other:?}"),
+    }
+    assert_eq!(delivery.paste_count(), 0);
+    rt.handle_ui_command(UiCommand::ToggleView);
+    rt.handle_ui_command(UiCommand::CopyFull);
+    assert_eq!(
+        delivery.clipboard_text().as_deref(),
+        Some("15 秒还是 50 秒，先不定")
+    );
+}
+
+#[test]
+fn audio_hotplug_disconnect_and_device_switch_recovers_on_next_session() {
+    use miaotype_audio::{
+        AudioBackendKind, AudioCapture, AudioError, AudioEventCallback, CaptureHandle,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct HotplugFakeAudio {
+        attempt: AtomicUsize,
+    }
+    impl AudioCapture for HotplugFakeAudio {
+        fn backend_kind(&self) -> AudioBackendKind {
+            AudioBackendKind::Fake
+        }
+
+        fn start(&self, on_event: AudioEventCallback) -> Result<CaptureHandle, AudioError> {
+            let n = self.attempt.fetch_add(1, Ordering::AcqRel);
+            if n == 0 {
+                // Simulate USB mic unplugged mid-capture: emits FirstFrame + speech, then fails on stop().
+                FakeAudioCapture::failing_after_start(
+                    speech_pcm(),
+                    AudioError::CaptureFailed {
+                        reason: "simulated USB microphone hot-unplug EOF".to_owned(),
+                    },
+                )
+                .start(on_event)
+            } else {
+                FakeAudioCapture::with_chunks(speech_pcm()).start(on_event)
+            }
+        }
+    }
+
+    let clock = Arc::new(AtomicU64::new(100));
+    let clock_fn: miaotype_app::runtime::ClockFn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    let delivery = FakeDeliveryBackend::new();
+    let sink = CollectingUiSink::new();
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: Config {
+            quick_paste_enabled: true,
+            auto_expand_draft: true,
+            ..Default::default()
+        },
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(HotplugFakeAudio {
+            attempt: AtomicUsize::new(0),
+        }),
+        asr: Arc::new(FakeAsrEngine::returning("热插拔恢复后的完整句")),
+        polish: None,
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: Arc::clone(&sink) as Arc<dyn UiSink>,
+        clock: Arc::clone(&clock_fn),
+    });
+
+    // Session 1: USB mic disconnects mid-recording -> must NOT paste partial audio; returns to Idle with notice.
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    sink.wait_for(
+        Duration::from_secs(2),
+        |s| matches!(s, UiSnapshot::CapsuleNotice { text } if text.contains("设备异常")),
+    );
+    assert_eq!(delivery.paste_count(), 0);
+    assert_eq!(
+        rt.handle_ipc(IpcRequest::Status).status.unwrap().phase,
+        SessionPhase::Idle
+    );
+
+    // Session 2: User switches device (or re-plugs mic) -> recovers cleanly without restarting daemon.
+    clock.store(3_000, Ordering::Release);
+    let mut cfg = rt.current_config();
+    cfg.audio_input_device = Some("alsa_input.usb-replugged".to_owned());
+    rt.save_and_apply_config(cfg).unwrap();
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::CapsuleDispatched { .. })
+    });
+    assert_eq!(delivery.paste_count(), 1);
+}
+
+#[test]
+fn long_running_repeated_sessions_stay_bounded_and_fast() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let clock_fn: miaotype_app::runtime::ClockFn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    let audio = FakeAudioCapture::with_chunks(speech_pcm());
+    let delivery = FakeDeliveryBackend::new();
+    let sink = CollectingUiSink::new();
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: Config {
+            quick_paste_enabled: true,
+            auto_expand_draft: false,
+            ..Default::default()
+        },
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(audio.clone()),
+        asr: Arc::new(FakeAsrEngine::returning("长时稳定性测试句子")),
+        polish: None,
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: Arc::clone(&sink) as Arc<dyn UiSink>,
+        clock: Arc::clone(&clock_fn),
+    });
+
+    let started = std::time::Instant::now();
+    let mut expected_pastes = 0usize;
+    for i in 0..50u64 {
+        let t = 1_000 + i * 2_000;
+        clock.store(t, Ordering::Release);
+        assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+
+        match i % 5 {
+            0..=2 => {
+                // Normal dictation + quick-paste
+                assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+                expected_pastes += 1;
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while delivery.paste_count() < expected_pastes
+                    && std::time::Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                assert_eq!(delivery.paste_count(), expected_pastes);
+            }
+            3 => {
+                // Mid-recording cancel
+                rt.handle_ui_command(UiCommand::Cancel);
+            }
+            _ => {
+                // Mid-recording lock screen
+                rt.set_session_locked(true);
+                rt.handle_ui_command(UiCommand::SensitiveOrLock);
+                rt.set_session_locked(false);
+            }
+        }
+        clock.store(t + 1_000, Ordering::Release);
+        rt.tick();
+        assert_eq!(audio.active_streams(), 0);
+        assert_eq!(
+            rt.handle_ipc(IpcRequest::Status).status.unwrap().phase,
+            SessionPhase::Idle
+        );
+    }
+
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "50 repeated sessions took unexpectedly long: {elapsed:?}"
+    );
+    assert_eq!(expected_pastes, 30);
+    assert_eq!(delivery.paste_count(), 30);
+    assert_eq!(rt.current_stats().total_sessions(), 30);
+}
+
+#[test]
+fn ambiguous_focus_and_missing_lock_monitor_keep_text_for_manual_copy() {
+    use miaotype_app::lock_screen::LockScreenState;
+    for (class, lock, quick) in [
+        ("chromium", LockScreenState::Unlocked, true),
+        ("firefox", LockScreenState::Unlocked, false),
+        ("code", LockScreenState::Unlocked, true),
+        ("editor", LockScreenState::Unavailable, true),
+    ] {
+        let delivery = FakeDeliveryBackend::new();
+        let window = |title: &str| {
+            Some(format!(
+                r#"{{"address":"0x1","class":"{class}","title":"{title}"}}"#
+            ))
+        };
+        delivery.set_active_window_json(window("Tab A"));
+        let sink = CollectingUiSink::new();
+        let rt = DaemonRuntime::new(RuntimeDeps {
+            config: Config {
+                quick_paste_enabled: quick,
+                auto_expand_draft: true,
+                ..Config::default()
+            },
+            config_path: None,
+            stats_path: None,
+            audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+            asr: Arc::new(FakeAsrEngine::returning("手动取稿")),
+            polish: None,
+            delivery: Arc::new(delivery.clone()),
+            ui_sink: sink.clone(),
+            clock: Arc::new(|| 100),
+        });
+        rt.lock_state_flag().store(lock);
+        assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+        delivery.set_active_window_json(window(if class == "chromium" {
+            "Tab B"
+        } else {
+            "Tab A"
+        }));
+        assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+        sink.wait_for(Duration::from_secs(2), |s| {
+            matches!(s, UiSnapshot::CapsulePending { .. })
+        });
+        assert_eq!(delivery.paste_count(), 0);
+        assert_eq!(
+            delivery.clipboard_text().as_deref(),
+            Some("original-clipboard")
+        );
+        assert_eq!(rt.handle_ipc(IpcRequest::Show).exit_code, EXIT_OK);
+        sink.wait_for(Duration::from_secs(2), |s| matches!(s, UiSnapshot::ExpandedDraftBar {capabilities, pending_hint: Some(h), ..} if !capabilities.can_paste && (lock != LockScreenState::Unavailable || h.contains("锁屏"))));
+        assert_eq!(rt.handle_ipc(IpcRequest::Paste).exit_code, EXIT_BLOCKED);
+        rt.handle_ui_command(UiCommand::CopyFull);
+        assert_eq!(delivery.clipboard_text().as_deref(), Some("手动取稿"));
+    }
 }

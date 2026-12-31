@@ -97,10 +97,11 @@ miaotype settings
 
 | 按键 | 作用 |
 | --- | --- |
-| `Enter` | 隐藏草稿条，等待焦点回到原窗口并复检安全后单次粘贴 |
+| `Enter` | 按草稿条主按钮执行。允许粘贴时等待焦点归还并复检后单次粘贴，其他情况复制全文 |
 | `Shift + Enter` | 在草稿条内换行 |
 | `Tab` | 在整理版与说话原文之间一键切换 |
-| `Alt + R` | 在草稿条内追说一句修改指令（仅限本地回环模型） |
+| `Alt + R` | 在草稿条内追说一句修改指令（仅限本地回环模型；支持 `Alt + Z` 撤销最近一次追说） |
+| `Alt + Z` | 撤销最近一次追说修改，恢复追说前的草稿文本与风险状态 |
 | `Ctrl + C` | 有选区仅复制选区（保留草稿）；无选区复制全文并收起 |
 | `Esc` | 丢弃当前草稿并隐藏 |
 
@@ -137,9 +138,10 @@ miaotype settings
 | 项目 | 当前状态 |
 | --- | --- |
 | **CachyOS + Hyprland 0.57.2 + PipeWire** | **已实机验证**（`Qwen3-ASR 0.6B INT8` + `Qwen3-4B-Instruct-2507` Vulkan `llama-server`、原生 `send_shortcut` 单次快投、双窗焦点隔离、动态声波与一键记词热加载） |
-| **GNOME / KDE / Sway 等其他桌面** | **待实机验证**（无 `hyprctl` 时快投回退 `wtype`，缺少工具时自动保留待取草稿） |
-| **可选 `gtk4-layer-shell` 集成** | 默认关闭，未安装时自动降级为无边框浮窗；启用编译与实机待验证 |
-| **桌面锁屏自动清理监听** | 已接入 `systemd-logind` 锁屏/休眠监听（先订后查、唤醒查询失败 fail-closed；无 systemd 环境静默降级）；更多桌面实机验证待补 |
+| **Sway / Niri / River（wlroots 合成器）** | **待实机验证**（无 `hyprctl` 时焦点视为不确定并保守降级待取草稿；手动复制与 `wtype` 回退可用） |
+| **GNOME / KDE Plasma（Wayland）** | **待实机验证**（可绑定薄 CLI 或启用 XDG `GlobalShortcuts` Portal；默认待取草稿 + 手动复制基线可用） |
+| **可选 `gtk4-layer-shell` feature** | **GitHub Actions CI 自动编译与 clippy 校验**（默认构建使用无边框浮窗，启用此特性需安装对应系统库） |
+| **桌面锁屏自动清理监听** | 已接入 `systemd-logind` 锁屏/休眠监听（先订后查、唤醒查询失败 fail-closed；启动时无可用 logind 会话则仅允许手动取稿并定期重试）；更多桌面实机验证待补 |
 
 ### 隐私与安全承诺
 
