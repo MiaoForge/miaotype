@@ -186,11 +186,15 @@ window.miaotype-window {
     border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 15px;
     box-shadow: none;
-    min-width: 680px;
+    min-width: 580px;
+}
+
+.miao-draft-card-stacked {
+    min-width: 640px;
 }
 
 .miao-draft-card-risk {
-    border-color: rgba(245, 158, 11, 0.35);
+    border-color: rgba(245, 158, 11, 0.30);
 }
 
 .miao-divider {
@@ -200,35 +204,75 @@ window.miaotype-window {
     min-height: 22px;
 }
 
-.miao-risk-drawer {
+.miao-risk-strip {
     background-image: none;
-    background-color: #261E14;
-    border-bottom: 1px solid rgba(245, 158, 11, 0.22);
+    background-color: rgba(245, 158, 11, 0.08);
+    border-bottom: 1px solid rgba(245, 158, 11, 0.18);
     border-top-left-radius: 14px;
     border-top-right-radius: 14px;
-    padding: 8px 14px;
+    padding: 9px 16px;
 }
 
-.miao-risk-badge {
+.miao-risk-accent {
     background-image: none;
-    background-color: rgba(245, 158, 11, 0.16);
-    border: 1px solid rgba(245, 158, 11, 0.45);
-    border-radius: 7px;
+    background-color: #F59E0B;
+    border-radius: 2px;
+    min-width: 3px;
+    min-height: 15px;
+}
+
+.miao-risk-title {
     color: #FBBF24;
-    font-size: 12px;
+    font-size: 12.5px;
     font-weight: 600;
-    padding: 3px 9px;
 }
 
 .miao-risk-text {
-    color: #FDE68A;
+    color: rgba(253, 230, 138, 0.90);
     font-size: 12.5px;
-    font-weight: 500;
+    font-weight: 400;
 }
 
-.miao-risk-orig {
-    color: rgba(253, 230, 138, 0.72);
+button.miao-risk-tab-btn {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    box-shadow: none;
+    text-shadow: none;
+    outline: none;
+    color: #FDE68A;
     font-size: 12px;
+    font-weight: 500;
+    padding: 3px 8px;
+    min-height: 24px;
+    transition: all 140ms ease;
+}
+
+button.miao-risk-tab-btn:hover {
+    background-color: rgba(245, 158, 11, 0.14);
+    border-color: rgba(245, 158, 11, 0.28);
+}
+
+.miao-draft-body {
+    padding: 13px 16px 11px 16px;
+}
+
+.miao-draft-footer {
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: rgba(255, 255, 255, 0.02);
+    border-bottom-left-radius: 14px;
+    border-bottom-right-radius: 14px;
+    padding: 8px 14px 8px 16px;
+}
+
+.miao-mode-badge {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.06);
+    border-radius: 6px;
+    color: #94A3B8;
+    font-size: 11.5px;
+    padding: 2px 7px;
 }
 
 .miao-draft-row {
@@ -884,7 +928,7 @@ fn render_snapshot(
         }
         UiSnapshot::ExpandedDraftBar {
             text,
-            original_text,
+            original_text: _,
             showing_original,
             risk_summaries,
             pending_hint,
@@ -905,7 +949,6 @@ fn render_snapshot(
                 clear_box(draft_root);
                 let (card, text_view) = build_expanded_draft_bar(
                     &text,
-                    &original_text,
                     showing_original,
                     &risk_summaries,
                     pending_hint.as_deref(),
@@ -921,11 +964,10 @@ fn render_snapshot(
                 draft_window.present();
                 text_view.grab_focus();
             } else {
-                // Keep live text edits intact; only refresh TTL/learn chip/risk preview/text when toggled or externally changed.
+                // Keep live text edits intact; only refresh TTL/learn chip/mode/text when toggled or externally changed.
                 update_expanded_draft_bar(
                     draft_root,
                     &text,
-                    &original_text,
                     showing_original,
                     suggested_alias.as_ref(),
                     remaining_ttl_secs,
@@ -1150,23 +1192,104 @@ pub fn format_risk_drawer_reasons(risk_summaries: &[String]) -> String {
     }
 }
 
-/// Format the risk drawer's single-line original-transcript preview or active toggle hint.
-pub fn format_risk_original_preview(original_text: &str, showing_original: bool) -> String {
+/// Decide whether the expanded draft bar uses the stacked full-width card layout.
+///
+/// Only clean single-line sentences up to 38 characters stay in the compact horizontal
+/// bar; anything with risk hints, newlines, or longer text switches to the stacked card.
+pub fn is_stacked_draft_layout(text: &str, risk_summaries: &[String]) -> bool {
+    !risk_summaries.is_empty() || text.contains('\n') || text.chars().count() > 38
+}
+
+/// Format the clickable Tab-toggle hint in the top risk strip.
+pub fn format_risk_tab_hint(showing_original: bool) -> &'static str {
     if showing_original {
-        "当前正在对照完整原文（按 Tab 切回整理版）".to_owned()
+        "返回整理 ⇥"
     } else {
-        let collapsed = original_text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        format!("原文：{collapsed}")
+        "对照原文 ⇥"
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_draft_action_controls(
+    container: &GtkBox,
+    showing_original: bool,
+    suggested_alias: Option<&(String, String)>,
+    remaining_ttl_secs: u64,
+    delivery_attempts: u8,
+    on_cmd: &UiCommandHandler,
+    active_suggested_alias: &Rc<RefCell<Option<(String, String)>>>,
+) {
+    let learn_btn = Button::with_label("");
+    learn_btn.set_widget_name("miao-learn-btn");
+    learn_btn.add_css_class("miao-btn-learn");
+    learn_btn.set_tooltip_text(Some("记住该词修正并立即生效"));
+    learn_btn.set_valign(Align::Center);
+    if let Some((from, to)) = suggested_alias {
+        learn_btn.set_label(&format!("+ 记词 {from}→{to}"));
+        learn_btn.set_visible(true);
+    } else {
+        learn_btn.set_visible(false);
+    }
+    {
+        let cb_learn = Rc::clone(on_cmd);
+        let alias_ref = Rc::clone(active_suggested_alias);
+        learn_btn.connect_clicked(move |_| {
+            if let Some((from, to)) = alias_ref.borrow().clone() {
+                cb_learn(UiCommand::LearnAlias { from, to });
+            }
+        });
+    }
+    container.append(&learn_btn);
+
+    let toggle_btn = Button::with_label(if showing_original { "整理" } else { "原文" });
+    toggle_btn.set_widget_name("miao-toggle-btn");
+    toggle_btn.add_css_class("miao-btn-ghost");
+    toggle_btn.set_tooltip_text(Some("切换原文 / 整理版 (Tab)"));
+    toggle_btn.set_valign(Align::Center);
+    let cb_tab = Rc::clone(on_cmd);
+    toggle_btn.connect_clicked(move |_| cb_tab(UiCommand::ToggleView));
+    container.append(&toggle_btn);
+
+    let copy_btn = Button::with_label("复制");
+    copy_btn.add_css_class("miao-btn-ghost");
+    copy_btn.set_tooltip_text(Some("复制全文或选区 (Ctrl+C)"));
+    copy_btn.set_valign(Align::Center);
+    let cb_copy = Rc::clone(on_cmd);
+    copy_btn.connect_clicked(move |_| cb_copy(UiCommand::CopyFull));
+    container.append(&copy_btn);
+
+    // Clicking `粘贴 ↵` hides the draft bar immediately so compositor focus returns to
+    // the previous target window, then re-checks target/clipboard after ~90ms before
+    // emitting at most one Ctrl+V.
+    if delivery_attempts == 0 {
+        let paste_btn = Button::with_label("粘贴 ↵");
+        paste_btn.add_css_class("miao-btn-primary");
+        paste_btn.set_tooltip_text(Some("粘贴到目标窗口 (Enter)"));
+        paste_btn.set_valign(Align::Center);
+        let cb_paste = Rc::clone(on_cmd);
+        paste_btn.connect_clicked(move |_| cb_paste(UiCommand::RequestDelayedPaste));
+        container.append(&paste_btn);
+    }
+
+    let ttl_label = Label::new(Some(&format!("{remaining_ttl_secs}s")));
+    ttl_label.set_widget_name("miao-ttl-label");
+    ttl_label.add_css_class("miao-label-mono");
+    ttl_label.set_valign(Align::Center);
+    ttl_label.set_visible(remaining_ttl_secs <= 15);
+    container.append(&ttl_label);
+
+    let close_btn = Button::with_label("×");
+    close_btn.add_css_class("miao-btn-icon");
+    close_btn.set_tooltip_text(Some("丢弃草稿 (Esc)"));
+    close_btn.set_valign(Align::Center);
+    let cb_close = Rc::clone(on_cmd);
+    close_btn.connect_clicked(move |_| cb_close(UiCommand::Discard));
+    container.append(&close_btn);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_expanded_draft_bar(
     text: &str,
-    original_text: &str,
     showing_original: bool,
     risk_summaries: &[String],
     pending_hint: Option<&str>,
@@ -1177,86 +1300,31 @@ fn build_expanded_draft_bar(
     updating_buffer: &Rc<Cell<bool>>,
     active_suggested_alias: &Rc<RefCell<Option<(String, String)>>>,
 ) -> (GtkBox, TextView) {
+    let stacked = is_stacked_draft_layout(text, risk_summaries);
     let card = GtkBox::new(Orientation::Vertical, 0);
     card.add_css_class("miao-draft-card");
+    if stacked {
+        card.add_css_class("miao-draft-card-stacked");
+    }
     if !risk_summaries.is_empty() {
         card.add_css_class("miao-draft-card-risk");
     }
 
-    // Amber risk comparison drawer slides above the edit bar when risk hints are present.
-    if !risk_summaries.is_empty() {
-        let drawer = GtkBox::new(Orientation::Horizontal, 10);
-        drawer.add_css_class("miao-risk-drawer");
-        drawer.set_halign(Align::Fill);
-
-        let badge = Label::new(Some("⚠ 风险提示"));
-        badge.add_css_class("miao-risk-badge");
-        badge.set_halign(Align::Start);
-        badge.set_valign(Align::Start);
-        drawer.append(&badge);
-
-        let risk_body = GtkBox::new(Orientation::Vertical, 3);
-        risk_body.set_hexpand(true);
-        risk_body.set_halign(Align::Fill);
-
-        let full_reasons = risk_summaries.join("；");
-        let reason_text = format_risk_drawer_reasons(risk_summaries);
-        let risk_label = Label::new(Some(&reason_text));
-        risk_label.add_css_class("miao-risk-text");
-        risk_label.set_wrap(true);
-        risk_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-        risk_label.set_xalign(0.0);
-        risk_label.set_halign(Align::Fill);
-        risk_label.set_max_width_chars(68);
-        risk_label.set_lines(2);
-        risk_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        risk_label.set_tooltip_text(Some(&full_reasons));
-        risk_body.append(&risk_label);
-
-        let orig_preview = format_risk_original_preview(original_text, showing_original);
-        let orig_label = Label::new(Some(&orig_preview));
-        orig_label.set_widget_name("miao-risk-orig-label");
-        orig_label.add_css_class("miao-risk-orig");
-        orig_label.set_single_line_mode(true);
-        orig_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        orig_label.set_xalign(0.0);
-        orig_label.set_halign(Align::Fill);
-        orig_label.set_max_width_chars(68);
-        orig_label.set_tooltip_text(Some(original_text));
-        risk_body.append(&orig_label);
-
-        drawer.append(&risk_body);
-        card.append(&drawer);
-    }
-
-    let row = GtkBox::new(Orientation::Horizontal, 10);
-    row.add_css_class("miao-draft-row");
-    row.set_valign(Align::Center);
-
-    if let Some(icon) = load_symbolic_icon() {
-        row.append(&icon);
-    } else {
-        let fallback = Label::new(Some("◈"));
-        fallback.add_css_class("miao-shield-pending");
-        fallback.set_valign(Align::Center);
-        row.append(&fallback);
-    }
-
-    let divider = GtkBox::new(Orientation::Vertical, 0);
-    divider.add_css_class("miao-divider");
-    divider.set_valign(Align::Center);
-    row.append(&divider);
-
-    // Editable plain-text TextView with adaptive height (1–2 lines compact, ~5 lines max then scroll).
+    // Editable plain-text TextView shared by both layouts.
     let text_view = TextView::new();
     text_view.set_widget_name("miao-draft-textview");
     text_view.add_css_class("miao-draft-textview");
     text_view.set_wrap_mode(WrapMode::WordChar);
     text_view.set_accepts_tab(false);
     text_view.set_hexpand(true);
-    text_view.set_valign(Align::Center);
-    text_view.set_top_margin(3);
-    text_view.set_bottom_margin(3);
+    text_view.set_valign(if stacked { Align::Fill } else { Align::Center });
+    text_view.set_top_margin(2);
+    text_view.set_bottom_margin(2);
+    if stacked {
+        text_view.set_pixels_above_lines(2);
+        text_view.set_pixels_below_lines(4);
+        text_view.set_pixels_inside_wrap(3);
+    }
     let buffer = text_view.buffer();
     updating_buffer.set(true);
     buffer.set_text(text);
@@ -1290,115 +1358,200 @@ fn build_expanded_draft_bar(
     }
     text_view.add_controller(focus_ctrl);
 
-    let scroller = ScrolledWindow::builder()
-        .hscrollbar_policy(PolicyType::Never)
-        .vscrollbar_policy(PolicyType::Automatic)
-        .propagate_natural_width(false)
-        .propagate_natural_height(true)
-        .min_content_width(380)
-        .min_content_height(26)
-        .max_content_height(144)
-        .hexpand(true)
-        .valign(Align::Center)
-        .child(&text_view)
-        .build();
-    row.append(&scroller);
+    if stacked {
+        // Slim top risk strip (replaces heavy brown block + redundant truncated original line).
+        if !risk_summaries.is_empty() {
+            let strip = GtkBox::new(Orientation::Horizontal, 10);
+            strip.add_css_class("miao-risk-strip");
+            strip.set_halign(Align::Fill);
+            strip.set_valign(Align::Center);
 
-    if let Some(hint) = pending_hint {
-        let hint_label = Label::new(Some(hint));
-        hint_label.add_css_class("miao-hint-muted");
-        hint_label.set_valign(Align::Center);
-        row.append(&hint_label);
-    }
+            let accent = GtkBox::new(Orientation::Vertical, 0);
+            accent.add_css_class("miao-risk-accent");
+            accent.set_valign(Align::Center);
+            strip.append(&accent);
 
-    let learn_btn = Button::with_label("");
-    learn_btn.set_widget_name("miao-learn-btn");
-    learn_btn.add_css_class("miao-btn-learn");
-    learn_btn.set_tooltip_text(Some("记住该词修正并立即生效"));
-    learn_btn.set_valign(Align::Center);
-    if let Some((from, to)) = suggested_alias {
-        learn_btn.set_label(&format!("+ 记词 {from}→{to}"));
-        learn_btn.set_visible(true);
+            let title = Label::new(Some("⚠ 核对建议"));
+            title.add_css_class("miao-risk-title");
+            title.set_valign(Align::Center);
+            strip.append(&title);
+
+            let full_reasons = risk_summaries.join("；");
+            let reason_text = format_risk_drawer_reasons(risk_summaries);
+            let risk_label = Label::new(Some(&reason_text));
+            risk_label.add_css_class("miao-risk-text");
+            risk_label.set_hexpand(true);
+            risk_label.set_halign(Align::Fill);
+            risk_label.set_valign(Align::Center);
+            risk_label.set_xalign(0.0);
+            risk_label.set_wrap(true);
+            risk_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+            risk_label.set_max_width_chars(50);
+            risk_label.set_lines(2);
+            risk_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            risk_label.set_tooltip_text(Some(&full_reasons));
+            strip.append(&risk_label);
+
+            let risk_tab_btn = Button::with_label(format_risk_tab_hint(showing_original));
+            risk_tab_btn.set_widget_name("miao-risk-tab-btn");
+            risk_tab_btn.add_css_class("miao-risk-tab-btn");
+            risk_tab_btn.set_valign(Align::Center);
+            risk_tab_btn.set_tooltip_text(Some("切换对照原文与整理版 (Tab)"));
+            let cb_risk_tab = Rc::clone(on_cmd);
+            risk_tab_btn.connect_clicked(move |_| cb_risk_tab(UiCommand::ToggleView));
+            strip.append(&risk_tab_btn);
+
+            card.append(&strip);
+        }
+
+        // Full-width editable body spanning the entire card.
+        let body = GtkBox::new(Orientation::Vertical, 0);
+        body.add_css_class("miao-draft-body");
+        let scroller = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .propagate_natural_width(false)
+            .propagate_natural_height(true)
+            .min_content_width(608)
+            .min_content_height(30)
+            .max_content_height(184)
+            .hexpand(true)
+            .child(&text_view)
+            .build();
+        body.append(&scroller);
+        card.append(&body);
+
+        // Refined bottom action footer.
+        let footer = GtkBox::new(Orientation::Horizontal, 8);
+        footer.add_css_class("miao-draft-footer");
+        footer.set_valign(Align::Center);
+
+        let info_group = GtkBox::new(Orientation::Horizontal, 8);
+        info_group.set_hexpand(true);
+        info_group.set_halign(Align::Start);
+        info_group.set_valign(Align::Center);
+
+        if let Some(icon) = load_symbolic_icon() {
+            icon.set_pixel_size(18);
+            info_group.append(&icon);
+        } else {
+            let fallback = Label::new(Some("◈"));
+            fallback.add_css_class("miao-shield-pending");
+            fallback.set_valign(Align::Center);
+            info_group.append(&fallback);
+        }
+
+        let mode_badge = Label::new(Some(if showing_original {
+            "说话原文"
+        } else {
+            "整理版"
+        }));
+        mode_badge.set_widget_name("miao-view-mode-label");
+        mode_badge.add_css_class("miao-mode-badge");
+        mode_badge.set_valign(Align::Center);
+        info_group.append(&mode_badge);
+
+        if let Some(hint) = pending_hint {
+            let hint_label = Label::new(Some(hint));
+            hint_label.add_css_class("miao-hint-muted");
+            hint_label.set_valign(Align::Center);
+            info_group.append(&hint_label);
+        }
+
+        let actions = GtkBox::new(Orientation::Horizontal, 7);
+        actions.set_halign(Align::End);
+        actions.set_valign(Align::Center);
+        append_draft_action_controls(
+            &actions,
+            showing_original,
+            suggested_alias,
+            remaining_ttl_secs,
+            delivery_attempts,
+            on_cmd,
+            active_suggested_alias,
+        );
+
+        footer.append(&info_group);
+        footer.append(&actions);
+        card.append(&footer);
     } else {
-        learn_btn.set_visible(false);
+        // Compact single-line Spotlight bar for clean short sentences.
+        let row = GtkBox::new(Orientation::Horizontal, 10);
+        row.add_css_class("miao-draft-row");
+        row.set_valign(Align::Center);
+
+        if let Some(icon) = load_symbolic_icon() {
+            row.append(&icon);
+        } else {
+            let fallback = Label::new(Some("◈"));
+            fallback.add_css_class("miao-shield-pending");
+            fallback.set_valign(Align::Center);
+            row.append(&fallback);
+        }
+
+        let divider = GtkBox::new(Orientation::Vertical, 0);
+        divider.add_css_class("miao-divider");
+        divider.set_valign(Align::Center);
+        row.append(&divider);
+
+        let scroller = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .propagate_natural_width(false)
+            .propagate_natural_height(true)
+            .min_content_width(320)
+            .min_content_height(26)
+            .max_content_height(144)
+            .hexpand(true)
+            .valign(Align::Center)
+            .child(&text_view)
+            .build();
+        row.append(&scroller);
+
+        if let Some(hint) = pending_hint {
+            let hint_label = Label::new(Some(hint));
+            hint_label.add_css_class("miao-hint-muted");
+            hint_label.set_valign(Align::Center);
+            row.append(&hint_label);
+        }
+
+        append_draft_action_controls(
+            &row,
+            showing_original,
+            suggested_alias,
+            remaining_ttl_secs,
+            delivery_attempts,
+            on_cmd,
+            active_suggested_alias,
+        );
+
+        card.append(&row);
     }
-    {
-        let cb_learn = Rc::clone(on_cmd);
-        let alias_ref = Rc::clone(active_suggested_alias);
-        learn_btn.connect_clicked(move |_| {
-            if let Some((from, to)) = alias_ref.borrow().clone() {
-                cb_learn(UiCommand::LearnAlias { from, to });
-            }
-        });
-    }
-    row.append(&learn_btn);
 
-    let toggle_btn = Button::with_label(if showing_original { "整理" } else { "原文" });
-    toggle_btn.set_widget_name("miao-toggle-btn");
-    toggle_btn.add_css_class("miao-btn-ghost");
-    toggle_btn.set_tooltip_text(Some("切换原文 / 整理版 (Tab)"));
-    toggle_btn.set_valign(Align::Center);
-    let cb_tab = Rc::clone(on_cmd);
-    toggle_btn.connect_clicked(move |_| cb_tab(UiCommand::ToggleView));
-    row.append(&toggle_btn);
-
-    let copy_btn = Button::with_label("复制");
-    copy_btn.add_css_class("miao-btn-ghost");
-    copy_btn.set_tooltip_text(Some("复制全文或选区 (Ctrl+C)"));
-    copy_btn.set_valign(Align::Center);
-    let cb_copy = Rc::clone(on_cmd);
-    copy_btn.connect_clicked(move |_| cb_copy(UiCommand::CopyFull));
-    row.append(&copy_btn);
-
-    // Clicking `粘贴 ↵` hides the draft bar immediately so compositor focus returns to
-    // the previous target window, then re-checks target/clipboard after ~90ms before
-    // emitting at most one Ctrl+V.
-    if delivery_attempts == 0 {
-        let paste_btn = Button::with_label("粘贴 ↵");
-        paste_btn.add_css_class("miao-btn-primary");
-        paste_btn.set_tooltip_text(Some("粘贴到目标窗口 (Enter)"));
-        paste_btn.set_valign(Align::Center);
-        let cb_paste = Rc::clone(on_cmd);
-        paste_btn.connect_clicked(move |_| cb_paste(UiCommand::RequestDelayedPaste));
-        row.append(&paste_btn);
-    }
-
-    let ttl_label = Label::new(Some(&format!("{remaining_ttl_secs}s")));
-    ttl_label.set_widget_name("miao-ttl-label");
-    ttl_label.add_css_class("miao-label-mono");
-    ttl_label.set_valign(Align::Center);
-    ttl_label.set_visible(remaining_ttl_secs <= 15);
-    row.append(&ttl_label);
-
-    let close_btn = Button::with_label("×");
-    close_btn.add_css_class("miao-btn-icon");
-    close_btn.set_tooltip_text(Some("丢弃草稿 (Esc)"));
-    close_btn.set_valign(Align::Center);
-    let cb_close = Rc::clone(on_cmd);
-    close_btn.connect_clicked(move |_| cb_close(UiCommand::Discard));
-    row.append(&close_btn);
-
-    card.append(&row);
     (card, text_view)
 }
 
 fn update_expanded_draft_bar(
     root: &GtkBox,
     text: &str,
-    original_text: &str,
     showing_original: bool,
     suggested_alias: Option<&(String, String)>,
     remaining_ttl_secs: u64,
     updating_buffer: &Rc<Cell<bool>>,
 ) {
-    if let Some(orig) = find_widget_by_name(root.upcast_ref(), "miao-risk-orig-label")
-        && let Ok(label) = orig.downcast::<Label>()
+    if let Some(tab_btn) = find_widget_by_name(root.upcast_ref(), "miao-risk-tab-btn")
+        && let Ok(button) = tab_btn.downcast::<Button>()
     {
-        label.set_text(&format_risk_original_preview(
-            original_text,
-            showing_original,
-        ));
-        label.set_tooltip_text(Some(original_text));
+        button.set_label(format_risk_tab_hint(showing_original));
+    }
+    if let Some(mode) = find_widget_by_name(root.upcast_ref(), "miao-view-mode-label")
+        && let Ok(label) = mode.downcast::<Label>()
+    {
+        label.set_text(if showing_original {
+            "说话原文"
+        } else {
+            "整理版"
+        });
     }
     if let Some(ttl) = find_widget_by_name(root.upcast_ref(), "miao-ttl-label")
         && let Ok(label) = ttl.downcast::<Label>()
@@ -1533,26 +1686,33 @@ mod tests {
     }
 
     #[test]
-    fn format_risk_original_preview_collapses_whitespace_and_switches_hint() {
-        assert_eq!(
-            format_risk_original_preview("第一行\n  第二行\t\t第三段  ", false),
-            "原文：第一行 第二行 第三段"
-        );
-        assert_eq!(
-            format_risk_original_preview("任意原文", true),
-            "当前正在对照完整原文（按 Tab 切回整理版）"
-        );
+    fn stacked_draft_layout_and_risk_tab_hint_behave_as_specified() {
+        // Short clean single line stays compact.
+        assert!(!is_stacked_draft_layout(
+            "今天先把接口超时改到 50 秒。",
+            &[]
+        ));
+        let exactly_38 = "a".repeat(38);
+        assert!(!is_stacked_draft_layout(&exactly_38, &[]));
+
+        // Over 38 chars, newline, or any risk summary switches to stacked full-width card.
+        let chars_39 = "a".repeat(39);
+        assert!(is_stacked_draft_layout(&chars_39, &[]));
+        assert!(is_stacked_draft_layout("第一行\n第二行", &[]));
+        assert!(is_stacked_draft_layout("短句", &["需复核".to_owned()]));
+
+        assert_eq!(format_risk_tab_hint(false), "对照原文 ⇥");
+        assert_eq!(format_risk_tab_hint(true), "返回整理 ⇥");
+
         let Some(UiSnapshot::ExpandedDraftBar {
             text,
-            original_text,
             risk_summaries,
             ..
         }) = demo_snapshot("draft-risk-long")
         else {
             panic!("draft-risk-long demo snapshot missing");
         };
-        assert!(text.chars().count() >= 180);
-        assert!(original_text.contains('\n'));
+        assert!(is_stacked_draft_layout(&text, &risk_summaries));
         assert!(risk_summaries.len() >= 3);
     }
 }
