@@ -218,6 +218,7 @@ pub fn run_gtk_loop<F, T>(
     live_rms: Arc<AtomicU32>,
     open_settings_flag: Arc<AtomicBool>,
     settings_backend: Option<SettingsBackend>,
+    settings_client: Option<crate::settings_client::SettingsClient>,
     on_command: F,
     on_tick: T,
 ) where
@@ -238,6 +239,7 @@ pub fn run_gtk_loop<F, T>(
 
     let demo_recording = matches!(initial_snapshot, Some(UiSnapshot::CapsuleRecording { .. }));
     let rx_cell = Rc::new(RefCell::new(Some(rx)));
+    let settings_client = RefCell::new(settings_client);
     let settings_cell = Rc::new(RefCell::new(settings_backend));
     let on_cmd: UiCommandHandler = Rc::new(on_command);
     let on_tick = Rc::new(on_tick);
@@ -404,9 +406,13 @@ pub fn run_gtk_loop<F, T>(
             let rms_atomic = Arc::clone(&live_rms);
             let settings_flag = Arc::clone(&open_settings_flag);
             let settings_win = settings_window.clone();
+            let mut external = settings_client.borrow_mut().take();
             let last_seq = Cell::new(0u64);
             glib::timeout_add_local(Duration::from_millis(50), move || {
-                if settings_flag.swap(false, Ordering::AcqRel)
+                let requested = settings_flag.swap(false, Ordering::AcqRel);
+                if external
+                    .as_mut()
+                    .map_or(requested, |client| client.poll(requested))
                     && let Some(sw) = settings_win.as_ref()
                 {
                     // Opening settings must never disturb active capsules or draft bars.

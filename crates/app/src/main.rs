@@ -277,6 +277,7 @@ fn main() -> ExitCode {
             demo_rms,
             demo_settings_flag,
             None,
+            None,
             |_| {},
             || {},
         );
@@ -324,6 +325,10 @@ fn main() -> ExitCode {
         };
     }
 
+    let client = miaotype_app::settings_client::SettingsClient::configured(
+        config_path.clone(),
+        socket_path.clone(),
+    );
     let portal_enabled = config.features.global_shortcuts_portal_enabled;
     let (sink, rx) = ChannelUiSink::pair();
     let runtime = build_runtime(config, config_path, Arc::new(sink));
@@ -431,6 +436,7 @@ fn main() -> ExitCode {
         live_rms,
         open_settings_flag,
         Some(settings_backend),
+        client,
         move |cmd| {
             let _ = ui_cmd_tx.send(cmd);
         },
