@@ -17,6 +17,14 @@ contents:
     dst: /usr/bin/miaotyped
     file_info:
       mode: 0755
+  - src: apps/desktop/src-tauri/target/release/miaotype-desktop
+    dst: /usr/bin/miaotype-desktop
+    file_info:
+      mode: 0755
+  - src: apps/desktop/src-tauri/target/release/miaotype-overlay
+    dst: /usr/bin/miaotype-overlay
+    file_info:
+      mode: 0755
   - src: packaging/desktop/miaotype.desktop
     dst: /usr/share/applications/miaotype.desktop
     file_info:
@@ -48,20 +56,26 @@ contents:
 
 overrides:
   deb:
+    # GTK4 stays a hard dependency so native settings/capsule fallback always works.
     depends:
       - libgtk-4-1
     recommends:
+      - libwebkit2gtk-4.1-0
       - pipewire
       - wl-clipboard
   rpm:
     depends:
       - gtk4
     recommends:
+      - webkit2gtk4.1
+      - gtk3
       - pipewire
       - wl-clipboard
   archlinux:
     depends:
       - gtk4
     recommends:
+      - webkit2gtk-4.1
+      - gtk3
       - pipewire
       - wl-clipboard

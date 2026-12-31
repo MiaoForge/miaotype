@@ -1,11 +1,12 @@
 //! Optional editor surface. One private pair of inherited pipes per draft.
 //! Dropping a surface closes its command queue and terminates its WebView.
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, mpsc::TrySendError};
 use std::time::{Duration, Instant};
+
+use crate::settings_client::{OVERLAY_BIN_NAME, discover_branded_client};
 
 use super::UiCommandHandler;
 use miaotype_runtime::{
@@ -38,10 +39,7 @@ impl Drop for Client {
 
 impl Client {
     fn launch(frame: OverlayFrame) -> Option<Self> {
-        let exe = PathBuf::from(std::env::var_os("MIAOTYPE_OVERLAY_BIN")?);
-        if !exe.is_absolute() {
-            return None;
-        }
+        let exe = discover_branded_client("MIAOTYPE_OVERLAY_BIN", OVERLAY_BIN_NAME)?;
         let mut child = Command::new(exe)
             .arg(frame.surface()?)
             .stdin(Stdio::piped())

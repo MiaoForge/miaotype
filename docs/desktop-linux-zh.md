@@ -2,7 +2,7 @@
 
 [设计](desktop-design-zh.md) · [任务](desktop-goals-zh.md) · [GTK 基准](desktop-baseline-zh.md)
 
-默认仍用 GTK。共享设置和编辑器可以分别试用。录音、模型、草稿生存期、锁屏清理和投递决策都在同一个 `miaotyped` 进程中。共享界面使用 React 和 Tauri，Linux 上的 WebKitGTK 依赖 GTK 3，现有守护进程使用 GTK 4，两个工具包通过独立进程隔离。
+Linux 安装包优先使用共享设置和草稿编辑器。守护进程分别查找 `miaotype-desktop` 和 `miaotype-overlay`，先检查自身所在目录，再检查 `/usr/bin` 和 `/usr/local/bin`，不搜索 `PATH`。找不到时对应界面回退到 GTK。录音、模型、草稿生存期、锁屏清理和投递决策都在同一个 `miaotyped` 进程中。共享界面使用 React 和 Tauri，Linux 上的 WebKitGTK 依赖 GTK 3，现有守护进程使用 GTK 4，两个工具包通过独立进程隔离。
 
 ## 构建和回退
 
@@ -27,14 +27,14 @@ cargo build --workspace --locked
 
 ```sh
 client="$PWD/apps/desktop/src-tauri/target/debug"
-MIAOTYPE_OVERLAY_BIN="$client/overlay" target/debug/miaotyped --demo-ui draft-normal
+MIAOTYPE_OVERLAY_BIN="$client/miaotype-overlay" target/debug/miaotyped --demo-ui draft-normal
 ```
 
-试用真实会话时，确保没有另一个守护进程占用同一套接字。用以下命令启动单个实例，另开终端运行 `target/debug/miaotype settings`。可以单独省略任一变量。关闭该实例并按原方式启动即可回退，已保存的配置和词表继续生效。
+试用真实会话时，确保没有另一个守护进程占用同一套接字。用以下命令启动单个实例，另开终端运行 `target/debug/miaotype settings`。省略变量时自动查找。显式路径优先，若指向不存在的文件（如 `/nonexistent/miaotype-desktop`），对应界面直接回退到 GTK。已保存的配置和词表继续生效。
 
 ```sh
 MIAOTYPE_DESKTOP_BIN="$client/miaotype-desktop" \
-MIAOTYPE_OVERLAY_BIN="$client/overlay" \
+MIAOTYPE_OVERLAY_BIN="$client/miaotype-overlay" \
 target/debug/miaotyped
 ```
 
@@ -42,6 +42,8 @@ target/debug/miaotyped
 - 草稿通过每个编辑器独有的继承管道传递。只有展开时才启动外部编辑器。启动失败、四秒内未就绪或异常退出时恢复 GTK 可用的最近快照。进程被终止前尚未送达的输入无法恢复。
 - 连续更新只保留最新待显示画面。文本改变后丢弃旧稿的投递操作，切换原文后同时拒绝旧视图的输入。若最后一笔修改尚未得到守护进程确认，界面提示稍后重试，避免复制或粘贴旧稿。确认可粘贴后才收起窗口，仍需复查目标。
 - 真实会话保留 GTK 胶囊。共享胶囊仅供合成演示。Sway 的普通窗口会抢焦，可用支持 layer-shell 的 GTK 构建，或在 Sway 中配置 `no_focus [title="^MiaoType Capsule$"]`。勿把编辑器加入该规则。未自动改写用户的桌面配置。
+
+使用 `scripts/stage-linux-release.sh --build` 构建 Linux 包目录和归档。四个程序放在同一目录。使用新的输出路径，脚本拒绝覆盖已有的暂存目录、AppDir 和归档。
 
 ## 可复测结果
 
@@ -56,11 +58,11 @@ target/debug/miaotyped
 | 加载时延 | 在同一台 Ryzen 9 9950X 上用调试构建的 `--demo-ui draft-normal` 各启动 20 次，Xvfb 下从启动到发现可见草稿窗，GTK 的 P50/P95 为 92/96 ms，共享客户端为 177/229 ms。每次查询窗口后间隔 4 ms，按最近秩取值。包含子进程启动，不测像素呈现或模型推理 |
 | 配置和模型 | 离线回归覆盖字段冲突、内联表、未知键、敏感字段、断点续传和校验失败。未从界面下载完整模型 |
 
-[冒烟脚本](../scripts/smoke-desktop.py)通过窗口 PID 核对显示、隐藏及管道关闭后的退出。需 Xvfb、xauth、xdotool 和 dbus-run-session。不要在日常桌面上直接运行。
+[冒烟脚本](../scripts/smoke-desktop.py)通过窗口 PID 核对显示、隐藏及管道关闭后的退出。加上 `--check-settings` 可验证设置窗口尺寸。需 Xvfb、xauth、xdotool、xprop 和 dbus-run-session。不要在日常桌面上直接运行。
 
 ```sh
-WEBKIT_DISABLE_DMABUF_RENDERER=1 dbus-run-session -- xvfb-run -a \
-  python3 scripts/smoke-desktop.py --confirm-isolated-display
+WEBKIT_DISABLE_DMABUF_RENDERER=1 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" \
+  python3 scripts/smoke-desktop.py --confirm-isolated-display --check-settings
 ```
 
 修改 Rust 数据结构或 GTK 样式后，在已有前端构建的基础上，从 `apps/desktop/src-tauri` 执行 `MIAOTYPE_GENERATE_BINDINGS=1 cargo test --locked desktop_` 更新[类型](../apps/desktop/src/types/generated.ts)和[样式变量](../apps/desktop/src/theme.css)。普通测试校验生成结果，随后重建前端和客户端。

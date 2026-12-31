@@ -22,6 +22,7 @@ const CHUNK_BYTES: usize = 64 * 1024;
 const PROGRESS_STEP_BYTES: u64 = 128 * 1024;
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 const TARGET_BINARIES: &[&str] = &["miaotype", "miaotyped"];
+const DESKTOP_CLIENTS: [&str; 2] = ["miaotype-desktop", "miaotype-overlay"];
 
 /// Return the expected release tarball name for the current CPU architecture.
 pub fn target_archive_name() -> String {
@@ -402,7 +403,7 @@ impl Drop for StagingDir {
 }
 
 /// Download, SHA-256 verify, safely extract, validate ELF headers, and atomically
-/// replace `miaotype` and `miaotyped` inside `install_dir`.
+/// replace the CLI, daemon and any bundled desktop clients inside `install_dir`.
 pub fn download_and_install_update(
     release: &ReleaseInfo,
     install_dir: &Path,
@@ -494,7 +495,17 @@ pub fn download_and_install_update(
     }
 
     let mut found_bins: Vec<(&'static str, PathBuf)> = Vec::new();
-    for &bin_name in TARGET_BINARIES {
+    // Legacy GTK archives have neither client. Never mix half of a new UI
+    // with a stale companion binary. Validate the whole set before installing.
+    let has_clients = DESKTOP_CLIENTS
+        .iter()
+        .any(|name| find_regular_file_recursive(&extract_dir, name).is_some());
+    let clients = if has_clients {
+        &DESKTOP_CLIENTS[..]
+    } else {
+        &[]
+    };
+    for &bin_name in TARGET_BINARIES.iter().chain(clients) {
         let Some(bin_path) = find_regular_file_recursive(&extract_dir, bin_name) else {
             return Err(format!("更新包中缺少可执行文件 `{bin_name}`"));
         };
@@ -762,6 +773,13 @@ mod tests {
         fake_daemon.extend_from_slice(b"miaotyped-new-daemon");
         fs::write(inner.join("miaotype"), &fake_cli).unwrap();
         fs::write(inner.join("miaotyped"), &fake_daemon).unwrap();
+        for name in DESKTOP_CLIENTS {
+            fs::write(
+                inner.join(name),
+                [ELF_MAGIC.as_slice(), name.as_bytes()].concat(),
+            )
+            .unwrap();
+        }
 
         let archive_path = dir.join(archive_name);
         let status = Command::new("tar")
@@ -938,6 +956,13 @@ drwxr-xr-x 0/0 0 2026-12-31 12:00 pkg/
 
         let new_cli = fs::read(install_dir.join("miaotype")).unwrap();
         let new_daemon = fs::read(install_dir.join("miaotyped")).unwrap();
+        for name in DESKTOP_CLIENTS {
+            assert!(
+                fs::read(install_dir.join(name))
+                    .unwrap()
+                    .ends_with(name.as_bytes())
+            );
+        }
         assert!(new_cli.starts_with(ELF_MAGIC));
         assert!(new_daemon.starts_with(ELF_MAGIC));
         assert!(new_cli.ends_with(b"miaotype-new-cli"));

@@ -64,21 +64,40 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libgtk-4-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
             pkg-config \
             build-essential \
             file \
             desktop-file-utils \
+            zstd \
             curl
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Cargo artifacts
+      - name: Cache Cargo artifacts (root workspace)
         uses: Swatinem/rust-cache@v2
         with:
           # Keep the original main CI key so releases can restore its warm cache.
           shared-key: check
           save-if: "false"
+
+      - name: Cache Cargo artifacts (shared desktop clients)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
+          shared-key: desktop-linux
 
       - name: Install nfpm and appimagetool
         run: |
@@ -93,12 +112,19 @@ jobs:
           nfpm --version
 
       - name: Run tests
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace
 
-      - name: Build release binaries
-        run: cargo build --workspace --release
+      - name: Build and stage Linux release binaries (core + shared clients)
+        run: |
+          scripts/stage-linux-release.sh \
+            --build \
+            --version "${VERSION}" \
+            --out-dir dist \
+            --appdir AppDir \
+            --archive "${ARCHIVE_NAME}"
 
-      - name: Package tar.gz, deb, rpm, Arch pkg.tar.zst, and AppImage
+      - name: Package and verify deb, rpm, Arch pkg.tar.zst, and AppImage
         run: |
           set -euo pipefail
           DEB_NAME="miaotype_${VERSION}_amd64.deb"
@@ -106,62 +132,28 @@ jobs:
           ARCH_NAME="miaotype-${VERSION}-1-x86_64.pkg.tar.zst"
           APPIMAGE_NAME="MiaoType-${VERSION}-x86_64.AppImage"
 
-          rm -rf dist AppDir \
-                 "${ARCHIVE_NAME}" "${ARCHIVE_NAME}.sha256" \
-                 "${DEB_NAME}" "${RPM_NAME}" "${ARCH_NAME}" "${APPIMAGE_NAME}" \
-                 SHA256SUMS
+          rm -f "${DEB_NAME}" "${RPM_NAME}" "${ARCH_NAME}" "${APPIMAGE_NAME}" \
+                "${ARCHIVE_NAME}.sha256" SHA256SUMS
 
-          # 1. Portable tar.gz (strictly regular files & dirs for in-app updater)
-          mkdir -p "dist/${PACKAGE_DIR}/assets/icons" \
-                   "dist/${PACKAGE_DIR}/packaging/desktop" \
-                   "dist/${PACKAGE_DIR}/packaging/systemd"
-
-          install -m 0755 target/release/miaotype "dist/${PACKAGE_DIR}/miaotype"
-          install -m 0755 target/release/miaotyped "dist/${PACKAGE_DIR}/miaotyped"
-          install -m 0644 config.example.toml "dist/${PACKAGE_DIR}/config.example.toml"
-          install -m 0644 README.md "dist/${PACKAGE_DIR}/README.md"
-          install -m 0644 LICENSE-MIT "dist/${PACKAGE_DIR}/LICENSE-MIT"
-          install -m 0644 LICENSE-APACHE "dist/${PACKAGE_DIR}/LICENSE-APACHE"
-          install -m 0644 assets/icons/miaotype.svg "dist/${PACKAGE_DIR}/assets/icons/miaotype.svg"
-          install -m 0644 packaging/desktop/miaotype.desktop "dist/${PACKAGE_DIR}/packaging/desktop/miaotype.desktop"
-          install -m 0644 packaging/systemd/*.example "dist/${PACKAGE_DIR}/packaging/systemd/"
-
-          tar --no-same-owner -czf "${ARCHIVE_NAME}" -C dist "${PACKAGE_DIR}"
-
-          listing="$(tar -tvzf "${ARCHIVE_NAME}")"
-          echo "${listing}"
-          if echo "${listing}" | grep -qE '^[^-d]'; then
-            echo "ERROR: archive contains non-regular file or link!"
-            exit 1
-          fi
-
-          # 2–4. Native Linux packages via nfpm (.deb, .rpm, Arch .pkg.tar.zst)
+          # Native Linux packages via nfpm (.deb, .rpm, Arch .pkg.tar.zst)
           nfpm package --config packaging/nfpm.yaml --packager deb --target "${DEB_NAME}"
           nfpm package --config packaging/nfpm.yaml --packager rpm --target "${RPM_NAME}"
           nfpm package --config packaging/nfpm.yaml --packager archlinux --target "${ARCH_NAME}"
 
-          # 5. Portable AppImage (uses host GTK4 / PipeWire / Wayland)
-          mkdir -p AppDir/usr/bin \
-                   AppDir/usr/share/applications \
-                   AppDir/usr/share/icons/hicolor/scalable/apps \
-                   AppDir/usr/share/doc/miaotype \
-                   AppDir/usr/share/licenses/miaotype
+          # Inspect DEB and Arch packages for both clients and the daemon/CLI.
+          DEB_LIST="$(dpkg-deb -c "${DEB_NAME}")"
+          for bin in miaotype miaotyped miaotype-desktop miaotype-overlay; do
+            echo "${DEB_LIST}" | grep -qE "/usr/bin/${bin}\$"
+          done
+          if grep -qE '/usr/bin/overlay$' <<< "$DEB_LIST"; then exit 1; fi
 
-          install -m 0755 packaging/appimage/AppRun AppDir/AppRun
-          install -m 0755 target/release/miaotype AppDir/usr/bin/miaotype
-          install -m 0755 target/release/miaotyped AppDir/usr/bin/miaotyped
-          install -m 0644 assets/icons/miaotype.svg AppDir/miaotype.svg
-          install -m 0644 assets/icons/miaotype.svg AppDir/.DirIcon
-          install -m 0644 assets/icons/miaotype.svg AppDir/usr/share/icons/hicolor/scalable/apps/miaotype.svg
-          install -m 0644 config.example.toml AppDir/usr/share/doc/miaotype/config.example.toml
-          install -m 0644 packaging/systemd/miaotype-llm.service.example AppDir/usr/share/doc/miaotype/miaotype-llm.service.example
-          install -m 0644 LICENSE-MIT AppDir/usr/share/licenses/miaotype/LICENSE-MIT
-          install -m 0644 LICENSE-APACHE AppDir/usr/share/licenses/miaotype/LICENSE-APACHE
+          ARCH_LIST="$(zstd -dc "${ARCH_NAME}" | tar -tf -)"
+          for bin in miaotype miaotyped miaotype-desktop miaotype-overlay; do
+            echo "${ARCH_LIST}" | grep -qE "usr/bin/${bin}\$"
+          done
+          if grep -qE 'usr/bin/overlay$' <<< "$ARCH_LIST"; then exit 1; fi
 
-          sed 's|^Exec=.*|Exec=AppRun|' packaging/desktop/miaotype.desktop > AppDir/miaotype.desktop
-          install -m 0644 AppDir/miaotype.desktop AppDir/usr/share/applications/miaotype.desktop
-          desktop-file-validate AppDir/miaotype.desktop
-
+          # Portable AppImage (uses host GTK4 fallback + host WebKitGTK/PipeWire/Wayland)
           APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 appimagetool --no-appstream AppDir "${APPIMAGE_NAME}"
 
           # Checksums (unified SHA256SUMS + standalone tar.gz sidecar for updater.rs)
