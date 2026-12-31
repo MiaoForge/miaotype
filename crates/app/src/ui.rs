@@ -6,6 +6,8 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -278,6 +280,7 @@ pub fn demo_snapshot(mode: &str) -> Option<UiSnapshot> {
 pub fn run_gtk_loop<F, T>(
     rx: mpsc::Receiver<UiSnapshot>,
     initial_snapshot: Option<UiSnapshot>,
+    stop_flag: Arc<AtomicBool>,
     on_command: F,
     on_tick: T,
 ) where
@@ -346,7 +349,13 @@ pub fn run_gtk_loop<F, T>(
         }
 
         let tick_cb = Rc::clone(&on_tick);
+        let app_quit = app.clone();
+        let stop_check = Arc::clone(&stop_flag);
         glib::timeout_add_local(Duration::from_millis(200), move || {
+            if stop_check.load(Ordering::Acquire) {
+                app_quit.quit();
+                return glib::ControlFlow::Break;
+            }
             tick_cb();
             glib::ControlFlow::Continue
         });

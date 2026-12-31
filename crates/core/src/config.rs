@@ -15,6 +15,7 @@ use thiserror::Error;
 pub const DEFAULT_RECORDING_MAX_SECS: u64 = 60;
 pub const DEFAULT_DRAFT_TTL_SECS: u64 = 60;
 pub const DEFAULT_POLISH_TIMEOUT_MS: u64 = 8_000;
+pub const DEFAULT_ASR_NUM_THREADS: u32 = 6;
 
 /// Wrapper for sensitive values that never reveals contents through `Debug`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +51,8 @@ pub struct Config {
     pub model_dir: Option<PathBuf>,
     /// Optional path to `libsherpa-onnx-c-api.so` loaded dynamically at runtime.
     pub asr_runtime_lib: Option<PathBuf>,
+    /// Number of CPU threads passed to the local ASR runtime (`1..=64`).
+    pub asr_num_threads: u32,
     pub polish: Option<PolishConfig>,
     pub glossary: GlossaryConfig,
 }
@@ -62,6 +65,7 @@ impl Default for Config {
             quick_paste_enabled: false,
             model_dir: None,
             asr_runtime_lib: None,
+            asr_num_threads: DEFAULT_ASR_NUM_THREADS,
             polish: None,
             glossary: GlossaryConfig::default(),
         }
@@ -176,6 +180,12 @@ impl Config {
             return Err(ConfigError::Validation {
                 field: "asr_runtime_lib",
                 reason: "must not be empty when set".to_owned(),
+            });
+        }
+        if !(1..=64).contains(&self.asr_num_threads) {
+            return Err(ConfigError::Validation {
+                field: "asr_num_threads",
+                reason: "must be between 1 and 64".to_owned(),
             });
         }
         if let Some(polish) = &self.polish {
@@ -424,6 +434,10 @@ model = "local"
         assert!(err.to_string().contains("recording_max_secs"));
         let err = Config::from_toml_str("draft_ttl_secs = 0\n").unwrap_err();
         assert!(err.to_string().contains("draft_ttl_secs"));
+        let err = Config::from_toml_str("asr_num_threads = 0\n").unwrap_err();
+        assert!(err.to_string().contains("asr_num_threads"));
+        let err = Config::from_toml_str("asr_num_threads = 65\n").unwrap_err();
+        assert!(err.to_string().contains("asr_num_threads"));
     }
 
     #[test]

@@ -13,11 +13,15 @@ use miaotype_app::runtime::{
     DaemonRuntime, NoopUiSink, RuntimeDeps, UiSink, default_monotonic_clock,
 };
 use miaotype_app::ui::{ChannelUiSink, demo_snapshot, run_gtk_loop};
-use miaotype_asr::{AsrEngine, AsrError, inspect_qwen3_asr_model_dir};
+use miaotype_asr::{
+    AsrEngine, AsrError, SherpaQwen3AsrEngine, SherpaQwen3Config, inspect_qwen3_asr_model_dir,
+};
 use miaotype_audio::SystemAudioCapture;
 use miaotype_core::{Config, OpenAiCompatibleProvider, PolishProvider};
 use miaotype_delivery::WaylandDeliveryBackend;
 use miaotype_ipc::default_socket_path;
+use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::flag;
 
 /// Placeholder ASR engine used when `sherpa-onnx` C API inference symbols are not yet wired.
 struct UnwiredAsrEngine {
@@ -100,14 +104,28 @@ fn load_config(path_override: Option<PathBuf>) -> Result<Config, String> {
 }
 
 fn build_runtime(config: Config, ui_sink: Arc<dyn UiSink>) -> DaemonRuntime {
-    let asr_reason = match config.model_dir.as_deref() {
-        None => "ASR model_dir is not configured".to_owned(),
+    let asr: Arc<dyn AsrEngine> = match config.model_dir.clone() {
+        None => Arc::new(UnwiredAsrEngine {
+            reason: "ASR model_dir is not configured".to_owned(),
+        }),
         Some(dir) => {
-            let report = inspect_qwen3_asr_model_dir(dir);
+            let report = inspect_qwen3_asr_model_dir(&dir);
             if !report.valid {
-                format!("ASR model_dir missing: {}", report.missing.join(", "))
+                Arc::new(UnwiredAsrEngine {
+                    reason: format!("ASR model_dir missing: {}", report.missing.join(", ")),
+                })
             } else {
-                "sherpa-onnx C API inference symbols are not yet wired in this build".to_owned()
+                match SherpaQwen3AsrEngine::load(&SherpaQwen3Config {
+                    model_dir: dir,
+                    runtime_lib: config.asr_runtime_lib.clone(),
+                    num_threads: config.asr_num_threads,
+                    hotwords: config.glossary.terms.clone(),
+                }) {
+                    Ok(engine) => Arc::new(engine),
+                    Err(err) => Arc::new(UnwiredAsrEngine {
+                        reason: err.to_string(),
+                    }),
+                }
             }
         }
     };
@@ -120,7 +138,7 @@ fn build_runtime(config: Config, ui_sink: Arc<dyn UiSink>) -> DaemonRuntime {
     DaemonRuntime::new(RuntimeDeps {
         config,
         audio: Arc::new(SystemAudioCapture::new()),
-        asr: Arc::new(UnwiredAsrEngine { reason: asr_reason }),
+        asr,
         polish,
         delivery: Arc::new(WaylandDeliveryBackend::new()),
         ui_sink,
@@ -142,8 +160,11 @@ fn main() -> ExitCode {
             eprintln!("unknown --demo-ui mode: {demo_mode}");
             return ExitCode::from(2);
         };
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let _ = flag::register(SIGINT, Arc::clone(&stop_flag));
+        let _ = flag::register(SIGTERM, Arc::clone(&stop_flag));
         let (_sink, rx) = ChannelUiSink::pair();
-        run_gtk_loop(rx, Some(snap), |_| {}, || {});
+        run_gtk_loop(rx, Some(snap), stop_flag, |_| {}, || {});
         return ExitCode::SUCCESS;
     }
 
@@ -156,6 +177,8 @@ fn main() -> ExitCode {
     };
     let socket_path = args.socket.unwrap_or_else(default_socket_path);
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let _ = flag::register(SIGINT, Arc::clone(&stop_flag));
+    let _ = flag::register(SIGTERM, Arc::clone(&stop_flag));
 
     if args.headless {
         let runtime = build_runtime(config, Arc::new(NoopUiSink));
@@ -197,6 +220,7 @@ fn main() -> ExitCode {
     run_gtk_loop(
         rx,
         None,
+        Arc::clone(&stop_flag),
         move |cmd| cmd_rt.handle_ui_command(cmd),
         move || tick_rt.tick(),
     );

@@ -146,7 +146,7 @@ fn run_doctor(config_override: Option<PathBuf>) -> DoctorReport {
         }
     }
 
-    // ASR runtime library (dynamic probe, zero compile-time hard dependency).
+    // ASR runtime library (dynamic probe with 2.x ABI version check, zero compile-time hard dep).
     let rt_path = loaded_config
         .as_ref()
         .and_then(|c| c.asr_runtime_lib.as_deref());
