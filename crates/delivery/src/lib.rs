@@ -76,6 +76,16 @@ pub trait DeliveryBackend: Send + Sync {
     fn attempt_explicit_paste(&self, text: &str) -> DeliveryOutcome {
         self.attempt_single_paste(text)
     }
+    /// Read the current `PRIMARY` selection strictly read-only (never writes `PRIMARY`).
+    /// Returns `None` if empty, unavailable, non-UTF-8, or longer than 8000 characters.
+    fn read_primary_selection(&self) -> Option<String> {
+        None
+    }
+    /// Read plain-text clipboard content ONLY when clipboard MIME classification is
+    /// `SafePlainText` (never touches image/file/binary clipboards).
+    fn read_plain_clipboard_text(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Internal seam allowing deterministic offline testing of Wayland clipboard/paste logic.
@@ -600,6 +610,44 @@ impl DeliveryBackend for WaylandDeliveryBackend {
     fn attempt_explicit_paste(&self, text: &str) -> DeliveryOutcome {
         execute_single_paste(self, text, self.pre_paste_delay, self.restore_delay, true)
     }
+
+    fn read_primary_selection(&self) -> Option<String> {
+        if !command_in_path("wl-paste") {
+            return None;
+        }
+        // Strictly read-only: NEVER write to `PRIMARY`.
+        let out = Command::new("wl-paste")
+            .args(["--primary", "--no-newline"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(out.stdout).ok()?;
+        filter_selection_text(text)
+    }
+
+    fn read_plain_clipboard_text(&self) -> Option<String> {
+        let types = self.list_clipboard_types().ok()?;
+        if types.trim().is_empty()
+            || classify_clipboard_mime_types(&types) != ClipboardState::SafePlainText
+        {
+            return None;
+        }
+        self.read_plain_clipboard().ok().flatten()
+    }
+}
+
+const MAX_SELECTION_CHARS: usize = 8_000;
+
+fn filter_selection_text(text: String) -> Option<String> {
+    if text.trim().is_empty() || text.chars().count() > MAX_SELECTION_CHARS {
+        None
+    } else {
+        Some(text)
+    }
 }
 
 /// Determine whether a `hyprctl eval` invocation succeeded cleanly.
@@ -676,6 +724,7 @@ struct FakeDeliveryState {
     active_window_json: Option<String>,
     mime_types: Result<String, DeliveryError>,
     clipboard_text: Option<String>,
+    primary_selection: Option<String>,
     /// Optional newer text injected right after `trigger_ctrl_v` to simulate
     /// a user copying new text during processing/paste.
     concurrent_user_copy: Option<String>,
@@ -723,6 +772,7 @@ impl FakeDeliveryBackend {
                 ),
                 mime_types: Ok("text/plain;charset=utf-8\n".to_owned()),
                 clipboard_text: Some("original-clipboard".to_owned()),
+                primary_selection: None,
                 concurrent_user_copy: None,
                 paste_trigger_result: Ok(()),
                 primary_touched: false,
@@ -742,6 +792,10 @@ impl FakeDeliveryBackend {
 
     pub fn set_clipboard_text(&self, text: Option<String>) {
         self.inner.lock().unwrap().clipboard_text = text;
+    }
+
+    pub fn set_primary_selection(&self, text: Option<&str>) {
+        self.inner.lock().unwrap().primary_selection = text.map(str::to_owned);
     }
 
     pub fn set_concurrent_user_copy(&self, text: Option<String>) {
@@ -854,6 +908,25 @@ impl DeliveryBackend for FakeDeliveryBackend {
 
     fn attempt_explicit_paste(&self, text: &str) -> DeliveryOutcome {
         execute_single_paste(self, text, Duration::ZERO, Duration::ZERO, true)
+    }
+
+    fn read_primary_selection(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .primary_selection
+            .clone()
+            .and_then(filter_selection_text)
+    }
+
+    fn read_plain_clipboard_text(&self) -> Option<String> {
+        let types = self.list_clipboard_types().ok()?;
+        if types.trim().is_empty()
+            || classify_clipboard_mime_types(&types) != ClipboardState::SafePlainText
+        {
+            return None;
+        }
+        self.read_plain_clipboard().ok().flatten()
     }
 }
 

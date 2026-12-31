@@ -1037,15 +1037,23 @@ fn build_shortcuts_page(
     cmd_switch.set_valign(Align::Center);
     cmd_top.append(&cmd_title);
     cmd_top.append(&cmd_switch);
-    let cmd_key = Label::new(Some("Super + 右 Alt"));
-    cmd_key.add_css_class("miao-keycap");
-    cmd_key.set_halign(Align::Start);
+    let cmd_key_row = GtkBox::new(Orientation::Horizontal, 6);
+    cmd_key_row.set_halign(Align::Start);
+    let cmd_key_alt = Label::new(Some("右 Alt"));
+    cmd_key_alt.add_css_class("miao-keycap");
+    let cmd_key_plus = Label::new(Some("+"));
+    cmd_key_plus.add_css_class("miao-muted");
+    let cmd_key_space = Label::new(Some("Space"));
+    cmd_key_space.add_css_class("miao-keycap");
+    cmd_key_row.append(&cmd_key_alt);
+    cmd_key_row.append(&cmd_key_plus);
+    cmd_key_row.append(&cmd_key_space);
     let cmd_sub = Label::new(Some("划选后说“翻译 / 改写 / 解释”"));
     cmd_sub.add_css_class("miao-muted");
     cmd_sub.set_halign(Align::Start);
     cmd_sub.set_wrap(true);
     cmd_card.append(&cmd_top);
-    cmd_card.append(&cmd_key);
+    cmd_card.append(&cmd_key_row);
     cmd_card.append(&cmd_sub);
 
     modes.append(&dict_card);

@@ -909,3 +909,241 @@ fn records_privacy_safe_stats_and_hot_reloads_full_config_and_polish_toggle() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn selection_voice_command_expands_result_without_overwriting_selection() {
+    let sink = CollectingUiSink::new();
+    let delivery = FakeDeliveryBackend::new();
+    delivery.set_primary_selection(Some("Hello world"));
+
+    let seen_user_prompt = Arc::new(Mutex::new(String::new()));
+    let cap = Arc::clone(&seen_user_prompt);
+    let polish = FakePolishProvider::from_fn(move |req| {
+        *cap.lock().unwrap() = req.text.clone();
+        Ok(miaotype_core::PolishResponse {
+            text: "<think>translate</think>你好，世界".to_owned(),
+        })
+    });
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: Config::default(), // selection_command_enabled = true by default
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+        asr: Arc::new(FakeAsrEngine::returning("翻译成中文")),
+        polish: Some(Arc::new(polish)),
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: sink.clone(),
+        clock: Arc::new(|| 1_000),
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::CommandToggle).exit_code, EXIT_OK);
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(
+            s,
+            UiSnapshot::CapsuleRecording {
+                mode_label: Some(label),
+                ..
+            } if label == "划词指令"
+        )
+    });
+
+    // Second CommandToggle stops recording and executes selection command.
+    assert_eq!(rt.handle_ipc(IpcRequest::CommandToggle).exit_code, EXIT_OK);
+    let bar = sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { .. })
+    });
+
+    assert_eq!(delivery.paste_count(), 0);
+    let user_prompt = seen_user_prompt.lock().unwrap().clone();
+    assert!(user_prompt.contains("Hello world"));
+    assert!(user_prompt.contains("翻译成中文"));
+    match bar {
+        UiSnapshot::ExpandedDraftBar {
+            text,
+            original_text,
+            pending_hint,
+            delivery_attempts,
+            ..
+        } => {
+            assert_eq!(text, "你好，世界");
+            assert_eq!(original_text, "Hello world");
+            assert_eq!(pending_hint.as_deref(), Some("划词结果 · Enter 替换"));
+            assert_eq!(delivery_attempts, 0);
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn offline_quick_ask_answers_without_selection_and_uses_copy_primary_action() {
+    let sink = CollectingUiSink::new();
+    let delivery = FakeDeliveryBackend::new();
+    delivery.set_primary_selection(None);
+
+    let mut cfg = Config::default();
+    cfg.features.offline_quick_ask_enabled = true;
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+        asr: Arc::new(FakeAsrEngine::returning("git revert 怎么用")),
+        polish: Some(Arc::new(FakePolishProvider::returning(
+            "使用 git revert <commit> 生成反向提交。",
+        ))),
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: sink.clone(),
+        clock: Arc::new(|| 1_000),
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::CommandToggle).exit_code, EXIT_OK);
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(
+            s,
+            UiSnapshot::CapsuleRecording {
+                mode_label: Some(label),
+                ..
+            } if label == "本地快问"
+        )
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::CommandToggle).exit_code, EXIT_OK);
+    let bar = sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { .. })
+    });
+    match bar {
+        UiSnapshot::ExpandedDraftBar {
+            text,
+            original_text,
+            pending_hint,
+            delivery_attempts,
+            ..
+        } => {
+            assert_eq!(text, "使用 git revert <commit> 生成反向提交。");
+            assert_eq!(original_text, "git revert 怎么用");
+            assert_eq!(pending_hint.as_deref(), Some("本地快问 · ^C 复制"));
+            // Hides paste button so random windows never receive long answers accidentally.
+            assert!(delivery_attempts >= 1);
+        }
+        _ => unreachable!(),
+    }
+
+    // Even if RequestDelayedPaste fires, quick-ask copies instead of emitting Ctrl+V.
+    rt.handle_ui_command(UiCommand::RequestDelayedPaste);
+    assert_eq!(delivery.paste_count(), 0);
+    assert_eq!(
+        delivery.clipboard_text().as_deref(),
+        Some("使用 git revert <commit> 生成反向提交。")
+    );
+}
+
+#[test]
+fn post_paste_10s_copy_watch_suggests_alias_and_stops_after_expiry() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "miaotype-app-postpaste-{}-{nanos}",
+        std::process::id()
+    ));
+    let cfg_path = dir.join("config.toml");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&cfg_path, "quick_paste_enabled = true\n").unwrap();
+
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let clock_fn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    let sink = CollectingUiSink::new();
+    let delivery = FakeDeliveryBackend::new();
+    delivery.set_clipboard_text(Some("unrelated-baseline".to_owned()));
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: Config::from_toml_file(&cfg_path).unwrap(),
+        config_path: Some(cfg_path.clone()),
+        stats_path: None,
+        audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+        asr: Arc::new(FakeAsrEngine::returning("用昆山吧")),
+        polish: None,
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: sink.clone(),
+        clock: clock_fn,
+    });
+
+    // 1. Quick-paste dispatches `用昆山吧` and arms 10s post-paste watch.
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::CapsuleDispatched { .. })
+    });
+    assert_eq!(delivery.paste_count(), 1);
+
+    // 2. Within 3s, user copies corrected text `用Qwen3吧` -> every 3rd tick probes clipboard.
+    clock.store(4_000, Ordering::Release);
+    delivery.set_clipboard_text(Some("用Qwen3吧".to_owned()));
+    rt.tick();
+    rt.tick();
+    rt.tick();
+
+    let sugg = sink.wait_for(Duration::from_secs(1), |s| {
+        matches!(s, UiSnapshot::CapsuleLearnSuggestion { .. })
+    });
+    // Privacy invariant: Debug must never print alias words.
+    let dbg = format!("{sugg:?}");
+    assert!(!dbg.contains("昆山"));
+    assert!(!dbg.contains("Qwen3"));
+    match sugg {
+        UiSnapshot::CapsuleLearnSuggestion { from, to } => {
+            assert_eq!(from, "昆山");
+            assert_eq!(to, "Qwen3");
+        }
+        _ => unreachable!(),
+    }
+
+    // 3. Clicking `+ 记词` persists alias and applies immediately.
+    rt.handle_ui_command(UiCommand::LearnAlias {
+        from: "昆山".to_owned(),
+        to: "Qwen3".to_owned(),
+    });
+    let saved = Config::from_toml_file(&cfg_path).unwrap();
+    assert_eq!(
+        saved.glossary.aliases.get("昆山").map(String::as_str),
+        Some("Qwen3")
+    );
+    assert!(matches!(
+        sink.all().last(),
+        Some(UiSnapshot::CapsuleNotice { text }) if text == "已记住词表修正"
+    ));
+
+    // 4. After 10s expiry, watcher MUST stop probing even when clipboard changes.
+    let len_before = sink.all().len();
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if sink.all()[len_before..]
+            .iter()
+            .any(|s| matches!(s, UiSnapshot::CapsuleDispatched { .. }))
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    clock.store(30_000, Ordering::Release);
+    delivery.set_clipboard_text(Some("用DeepSeek吧".to_owned()));
+    let after_paste_len = sink.all().len();
+    for _ in 0..6 {
+        rt.tick();
+    }
+    assert!(
+        !sink.all()[after_paste_len..]
+            .iter()
+            .any(|s| matches!(s, UiSnapshot::CapsuleLearnSuggestion { .. }))
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -414,11 +414,11 @@ fn exit_code_from_i32(code: i32) -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: miaotype <start|stop|toggle|cancel|status [--json]|show|paste|discard|settings [--socket <path>]|doctor [--config <path>] [--json]|glossary <add <term>|alias <from> <to>|list> [--config <path>] [--socket <path>]>"
+        "usage: miaotype <start|stop|toggle|command [--socket <path>]|cancel|status [--json]|show|paste|discard|settings [--socket <path>]|doctor [--config <path>] [--json]|glossary <add <term>|alias <from> <to>|list> [--config <path>] [--socket <path>]>"
     );
 }
 
-fn parse_socket_flag(args: &[String]) -> Result<Option<PathBuf>, String> {
+fn parse_socket_flag(args: &[String], usage: &str) -> Result<Option<PathBuf>, String> {
     match args {
         [] => Ok(None),
         [flag, value] if flag == "--socket" => {
@@ -427,7 +427,7 @@ fn parse_socket_flag(args: &[String]) -> Result<Option<PathBuf>, String> {
             }
             Ok(Some(PathBuf::from(value)))
         }
-        _ => Err("usage: miaotype settings [--socket <path>]".to_owned()),
+        _ => Err(usage.to_owned()),
     }
 }
 
@@ -663,11 +663,19 @@ fn main() -> ExitCode {
         "start" if rest.is_empty() => dispatch_ipc(IpcRequest::Start, false),
         "stop" if rest.is_empty() => dispatch_ipc(IpcRequest::Stop, false),
         "toggle" if rest.is_empty() => dispatch_ipc(IpcRequest::Toggle, false),
+        "command" => match parse_socket_flag(rest, "usage: miaotype command [--socket <path>]") {
+            Ok(sock_override) => dispatch_ipc_to(sock_override, IpcRequest::CommandToggle, false),
+            Err(msg) => {
+                eprintln!("{msg}");
+                print_usage();
+                exit_code_from_i32(EXIT_USAGE)
+            }
+        },
         "cancel" if rest.is_empty() => dispatch_ipc(IpcRequest::Cancel, false),
         "show" if rest.is_empty() => dispatch_ipc(IpcRequest::Show, false),
         "paste" if rest.is_empty() => dispatch_ipc(IpcRequest::Paste, false),
         "discard" if rest.is_empty() => dispatch_ipc(IpcRequest::Discard, false),
-        "settings" => match parse_socket_flag(rest) {
+        "settings" => match parse_socket_flag(rest, "usage: miaotype settings [--socket <path>]") {
             Ok(sock_override) => dispatch_ipc_to(sock_override, IpcRequest::OpenSettings, false),
             Err(msg) => {
                 eprintln!("{msg}");

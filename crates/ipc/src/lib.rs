@@ -28,6 +28,7 @@ pub enum IpcRequest {
     Start,
     Stop,
     Toggle,
+    CommandToggle,
     Cancel,
     Status,
     Show,

@@ -334,6 +334,7 @@ pub fn demo_snapshot(mode: &str) -> Option<UiSnapshot> {
         "recording" => Some(UiSnapshot::CapsuleRecording {
             elapsed_secs: 8,
             rms: 0.62,
+            mode_label: None,
         }),
         "processing" => Some(UiSnapshot::CapsuleProcessing),
         "dispatched" => Some(UiSnapshot::CapsuleDispatched {
@@ -597,7 +598,7 @@ pub fn run_gtk_loop<F, T>(
                 }
 
                 // In-place 20 FPS waveform + breathing dot update without rebuilding GTK widgets.
-                if anim_kind.borrow().as_str() == "recording"
+                if anim_kind.borrow().starts_with("recording")
                     && let Some(widgets) = anim_widgets.borrow().as_ref()
                 {
                     let mut st = anim_state.borrow_mut();
@@ -719,16 +720,24 @@ fn render_snapshot(
             capsule_window.set_visible(false);
             draft_window.set_visible(false);
         }
-        UiSnapshot::CapsuleRecording { elapsed_secs, rms } => {
+        UiSnapshot::CapsuleRecording {
+            elapsed_secs,
+            rms,
+            mode_label,
+        } => {
             let timer_text = format!("{:02}:{:02}", elapsed_secs / 60, elapsed_secs % 60);
-            if last_kind.borrow().as_str() == "recording"
+            let kind_key = match mode_label.as_deref() {
+                Some(label) => format!("recording:{label}"),
+                None => "recording".to_owned(),
+            };
+            if last_kind.borrow().as_str() == kind_key
                 && let Some(widgets) = rec_widgets.borrow().as_ref()
             {
                 // Keep the capsule widget tree alive so 20 FPS waveform updates stay smooth.
                 widgets.timer.set_text(&timer_text);
                 return;
             }
-            *last_kind.borrow_mut() = "recording".to_owned();
+            *last_kind.borrow_mut() = kind_key;
             *active_buffer.borrow_mut() = None;
             *active_suggested_alias.borrow_mut() = None;
             active_delivery_attempts.set(0);
@@ -741,7 +750,8 @@ fn render_snapshot(
                 smoothed: level,
                 phase: 0.0,
             };
-            let (pill, widgets) = build_capsule_recording(&timer_text, level, on_cmd);
+            let (pill, widgets) =
+                build_capsule_recording(&timer_text, level, mode_label.as_deref(), on_cmd);
             *rec_widgets.borrow_mut() = Some(widgets);
             capsule_root.append(&pill);
             capsule_window.present();
@@ -772,6 +782,18 @@ fn render_snapshot(
             clear_box(draft_root);
             clear_box(capsule_root);
             capsule_root.append(&build_capsule_dispatched(remaining_ttl_secs, on_cmd));
+            capsule_window.present();
+        }
+        UiSnapshot::CapsuleLearnSuggestion { from, to } => {
+            *last_kind.borrow_mut() = "learn-suggestion".to_owned();
+            *active_buffer.borrow_mut() = None;
+            *active_suggested_alias.borrow_mut() = None;
+            *rec_widgets.borrow_mut() = None;
+            active_delivery_attempts.set(0);
+            draft_window.set_visible(false);
+            clear_box(draft_root);
+            clear_box(capsule_root);
+            capsule_root.append(&build_capsule_learn_suggestion(&from, &to, on_cmd));
             capsule_window.present();
         }
         UiSnapshot::CapsulePending {
@@ -861,6 +883,7 @@ fn render_snapshot(
 fn build_capsule_recording(
     timer_text: &str,
     initial_level: f32,
+    mode_label: Option<&str>,
     on_cmd: &UiCommandHandler,
 ) -> (GtkBox, RecordingWidgets) {
     let pill = GtkBox::new(Orientation::Horizontal, 10);
@@ -871,6 +894,13 @@ fn build_capsule_recording(
     dot.add_css_class("miao-dot-recording");
     dot.set_valign(Align::Center);
     pill.append(&dot);
+
+    if let Some(label) = mode_label {
+        let mode = Label::new(Some(label));
+        mode.add_css_class("miao-label-primary");
+        mode.set_valign(Align::Center);
+        pill.append(&mode);
+    }
 
     // Fixed-height wave container prevents capsule vertical jitter as bars animate.
     let wave = GtkBox::new(Orientation::Horizontal, 3);
@@ -954,6 +984,40 @@ fn build_capsule_dispatched(remaining_ttl_secs: u64, on_cmd: &UiCommandHandler) 
     let cb = Rc::clone(on_cmd);
     view_btn.connect_clicked(move |_| cb(UiCommand::Show));
     pill.append(&view_btn);
+
+    pill
+}
+
+fn build_capsule_learn_suggestion(from: &str, to: &str, on_cmd: &UiCommandHandler) -> GtkBox {
+    let pill = GtkBox::new(Orientation::Horizontal, 8);
+    pill.add_css_class("miao-capsule");
+    pill.add_css_class("miao-capsule-pending");
+    pill.set_valign(Align::Center);
+
+    let learn_btn = Button::with_label(&format!("+ 记词 {from}→{to}"));
+    learn_btn.add_css_class("miao-btn-learn");
+    learn_btn.set_tooltip_text(Some("记住该词修正并立即生效"));
+    learn_btn.set_valign(Align::Center);
+    learn_btn.set_focusable(false);
+    let from_owned = from.to_owned();
+    let to_owned = to.to_owned();
+    let cb_learn = Rc::clone(on_cmd);
+    learn_btn.connect_clicked(move |_| {
+        cb_learn(UiCommand::LearnAlias {
+            from: from_owned.clone(),
+            to: to_owned.clone(),
+        });
+    });
+    pill.append(&learn_btn);
+
+    let close_btn = Button::with_label("×");
+    close_btn.add_css_class("miao-btn-icon");
+    close_btn.set_tooltip_text(Some("忽略"));
+    close_btn.set_valign(Align::Center);
+    close_btn.set_focusable(false);
+    let cb_close = Rc::clone(on_cmd);
+    close_btn.connect_clicked(move |_| cb_close(UiCommand::DismissLearnSuggestion));
+    pill.append(&close_btn);
 
     pill
 }

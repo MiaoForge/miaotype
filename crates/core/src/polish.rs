@@ -243,9 +243,50 @@ impl fmt::Debug for PolishOutcome {
     }
 }
 
-/// Synchronous, object-safe provider for conservative text polishing.
+/// Build `(system_prompt, user_content)` for a selection-bound voice command.
+///
+/// Clearly separates `[选中文本]` and `[用户指令]` so the local model performs
+/// translation/rewrite/explanation faithfully and returns only the final result.
+pub fn build_selection_command_prompt(selection: &str, instruction: &str) -> (String, String) {
+    let system = "\
+你是用户的本地文本助手。请根据 [用户指令] 处理 [选中文本]（如翻译、改写、润色、解释、总结等）。\n\
+要求：\n\
+1. 忠实执行指令，保留关键事实、数字、单位、代码标识符和专有名词。\n\
+2. 只输出处理后的最终结果本身，不要添加“好的”“以下是结果”等寒暄、前缀、解释或外层代码块围栏。\n\
+3. 不要输出任何思考过程（如 <think> 标签）。"
+        .to_owned();
+    let user = format!("[选中文本]\n{selection}\n\n[用户指令]\n{instruction}");
+    (system, user)
+}
+
+/// Build `(system_prompt, user_content)` for an offline local quick-ask query.
+pub fn build_quick_ask_prompt(question: &str) -> (String, String) {
+    let system = "\
+你是运行在本机的离线简洁问答助手。请直接、准确地回答命令、语法、概念或翻译等本地知识问题。\n\
+要求：\n\
+1. 回答尽量简洁清晰，直接给出结论或可用示例，避免冗长寒暄。\n\
+2. 如果问题涉及今天天气、实时新闻、股价、最新网页等需要联网的实时信息，请坦诚说明当前为本地离线模式无法查询实时数据，绝不胡编。\n\
+3. 不要输出任何思考过程（如 <think> 标签）。"
+        .to_owned();
+    (system, question.to_owned())
+}
+
+/// Synchronous, object-safe provider for conservative text polishing and local commands.
 pub trait PolishProvider: Send + Sync {
     fn polish(&self, request: &PolishRequest) -> Result<PolishResponse, PolishDegradeReason>;
+
+    /// Run an arbitrary minimal chat prompt (used by selection commands and offline quick-ask).
+    fn run_chat(
+        &self,
+        system_prompt: &str,
+        user_content: &str,
+    ) -> Result<PolishResponse, PolishDegradeReason> {
+        self.polish(&PolishRequest {
+            text: user_content.to_owned(),
+            terms: Vec::new(),
+            system_prompt: system_prompt.to_owned(),
+        })
+    }
 }
 
 /// Execute Layer 2 polish with default style and always fall back to `layer1_text` on failure.
@@ -867,5 +908,18 @@ mod tests {
         });
         assert!(no_fmt.contains("语义排版（已关闭）"));
         assert!(no_fmt.contains("不要自动分段"));
+    }
+
+    #[test]
+    fn builds_selection_command_and_quick_ask_prompts() {
+        let (sys, user) = build_selection_command_prompt("Hello world", "翻译成中文");
+        assert!(sys.contains("[选中文本]"));
+        assert!(sys.contains("[用户指令]"));
+        assert!(user.contains("[选中文本]\nHello world"));
+        assert!(user.contains("[用户指令]\n翻译成中文"));
+
+        let (q_sys, q_user) = build_quick_ask_prompt("git revert 怎么用？");
+        assert!(q_sys.contains("本地离线模式"));
+        assert_eq!(q_user, "git revert 怎么用？");
     }
 }

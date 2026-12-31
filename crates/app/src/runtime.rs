@@ -17,16 +17,19 @@ use miaotype_audio::{
     AudioCapture, AudioEvent, CaptureHandle, SilenceConfig, analyze_and_trim_audio,
 };
 use miaotype_core::{
-    Action, BlockedReason, Config, Event, Notice, OpenAiCompatibleProvider, PolishProvider,
-    SessionError, SessionId, SessionPhase, SessionStateMachine, StateMachineConfig, UsageStats,
-    extract_learned_alias, run_pipeline_with_style, save_config_to_toml_file,
-    today_local_date_string, upsert_glossary_in_toml_file,
+    Action, BlockedReason, Config, DeliveryPlan, Event, Notice, OpenAiCompatibleProvider,
+    PolishProvider, RiskAssessment, SessionError, SessionId, SessionPhase, SessionStateMachine,
+    StateMachineConfig, UsageStats, build_quick_ask_prompt, build_selection_command_prompt,
+    extract_learned_alias, run_pipeline_with_style, sanitize_polish_output,
+    save_config_to_toml_file, today_local_date_string, upsert_glossary_in_toml_file,
 };
 use miaotype_delivery::{DeliveryBackend, WindowRef};
 use miaotype_ipc::{IpcRequest, IpcResponse};
 
 const NOTICE_DURATION_MS: u64 = 2_200;
 const DISPATCHED_CAPSULE_DURATION_MS: u64 = 4_000;
+const POST_PASTE_WATCH_MS: u64 = 10_000;
+const LEARN_SUGGESTION_DURATION_MS: u64 = 6_000;
 const DELAYED_PASTE_FOCUS_MS: u64 = 90;
 const ACCEPT_POLL_MS: u64 = 50;
 
@@ -37,10 +40,16 @@ pub enum UiSnapshot {
     CapsuleRecording {
         elapsed_secs: u64,
         rms: f32,
+        mode_label: Option<String>,
     },
     CapsuleProcessing,
     CapsuleDispatched {
         remaining_ttl_secs: u64,
+    },
+    /// Floating non-focus-stealing suggestion emitted after a 10s post-paste copy edit.
+    CapsuleLearnSuggestion {
+        from: String,
+        to: String,
     },
     /// Strictly hides draft text until the user explicitly expands it.
     CapsulePending {
@@ -67,15 +76,25 @@ impl fmt::Debug for UiSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Hidden => f.write_str("Hidden"),
-            Self::CapsuleRecording { elapsed_secs, rms } => f
+            Self::CapsuleRecording {
+                elapsed_secs,
+                rms,
+                mode_label,
+            } => f
                 .debug_struct("CapsuleRecording")
                 .field("elapsed_secs", elapsed_secs)
                 .field("rms", rms)
+                .field("has_mode_label", &mode_label.is_some())
                 .finish(),
             Self::CapsuleProcessing => f.write_str("CapsuleProcessing"),
             Self::CapsuleDispatched { remaining_ttl_secs } => f
                 .debug_struct("CapsuleDispatched")
                 .field("remaining_ttl_secs", remaining_ttl_secs)
+                .finish(),
+            Self::CapsuleLearnSuggestion { from, to } => f
+                .debug_struct("CapsuleLearnSuggestion")
+                .field("from_chars", &from.chars().count())
+                .field("to_chars", &to.chars().count())
                 .finish(),
             Self::CapsulePending {
                 remaining_ttl_secs,
@@ -149,7 +168,30 @@ pub enum UiCommand {
         from: String,
         to: String,
     },
+    DismissLearnSuggestion,
     SensitiveOrLock,
+}
+
+#[derive(Clone)]
+enum CommandContext {
+    Selection { selected_text: String },
+    QuickAsk,
+}
+
+impl CommandContext {
+    fn mode_label(&self) -> &'static str {
+        match self {
+            Self::Selection { .. } => "划词指令",
+            Self::QuickAsk => "本地快问",
+        }
+    }
+}
+
+struct PostPasteWatch {
+    pasted_text: String,
+    baseline_clipboard: Option<String>,
+    expires_at_ms: u64,
+    tick_counter: u8,
 }
 
 /// Monotonic millisecond clock seam for deterministic tests.
@@ -181,9 +223,14 @@ struct RuntimeInner {
     polish: Option<Arc<dyn PolishProvider>>,
     state_machine: SessionStateMachine,
     active_capture: Option<(SessionId, CaptureHandle)>,
+    active_command: Option<CommandContext>,
     start_window: Option<WindowRef>,
     expanded: bool,
     draft_initial_candidate: Option<String>,
+    draft_custom_hint: Option<String>,
+    draft_is_quick_ask: bool,
+    post_paste_watch: Option<PostPasteWatch>,
+    learn_suggestion: Option<(String, String, u64)>,
     transient_notice: Option<(String, u64)>,
     /// Auto-hide deadline for the green `CapsuleDispatched` pill (shorter than 60s `recent_draft` TTL).
     dispatched_capsule_until_ms: Option<u64>,
@@ -222,9 +269,14 @@ impl DaemonRuntime {
                 polish: deps.polish,
                 state_machine: SessionStateMachine::new(sm_cfg),
                 active_capture: None,
+                active_command: None,
                 start_window: None,
                 expanded: false,
                 draft_initial_candidate: None,
+                draft_custom_hint: None,
+                draft_is_quick_ask: false,
+                post_paste_watch: None,
+                learn_suggestion: None,
                 transient_notice: None,
                 dispatched_capsule_until_ms: None,
             })),
@@ -340,6 +392,7 @@ impl DaemonRuntime {
             }
             IpcRequest::Start => self.trigger_start(false),
             IpcRequest::Toggle => self.trigger_start(true),
+            IpcRequest::CommandToggle => self.trigger_command_toggle(),
             IpcRequest::Stop => self.trigger_stop(),
             IpcRequest::Cancel => {
                 self.trigger_cancel();
@@ -406,10 +459,12 @@ impl DaemonRuntime {
             }
             UiCommand::RequestDelayedPaste => {
                 let now = self.now_ms();
-                let has_pending = {
+                let (has_pending, is_quick_ask) = {
                     let mut inner = self.inner.lock().unwrap();
                     if inner.state_machine.pending_draft().is_none() {
-                        false
+                        (false, false)
+                    } else if inner.draft_is_quick_ask {
+                        (true, true)
                     } else {
                         let _ = inner.state_machine.handle(Event::DraftSetEditing {
                             now_ms: now,
@@ -417,10 +472,14 @@ impl DaemonRuntime {
                         });
                         inner.expanded = false;
                         inner.transient_notice = None;
-                        true
+                        (true, false)
                     }
                 };
                 if !has_pending {
+                    return;
+                }
+                if is_quick_ask {
+                    self.trigger_copy_full();
                     return;
                 }
                 // Hide the draft bar immediately so the compositor returns focus to the target window.
@@ -485,14 +544,23 @@ impl DaemonRuntime {
             }
             UiCommand::CopyFull => self.trigger_copy_full(),
             UiCommand::LearnAlias { from, to } => self.trigger_learn_alias(&from, &to),
+            UiCommand::DismissLearnSuggestion => {
+                let now = self.now_ms();
+                let snap = {
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.learn_suggestion = None;
+                    build_ui_snapshot(&inner, now, self.current_rms())
+                };
+                self.ui_sink.send(snap);
+            }
             UiCommand::SensitiveOrLock => self.trigger_sensitive_or_lock(),
         }
     }
 
-    /// Advance timers (60s recording limit, 60s draft TTL, transient notice expiry).
+    /// Advance timers (60s recording limit, 60s draft TTL, 10s post-paste watch, transient notices).
     pub fn tick(&self) {
         let now = self.now_ms();
-        let (stop_capture, snap) = {
+        let (stop_capture, watch_probe, mut snap) = {
             let mut inner = self.inner.lock().unwrap();
             let actions = inner.state_machine.handle(Event::Tick { now_ms: now });
             let mut stop_capture = None;
@@ -513,6 +581,8 @@ impl DaemonRuntime {
                         inner.expanded = false;
                         inner.start_window = None;
                         inner.draft_initial_candidate = None;
+                        inner.draft_custom_hint = None;
+                        inner.draft_is_quick_ask = false;
                         inner.dispatched_capsule_until_ms = None;
                     }
                     _ => {}
@@ -528,10 +598,52 @@ impl DaemonRuntime {
             {
                 inner.dispatched_capsule_until_ms = None;
             }
+            if let Some((_, _, expires_at)) = &inner.learn_suggestion
+                && now >= *expires_at
+            {
+                inner.learn_suggestion = None;
+            }
+            let watch_probe = if inner.state_machine.phase() == SessionPhase::Idle {
+                if let Some(watch) = &mut inner.post_paste_watch {
+                    if now >= watch.expires_at_ms {
+                        inner.post_paste_watch = None;
+                        None
+                    } else {
+                        watch.tick_counter = watch.tick_counter.saturating_add(1);
+                        if watch.tick_counter.is_multiple_of(3) {
+                            Some((watch.pasted_text.clone(), watch.baseline_clipboard.clone()))
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             apply_notice_actions(&mut inner, &actions, now);
             let snap = build_ui_snapshot(&inner, now, self.current_rms());
-            ((stop_capture, start_proc), snap)
+            ((stop_capture, start_proc), watch_probe, snap)
         };
+
+        // Probe plain clipboard outside the lock only every 3rd tick during the 10s watch window.
+        if let Some((pasted_text, baseline_clipboard)) = watch_probe
+            && let Some(copied) = self.delivery.read_plain_clipboard_text()
+            && copied != pasted_text
+            && Some(&copied) != baseline_clipboard.as_ref()
+            && let Some((from, to)) = extract_learned_alias(&pasted_text, &copied)
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let already_mapped =
+                inner.config.glossary.aliases.get(&from).map(String::as_str) == Some(to.as_str());
+            inner.post_paste_watch = None;
+            if !already_mapped && inner.state_machine.phase() == SessionPhase::Idle {
+                inner.learn_suggestion =
+                    Some((from, to, now.saturating_add(LEARN_SUGGESTION_DURATION_MS)));
+                snap = build_ui_snapshot(&inner, now, self.current_rms());
+            }
+        }
 
         self.ui_sink.send(snap);
 
@@ -555,7 +667,12 @@ impl DaemonRuntime {
             });
             inner.expanded = false;
             inner.start_window = None;
+            inner.active_command = None;
             inner.draft_initial_candidate = None;
+            inner.draft_custom_hint = None;
+            inner.draft_is_quick_ask = false;
+            inner.post_paste_watch = None;
+            inner.learn_suggestion = None;
             inner.transient_notice = None;
             inner.dispatched_capsule_until_ms = None;
             inner.active_capture.take().map(|(_, h)| h)
@@ -633,7 +750,88 @@ impl DaemonRuntime {
         writer.flush()
     }
 
+    fn trigger_command_toggle(&self) -> IpcResponse {
+        let now = self.now_ms();
+        let (phase, sel_enabled, ask_enabled, has_polish, status) = {
+            let inner = self.inner.lock().unwrap();
+            (
+                inner.state_machine.phase(),
+                inner.config.features.selection_command_enabled,
+                inner.config.features.offline_quick_ask_enabled,
+                inner.polish.is_some(),
+                inner.state_machine.snapshot(now),
+            )
+        };
+
+        if matches!(phase, SessionPhase::Recording | SessionPhase::Preparing) {
+            return self.trigger_stop();
+        }
+        if phase != SessionPhase::Idle {
+            let notice = if phase == SessionPhase::PendingDraft {
+                Notice::Blocked(BlockedReason::PendingDraftExists)
+            } else {
+                Notice::Blocked(BlockedReason::Busy)
+            };
+            return IpcResponse::blocked(notice, "cannot start command right now", Some(status));
+        }
+
+        if !sel_enabled && !ask_enabled {
+            return self.emit_notice_blocked(
+                Notice::Blocked(BlockedReason::SensitiveOrLocked),
+                "划词指令未开启（可在设置中启用）",
+                status,
+            );
+        }
+        if !has_polish {
+            return self.emit_notice_blocked(
+                Notice::Blocked(BlockedReason::ModelNotReady),
+                "需要开启本地整理模型",
+                status,
+            );
+        }
+
+        let selection = self.delivery.read_primary_selection();
+        let ctx = match selection {
+            Some(selected_text) if sel_enabled => CommandContext::Selection { selected_text },
+            _ if ask_enabled => CommandContext::QuickAsk,
+            _ => {
+                return self.emit_notice_blocked(
+                    Notice::Blocked(BlockedReason::Busy),
+                    "请先划选文本再按 右 Alt + Space",
+                    status,
+                );
+            }
+        };
+
+        self.trigger_start_with_command(true, Some(ctx))
+    }
+
+    fn emit_notice_blocked(
+        &self,
+        notice: Notice,
+        message: &str,
+        status: miaotype_core::StatusSnapshot,
+    ) -> IpcResponse {
+        let now = self.now_ms();
+        let snap = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.transient_notice =
+                Some((message.to_owned(), now.saturating_add(NOTICE_DURATION_MS)));
+            build_ui_snapshot(&inner, now, 0.0)
+        };
+        self.ui_sink.send(snap);
+        IpcResponse::blocked(notice, message, Some(status))
+    }
+
     fn trigger_start(&self, is_toggle: bool) -> IpcResponse {
+        self.trigger_start_with_command(is_toggle, None)
+    }
+
+    fn trigger_start_with_command(
+        &self,
+        is_toggle: bool,
+        command_ctx: Option<CommandContext>,
+    ) -> IpcResponse {
         // Capture starting window reference outside the lock.
         let win_ref = self.delivery.capture_window_ref();
         let now = self.now_ms();
@@ -653,6 +851,7 @@ impl DaemonRuntime {
             };
             let actions = inner.state_machine.handle(ev);
             let expanded_existing_draft = is_toggle
+                && command_ctx.is_none()
                 && !inner.expanded
                 && actions.iter().any(|a| {
                     matches!(
@@ -669,8 +868,13 @@ impl DaemonRuntime {
                     .any(|a| matches!(a, Action::StartAudioCapture { .. }))
                 {
                     inner.start_window = win_ref;
+                    inner.active_command = command_ctx;
                     inner.expanded = false;
                     inner.draft_initial_candidate = None;
+                    inner.draft_custom_hint = None;
+                    inner.draft_is_quick_ask = false;
+                    inner.post_paste_watch = None;
+                    inner.learn_suggestion = None;
                     inner.transient_notice = None;
                     self.live_rms_bits
                         .store(0.0f32.to_bits(), Ordering::Release);
@@ -833,7 +1037,12 @@ impl DaemonRuntime {
             let handle = inner.active_capture.take().map(|(_, h)| h);
             inner.expanded = false;
             inner.start_window = None;
+            inner.active_command = None;
             inner.draft_initial_candidate = None;
+            inner.draft_custom_hint = None;
+            inner.draft_is_quick_ask = false;
+            inner.post_paste_watch = None;
+            inner.learn_suggestion = None;
             apply_notice_actions(&mut inner, &actions, now);
             (handle, build_ui_snapshot(&inner, now, 0.0))
         };
@@ -853,7 +1062,12 @@ impl DaemonRuntime {
             let handle = inner.active_capture.take().map(|(_, h)| h);
             inner.expanded = false;
             inner.start_window = None;
+            inner.active_command = None;
             inner.draft_initial_candidate = None;
+            inner.draft_custom_hint = None;
+            inner.draft_is_quick_ask = false;
+            inner.post_paste_watch = None;
+            inner.learn_suggestion = None;
             inner.transient_notice = None;
             inner.dispatched_capsule_until_ms = None;
             apply_notice_actions(&mut inner, &actions, now);
@@ -938,6 +1152,8 @@ impl DaemonRuntime {
                 inner.expanded = false;
                 inner.start_window = None;
                 inner.draft_initial_candidate = None;
+                inner.draft_custom_hint = None;
+                inner.draft_is_quick_ask = false;
                 apply_notice_actions(&mut inner, &actions, now);
                 let status = inner.state_machine.snapshot(now);
                 let snap = build_ui_snapshot(&inner, now, 0.0);
@@ -978,6 +1194,8 @@ impl DaemonRuntime {
                 inner.expanded = false;
                 inner.start_window = None;
                 inner.draft_initial_candidate = None;
+                inner.draft_custom_hint = None;
+                inner.draft_is_quick_ask = false;
             }
             apply_notice_actions(&mut inner, &actions, now);
             build_ui_snapshot(&inner, now, 0.0)
@@ -992,7 +1210,7 @@ impl DaemonRuntime {
             return;
         }
         let now = self.now_ms();
-        let config_path = {
+        let (config_path, was_floating_suggestion) = {
             let mut inner = self.inner.lock().unwrap();
             inner
                 .config
@@ -1002,7 +1220,8 @@ impl DaemonRuntime {
             if !inner.config.glossary.terms.iter().any(|t| t == to_clean) {
                 inner.config.glossary.terms.push(to_clean.to_owned());
             }
-            inner.config_path.clone()
+            let from_pill = inner.learn_suggestion.take().is_some();
+            (inner.config_path.clone(), from_pill)
         };
 
         let persist_err = if let Some(path) = config_path.as_deref() {
@@ -1016,6 +1235,13 @@ impl DaemonRuntime {
             if persist_err.is_some() {
                 inner.transient_notice = Some((
                     "记词已生效，但写入配置失败".to_owned(),
+                    now.saturating_add(NOTICE_DURATION_MS),
+                ));
+            } else if was_floating_suggestion {
+                // Hide the prior "dispatched" capsule so the confirmation notice is visible.
+                inner.dispatched_capsule_until_ms = None;
+                inner.transient_notice = Some((
+                    "已记住词表修正".to_owned(),
                     now.saturating_add(NOTICE_DURATION_MS),
                 ));
             }
@@ -1145,6 +1371,8 @@ impl DaemonRuntime {
                 if inner.state_machine.phase() == SessionPhase::Idle {
                     inner.start_window = None;
                     inner.draft_initial_candidate = None;
+                    inner.draft_custom_hint = None;
+                    inner.draft_is_quick_ask = false;
                 }
                 apply_notice_actions(&mut inner, &done_actions, done_now);
                 let final_notice = done_actions.iter().find_map(|a| match a {
@@ -1242,16 +1470,117 @@ impl DaemonRuntime {
             }
 
             let audio_ms = (trimmed.samples.len() as u64).saturating_mul(1_000) / 16_000;
-            let (glossary, style, polish, quick_paste_enabled, start_window) = {
-                let inner = rt.inner.lock().unwrap();
+            let (
+                active_command,
+                glossary,
+                style,
+                polish,
+                quick_paste_enabled,
+                clipboard_learn_enabled,
+                start_window,
+            ) = {
+                let mut inner = rt.inner.lock().unwrap();
                 (
+                    inner.active_command.take(),
                     inner.config.glossary.clone(),
                     inner.config.style.clone(),
                     inner.polish.clone(),
                     inner.config.quick_paste_enabled,
+                    inner.config.features.clipboard_learn_enabled,
                     inner.start_window,
                 )
             };
+
+            // Separate track for selection voice commands and offline quick-ask:
+            // NEVER auto-pastes or overwrites user selections blindly.
+            if let Some(cmd_ctx) = active_command {
+                let Some(provider) = polish else {
+                    let now = rt.now_ms();
+                    let snap = {
+                        let mut inner = rt.inner.lock().unwrap();
+                        let actions = inner.state_machine.handle(Event::ProcessingFailed {
+                            session_id,
+                            now_ms: now,
+                            error: SessionError::ModelError,
+                        });
+                        inner.transient_notice = Some((
+                            "需要开启本地整理模型".to_owned(),
+                            now.saturating_add(NOTICE_DURATION_MS),
+                        ));
+                        apply_notice_actions(&mut inner, &actions, now);
+                        build_ui_snapshot(&inner, now, 0.0)
+                    };
+                    rt.ui_sink.send(snap);
+                    return;
+                };
+
+                let (sys_prompt, user_content, original_text, hint, is_quick_ask) = match cmd_ctx {
+                    CommandContext::Selection { selected_text } => {
+                        let (sys, user) = build_selection_command_prompt(&selected_text, &asr_text);
+                        (
+                            sys,
+                            user,
+                            selected_text,
+                            "划词结果 · Enter 替换".to_owned(),
+                            false,
+                        )
+                    }
+                    CommandContext::QuickAsk => {
+                        let (sys, user) = build_quick_ask_prompt(&asr_text);
+                        (sys, user, asr_text, "本地快问 · ^C 复制".to_owned(), true)
+                    }
+                };
+
+                let cleaned = provider
+                    .run_chat(&sys_prompt, &user_content)
+                    .ok()
+                    .and_then(|resp| sanitize_polish_output(&resp.text, ""));
+
+                if !rt.is_active_processing(session_id) {
+                    return;
+                }
+
+                let Some(result_text) = cleaned else {
+                    let now = rt.now_ms();
+                    let snap = {
+                        let mut inner = rt.inner.lock().unwrap();
+                        let actions = inner.state_machine.handle(Event::ProcessingFailed {
+                            session_id,
+                            now_ms: now,
+                            error: SessionError::ModelError,
+                        });
+                        apply_notice_actions(&mut inner, &actions, now);
+                        build_ui_snapshot(&inner, now, 0.0)
+                    };
+                    rt.ui_sink.send(snap);
+                    return;
+                };
+
+                let done_now = rt.now_ms();
+                let snap = {
+                    let mut inner = rt.inner.lock().unwrap();
+                    let actions = inner.state_machine.handle(Event::ProcessingCompleted {
+                        session_id,
+                        now_ms: done_now,
+                        original_text,
+                        candidate_text: result_text,
+                        risk: RiskAssessment::Clear,
+                        degrade_reason: None,
+                        delivery_plan: DeliveryPlan::manual_only(),
+                    });
+                    if inner.state_machine.phase() == SessionPhase::PendingDraft {
+                        inner.expanded = true;
+                        inner.draft_initial_candidate = None;
+                        inner.draft_custom_hint = Some(hint);
+                        inner.draft_is_quick_ask = is_quick_ask;
+                    }
+                    apply_notice_actions(&mut inner, &actions, done_now);
+                    build_ui_snapshot(&inner, done_now, 0.0)
+                };
+                rt.ui_sink.send(snap);
+                return;
+            }
+
             let pipeline = run_pipeline_with_style(&asr_text, &glossary, polish.as_deref(), &style);
             let delivery_plan = rt
                 .delivery
@@ -1293,6 +1622,8 @@ impl DaemonRuntime {
                 };
                 if let Some(draft) = inner.state_machine.pending_draft() {
                     inner.draft_initial_candidate = Some(draft.candidate_text.clone());
+                    inner.draft_custom_hint = None;
+                    inner.draft_is_quick_ask = false;
                     if inner.config.auto_expand_draft {
                         inner.expanded = true;
                     }
@@ -1310,6 +1641,11 @@ impl DaemonRuntime {
             }
 
             if let Some((sid, text)) = paste_cmd {
+                let baseline_clipboard = if clipboard_learn_enabled {
+                    rt.delivery.read_plain_clipboard_text()
+                } else {
+                    None
+                };
                 let outcome = rt.delivery.attempt_single_paste(&text);
                 let fin_now = rt.now_ms();
                 let fin_snap = {
@@ -1322,10 +1658,20 @@ impl DaemonRuntime {
                     if matches!(outcome, miaotype_core::DeliveryOutcome::Dispatched) {
                         inner.dispatched_capsule_until_ms =
                             Some(fin_now.saturating_add(DISPATCHED_CAPSULE_DURATION_MS));
+                        if clipboard_learn_enabled {
+                            inner.post_paste_watch = Some(PostPasteWatch {
+                                pasted_text: text,
+                                baseline_clipboard,
+                                expires_at_ms: fin_now.saturating_add(POST_PASTE_WATCH_MS),
+                                tick_counter: 0,
+                            });
+                        }
                     }
                     if inner.state_machine.phase() == SessionPhase::Idle {
                         inner.start_window = None;
                         inner.draft_initial_candidate = None;
+                        inner.draft_custom_hint = None;
+                        inner.draft_is_quick_ask = false;
                     }
                     apply_notice_actions(&mut inner, &actions, fin_now);
                     build_ui_snapshot(&inner, fin_now, 0.0)
@@ -1402,7 +1748,10 @@ fn build_ui_snapshot(inner: &RuntimeInner, now_ms: u64, live_rms: f32) -> UiSnap
             .map(|f| f.summary().to_owned())
             .collect();
         let pending_hint = if risk_summaries.is_empty() {
-            pending_reason_hint(draft.pending_reason).map(str::to_owned)
+            inner
+                .draft_custom_hint
+                .clone()
+                .or_else(|| pending_reason_hint(draft.pending_reason).map(str::to_owned))
         } else {
             None
         };
@@ -1417,6 +1766,11 @@ fn build_ui_snapshot(inner: &RuntimeInner, now_ms: u64, live_rms: f32) -> UiSnap
         } else {
             None
         };
+        let delivery_attempts = if inner.draft_is_quick_ask {
+            draft.delivery_attempts.max(1)
+        } else {
+            draft.delivery_attempts
+        };
         return UiSnapshot::ExpandedDraftBar {
             text: draft.active_text().to_owned(),
             original_text: draft.original_text.clone(),
@@ -1426,7 +1780,7 @@ fn build_ui_snapshot(inner: &RuntimeInner, now_ms: u64, live_rms: f32) -> UiSnap
             suggested_alias,
             remaining_ttl_secs: draft.remaining_ttl_ms.div_ceil(1_000),
             editing: draft.editing,
-            delivery_attempts: draft.delivery_attempts,
+            delivery_attempts,
         };
     }
 
@@ -1439,6 +1793,10 @@ fn build_ui_snapshot(inner: &RuntimeInner, now_ms: u64, live_rms: f32) -> UiSnap
         SessionPhase::Recording => UiSnapshot::CapsuleRecording {
             elapsed_secs: status.recording_elapsed_ms.unwrap_or(0) / 1_000,
             rms: live_rms,
+            mode_label: inner
+                .active_command
+                .as_ref()
+                .map(|c| c.mode_label().to_owned()),
         },
         SessionPhase::Processing | SessionPhase::Delivering => UiSnapshot::CapsuleProcessing,
         SessionPhase::PendingDraft => {
@@ -1452,6 +1810,14 @@ fn build_ui_snapshot(inner: &RuntimeInner, now_ms: u64, live_rms: f32) -> UiSnap
             }
         }
         SessionPhase::Idle => {
+            if let Some((from, to, expires_at)) = &inner.learn_suggestion
+                && now_ms < *expires_at
+            {
+                return UiSnapshot::CapsuleLearnSuggestion {
+                    from: from.clone(),
+                    to: to.clone(),
+                };
+            }
             if let Some(recent) = inner.state_machine.recent_draft()
                 && inner
                     .dispatched_capsule_until_ms
