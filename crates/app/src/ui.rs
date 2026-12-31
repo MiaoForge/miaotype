@@ -186,7 +186,7 @@ window.miaotype-window {
     border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 15px;
     box-shadow: none;
-    min-width: 560px;
+    min-width: 680px;
 }
 
 .miao-draft-card-risk {
@@ -223,10 +223,16 @@ window.miaotype-window {
 .miao-risk-text {
     color: #FDE68A;
     font-size: 12.5px;
+    font-weight: 500;
+}
+
+.miao-risk-orig {
+    color: rgba(253, 230, 138, 0.72);
+    font-size: 12px;
 }
 
 .miao-draft-row {
-    padding: 8px 14px;
+    padding: 10px 14px;
 }
 
 .miao-draft-textview,
@@ -402,6 +408,21 @@ pub fn demo_snapshot(mode: &str) -> Option<UiSnapshot> {
             editing: false,
             delivery_attempts: 0,
         }),
+        "draft-risk-long" => Some(UiSnapshot::ExpandedDraftBar {
+            text: "这次发布前先确认三个地方：\n1. 把 staging 环境的 API 超时调到 50 秒，不要改 prod 的 15 秒配置；\n2. 在 crates/core/src/risk.rs 里保留小数单位检查，例如 3.5 秒 和 3.5 毫秒 必须分开识别，版本号 v2.5.0 继续按 Version 处理；\n3. 更新 README.md 和 docs/configuration.md 里的 Hyprland 0.57 Lua 示例，确保没有遗留旧路径。\n\n另外，明天灰度窗口到底是 15 分钟还是 50 分钟，先不定，等和后端对齐后再决定。".to_owned(),
+            original_text: "呃这次发布前先确认三个地方：\n第一，把 staging 环境的 API 超时调到五十秒，别改 prod 的十五秒配置；\n第二，在 crates/core/src/risk.rs 里保留小数单位检查，比如三点五秒和三点五毫秒必须分开识别，版本号 v2.5.0 继续按 Version 处理；\n第三，更新 README.md 和 docs/configuration.md 里的 Hyprland 0.57 Lua 示例，确保没有遗留旧路径。\n另外，明天灰度窗口到底是十五分钟还是五十分钟，先不定，等和后端对齐后再决定。".to_owned(),
+            showing_original: false,
+            risk_summaries: vec![
+                "疑似改动数值与单位：「15 秒」与「50 秒」".to_owned(),
+                "疑似变更否定/约束词：「别改」→「不要改」".to_owned(),
+                "检测到实体与数值配对需复核：「staging / prod」".to_owned(),
+            ],
+            pending_hint: None,
+            suggested_alias: None,
+            remaining_ttl_secs: 56,
+            editing: false,
+            delivery_attempts: 0,
+        }),
         _ => None,
     }
 }
@@ -449,9 +470,17 @@ pub fn run_gtk_loop<F, T>(
     F: Fn(UiCommand) + 'static,
     T: Fn() + 'static,
 {
-    let app = Application::builder()
-        .application_id("io.github.miaoforge.miaotype")
-        .build();
+    let is_demo = initial_snapshot.is_some();
+    let app = if is_demo {
+        Application::builder()
+            .application_id("io.github.miaoforge.miaotype.demo")
+            .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+            .build()
+    } else {
+        Application::builder()
+            .application_id("io.github.miaoforge.miaotype")
+            .build()
+    };
 
     let demo_recording = matches!(initial_snapshot, Some(UiSnapshot::CapsuleRecording { .. }));
     let rx_cell = Rc::new(RefCell::new(Some(rx)));
@@ -892,10 +921,11 @@ fn render_snapshot(
                 draft_window.present();
                 text_view.grab_focus();
             } else {
-                // Keep live text edits intact; only refresh TTL/learn chip/text when toggled or externally changed.
+                // Keep live text edits intact; only refresh TTL/learn chip/risk preview/text when toggled or externally changed.
                 update_expanded_draft_bar(
                     draft_root,
                     &text,
+                    &original_text,
                     showing_original,
                     suggested_alias.as_ref(),
                     remaining_ttl_secs,
@@ -1107,6 +1137,32 @@ fn build_capsule_notice(text: &str) -> GtkBox {
     pill
 }
 
+/// Format the risk drawer's primary reason line (at most two items inline, summary count beyond).
+pub fn format_risk_drawer_reasons(risk_summaries: &[String]) -> String {
+    if risk_summaries.len() <= 2 {
+        risk_summaries.join("；")
+    } else {
+        format!(
+            "{} 等 {} 项风险",
+            risk_summaries[..2].join("；"),
+            risk_summaries.len()
+        )
+    }
+}
+
+/// Format the risk drawer's single-line original-transcript preview or active toggle hint.
+pub fn format_risk_original_preview(original_text: &str, showing_original: bool) -> String {
+    if showing_original {
+        "当前正在对照完整原文（按 Tab 切回整理版）".to_owned()
+    } else {
+        let collapsed = original_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("原文：{collapsed}")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_expanded_draft_bar(
     text: &str,
@@ -1131,22 +1187,45 @@ fn build_expanded_draft_bar(
     if !risk_summaries.is_empty() {
         let drawer = GtkBox::new(Orientation::Horizontal, 10);
         drawer.add_css_class("miao-risk-drawer");
-        drawer.set_valign(Align::Center);
+        drawer.set_halign(Align::Fill);
 
         let badge = Label::new(Some("⚠ 风险提示"));
         badge.add_css_class("miao-risk-badge");
-        badge.set_valign(Align::Center);
+        badge.set_halign(Align::Start);
+        badge.set_valign(Align::Start);
         drawer.append(&badge);
 
-        let summary_text = format!("{} · 原文：{original_text}", risk_summaries.join("；"));
-        let risk_label = Label::new(Some(&summary_text));
-        risk_label.add_css_class("miao-risk-text");
-        risk_label.set_hexpand(true);
-        risk_label.set_halign(Align::Start);
-        risk_label.set_valign(Align::Center);
-        risk_label.set_wrap(true);
-        drawer.append(&risk_label);
+        let risk_body = GtkBox::new(Orientation::Vertical, 3);
+        risk_body.set_hexpand(true);
+        risk_body.set_halign(Align::Fill);
 
+        let full_reasons = risk_summaries.join("；");
+        let reason_text = format_risk_drawer_reasons(risk_summaries);
+        let risk_label = Label::new(Some(&reason_text));
+        risk_label.add_css_class("miao-risk-text");
+        risk_label.set_wrap(true);
+        risk_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        risk_label.set_xalign(0.0);
+        risk_label.set_halign(Align::Fill);
+        risk_label.set_max_width_chars(68);
+        risk_label.set_lines(2);
+        risk_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        risk_label.set_tooltip_text(Some(&full_reasons));
+        risk_body.append(&risk_label);
+
+        let orig_preview = format_risk_original_preview(original_text, showing_original);
+        let orig_label = Label::new(Some(&orig_preview));
+        orig_label.set_widget_name("miao-risk-orig-label");
+        orig_label.add_css_class("miao-risk-orig");
+        orig_label.set_single_line_mode(true);
+        orig_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        orig_label.set_xalign(0.0);
+        orig_label.set_halign(Align::Fill);
+        orig_label.set_max_width_chars(68);
+        orig_label.set_tooltip_text(Some(original_text));
+        risk_body.append(&orig_label);
+
+        drawer.append(&risk_body);
         card.append(&drawer);
     }
 
@@ -1176,6 +1255,8 @@ fn build_expanded_draft_bar(
     text_view.set_accepts_tab(false);
     text_view.set_hexpand(true);
     text_view.set_valign(Align::Center);
+    text_view.set_top_margin(3);
+    text_view.set_bottom_margin(3);
     let buffer = text_view.buffer();
     updating_buffer.set(true);
     buffer.set_text(text);
@@ -1212,9 +1293,11 @@ fn build_expanded_draft_bar(
     let scroller = ScrolledWindow::builder()
         .hscrollbar_policy(PolicyType::Never)
         .vscrollbar_policy(PolicyType::Automatic)
+        .propagate_natural_width(false)
         .propagate_natural_height(true)
+        .min_content_width(380)
         .min_content_height(26)
-        .max_content_height(130)
+        .max_content_height(144)
         .hexpand(true)
         .valign(Align::Center)
         .child(&text_view)
@@ -1302,11 +1385,21 @@ fn build_expanded_draft_bar(
 fn update_expanded_draft_bar(
     root: &GtkBox,
     text: &str,
+    original_text: &str,
     showing_original: bool,
     suggested_alias: Option<&(String, String)>,
     remaining_ttl_secs: u64,
     updating_buffer: &Rc<Cell<bool>>,
 ) {
+    if let Some(orig) = find_widget_by_name(root.upcast_ref(), "miao-risk-orig-label")
+        && let Ok(label) = orig.downcast::<Label>()
+    {
+        label.set_text(&format_risk_original_preview(
+            original_text,
+            showing_original,
+        ));
+        label.set_tooltip_text(Some(original_text));
+    }
     if let Some(ttl) = find_widget_by_name(root.upcast_ref(), "miao-ttl-label")
         && let Ok(label) = ttl.downcast::<Label>()
     {
@@ -1410,5 +1503,56 @@ mod tests {
                 "heights out of [4, 20] for {extreme}: {heights:?}"
             );
         }
+    }
+
+    #[test]
+    fn format_risk_drawer_reasons_joins_up_to_two_and_summarizes_more() {
+        assert_eq!(format_risk_drawer_reasons(&[]), "");
+        assert_eq!(format_risk_drawer_reasons(&["风险 A".to_owned()]), "风险 A");
+        assert_eq!(
+            format_risk_drawer_reasons(&["风险 A".to_owned(), "风险 B".to_owned()]),
+            "风险 A；风险 B"
+        );
+        assert_eq!(
+            format_risk_drawer_reasons(&[
+                "风险 A".to_owned(),
+                "风险 B".to_owned(),
+                "风险 C".to_owned(),
+            ]),
+            "风险 A；风险 B 等 3 项风险"
+        );
+        assert_eq!(
+            format_risk_drawer_reasons(&[
+                "风险 A".to_owned(),
+                "风险 B".to_owned(),
+                "风险 C".to_owned(),
+                "风险 D".to_owned(),
+            ]),
+            "风险 A；风险 B 等 4 项风险"
+        );
+    }
+
+    #[test]
+    fn format_risk_original_preview_collapses_whitespace_and_switches_hint() {
+        assert_eq!(
+            format_risk_original_preview("第一行\n  第二行\t\t第三段  ", false),
+            "原文：第一行 第二行 第三段"
+        );
+        assert_eq!(
+            format_risk_original_preview("任意原文", true),
+            "当前正在对照完整原文（按 Tab 切回整理版）"
+        );
+        let Some(UiSnapshot::ExpandedDraftBar {
+            text,
+            original_text,
+            risk_summaries,
+            ..
+        }) = demo_snapshot("draft-risk-long")
+        else {
+            panic!("draft-risk-long demo snapshot missing");
+        };
+        assert!(text.chars().count() >= 180);
+        assert!(original_text.contains('\n'));
+        assert!(risk_summaries.len() >= 3);
     }
 }

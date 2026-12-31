@@ -76,7 +76,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "-h" | "--help" => {
                 return Err(
-                    "usage: miaotyped [--config <path>] [--socket <path>] [--headless] [--demo-ui <recording|processing|dispatched|pending|draft-normal|draft-multiline|draft-risk|settings|settings-style|settings-shortcuts|settings-glossary|settings-models>]"
+                    "usage: miaotyped [--config <path>] [--socket <path>] [--headless] [--demo-ui <recording|processing|dispatched|pending|draft-normal|draft-multiline|draft-risk|draft-risk-long|settings|settings-style|settings-shortcuts|settings-glossary|settings-models>]"
                         .to_owned(),
                 );
             }
