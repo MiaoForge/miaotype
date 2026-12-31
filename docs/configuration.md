@@ -67,10 +67,18 @@ MiaoType 的配置文件位于 `$XDG_CONFIG_HOME/miaotype/config.toml`（默认 
 
 ## 2. Hyprland 快捷键与窗口规则
 
-MiaoType 使用两个独立窗口名实现焦点隔离：
+MiaoType 用三个窗口名区分焦点规则。
 - `MiaoType Capsule`：状态胶囊，必须设为 **不抢焦点**（`no_initial_focus`）；
 - `MiaoType Draft`：底部草稿条，展开时自动接管键盘焦点以响应 `Enter / Tab / Ctrl+C / Esc`；
 - `MiaoType Settings`：设置窗口，普通浮窗即可。
+
+### 在喵言中改键
+
+使用共享设置客户端时，打开「快捷键与指令」，点击语音听写、划词语音指令、取消听写或展开草稿右侧的按键。按下新组合，或用鼠标选择修饰键和主键。已绑定的组合可能被桌面截获并触发原操作，建议用鼠标选取。可单独使用右 Alt 或 F1–F24。按 Esc 取消，点击「应用」才会改动配置。清除和恢复默认也需要点击「应用」。
+
+当前支持 Hyprland 已加载的 `$XDG_CONFIG_HOME/hypr/miaotype.lua`（通常位于 `~/.config/hypr/`）内喵言管理的区段，以及旧的右 Alt 和 Alt + 空格双键模板。开启 Portal 时使用系统管理。下方手写示例、其他桌面和无法识别的文件继续由系统管理。
+
+保存时检查喵言内部重复项和 Hyprland 已列出的同名按键及修饰键。该检查无法覆盖按键码绑定和应用内部快捷键。应用会重载 Hyprland 并核对注册结果。失败时尝试还原旧绑定，遇到其他程序修改则停止覆盖。外部修改后可点「刷新」。
 
 ### 方式 A：Hyprland 0.57+ Lua 配置示例
 

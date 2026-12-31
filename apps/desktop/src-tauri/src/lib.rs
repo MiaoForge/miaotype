@@ -7,6 +7,8 @@
 pub mod config_store;
 pub mod dto;
 pub mod probes;
+#[cfg(target_os = "linux")]
+mod shortcuts;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -367,6 +369,19 @@ fn spawn_os_opener(target: &str) -> Result<(), String> {
         .map_err(|err| format!("无法打开目标：{err}"))
 }
 
+#[tauri::command]
+async fn desktop_shortcuts(
+    change: Option<([String; 4], [String; 4])>,
+) -> Result<[String; 4], String> {
+    #[cfg(target_os = "linux")]
+    return run_blocking(move || shortcuts::configure(change)).await;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = change;
+        Err("当前系统尚未接入应用内改键".into())
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(Arc::new(MicTestState::default()))
@@ -394,6 +409,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            desktop_shortcuts,
             get_settings,
             save_settings,
             get_usage_stats,

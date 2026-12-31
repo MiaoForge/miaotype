@@ -376,7 +376,7 @@ pub fn save_settings_to_path(
     Ok((validated, dto))
 }
 
-fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {

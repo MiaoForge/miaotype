@@ -1,58 +1,68 @@
-import { Divider, PageCard, SwitchRow, ToggleSwitch } from "../components/Controls";
+import { ShortcutEditor } from "../components/ShortcutEditor";
+import { isTauriRuntime } from "../lib/api";
+import { Divider, PageCard, SwitchRow } from "../components/Controls";
+import {
+  globalShortcutsSectionMeta,
+  windowLevelPasteCopy,
+  type ClientPlatform,
+} from "../lib/platform";
 import type { SettingsDto, SettingsOverviewDto } from "../types/settings";
 
 interface ShortcutsPageProps {
   settings: SettingsDto;
   overview: SettingsOverviewDto;
+  platform: ClientPlatform;
   onUpdate: (mutator: (prev: SettingsDto) => SettingsDto) => void;
 }
 
-export function ShortcutsPage({ settings, overview, onUpdate }: ShortcutsPageProps) {
-  const portalHint =
-    overview.portal.state === "disabled" && settings.features.global_shortcuts_portal_enabled
-      ? "Portal 状态：已配置开启，重启 miaotyped 后生效"
-      : overview.portal.state === "available" && !settings.features.global_shortcuts_portal_enabled
-        ? "Portal 状态：当前已连接，重启 miaotyped 后关闭"
-        : `Portal 状态：${overview.portal.label}`;
+export function ShortcutsPage({
+  settings,
+  overview,
+  platform,
+  onUpdate,
+}: ShortcutsPageProps) {
+  const windowPaste = windowLevelPasteCopy();
+  const globalMeta = globalShortcutsSectionMeta(
+    platform,
+    settings.features.global_shortcuts_portal_enabled,
+    overview.portal,
+  );
 
   return (
     <div className="page">
-      <h1 className="page-title">快捷键与指令</h1>
+      <h1 className="page-title" data-tauri-drag-region>快捷键与指令</h1>
 
-      <div className="grid-2">
-        <PageCard className="card-dictation">
-          <div className="card-head">
-            <span className="card-title">纯听写模式</span>
-            <span className="badge badge-muted">推荐 · WM 外部管理</span>
-          </div>
-          <div>
-            <span className="keycap">右 Alt</span>
-          </div>
-          <span className="subtle">命令：miaotype toggle（单击开始 / 再次停止）</span>
+      {platform === "linux" && isTauriRuntime() && !settings.features.global_shortcuts_portal_enabled ? (
+        <ShortcutEditor enabled={settings.features.selection_command_enabled} />
+      ) : (
+        <PageCard>
+          <span className="card-title">全局快捷键</span>
+          <span className="muted">{globalMeta.statusLine}</span>
         </PageCard>
+      )}
 
-        <PageCard className="card-command">
-          <div className="card-head">
-            <span className="card-title">划词语音指令</span>
-            <ToggleSwitch
-              label="划词语音指令"
-              checked={settings.features.selection_command_enabled}
-              onChange={(checked) =>
-                onUpdate((prev) => ({
-                  ...prev,
-                  features: { ...prev.features, selection_command_enabled: checked },
-                }))
-              }
-            />
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <span className="keycap">右 Alt</span>
-            <span className="muted">+</span>
-            <span className="keycap">Space</span>
-          </div>
-          <span className="subtle">推荐键位 · WM 绑定 miaotype command</span>
-        </PageCard>
-      </div>
+      <PageCard>
+        <SwitchRow
+          title="划词语音指令"
+          description="选中文字后，用语音指令修改选区"
+          checked={settings.features.selection_command_enabled}
+          onChange={checked => onUpdate(prev => ({
+            ...prev, features: { ...prev.features, selection_command_enabled: checked },
+          }))}
+        />
+        <Divider />
+        <SwitchRow
+          title="本地离线快问"
+          tooltip="仅在启用本地回环整理模型且确认选区为空时生效"
+          checked={settings.features.offline_quick_ask_enabled}
+          onChange={(checked) =>
+            onUpdate((prev) => ({
+              ...prev,
+              features: { ...prev.features, offline_quick_ask_enabled: checked },
+            }))
+          }
+        />
+      </PageCard>
 
       <PageCard>
         <span className="card-title">投递行为</span>
@@ -66,8 +76,8 @@ export function ShortcutsPage({ settings, overview, onUpdate }: ShortcutsPagePro
         />
         <Divider />
         <SwitchRow
-          title="浏览器与编辑器窗口直贴"
-          description="含 T3 Code。仅核对窗口与标题，无法识别同窗换框"
+          title={windowPaste.title}
+          description={windowPaste.description}
           checked={settings.window_level_paste}
           disabled={!settings.quick_paste_enabled}
           onChange={(checked) =>
@@ -98,30 +108,25 @@ export function ShortcutsPage({ settings, overview, onUpdate }: ShortcutsPagePro
       </PageCard>
 
       <PageCard>
-        <SwitchRow
-          title="本地离线快问"
-          tooltip="仅在启用本地回环整理模型且确认选区为空时生效"
-          checked={settings.features.offline_quick_ask_enabled}
-          onChange={(checked) =>
-            onUpdate((prev) => ({
-              ...prev,
-              features: { ...prev.features, offline_quick_ask_enabled: checked },
-            }))
-          }
-        />
-        <Divider />
-        <SwitchRow
-          title="Portal 全局快捷键"
-          tooltip="通过 XDG GlobalShortcuts Portal 绑定切换快捷键（修改后重启生效）"
-          checked={settings.features.global_shortcuts_portal_enabled}
-          onChange={(checked) =>
-            onUpdate((prev) => ({
-              ...prev,
-              features: { ...prev.features, global_shortcuts_portal_enabled: checked },
-            }))
-          }
-        />
-        <span className="subtle">{portalHint}</span>
+        {globalMeta.showToggle ? (
+          <SwitchRow
+            title={globalMeta.title}
+            tooltip={globalMeta.tooltip}
+            checked={settings.features.global_shortcuts_portal_enabled}
+            onChange={(checked) =>
+              onUpdate((prev) => ({
+                ...prev,
+                features: { ...prev.features, global_shortcuts_portal_enabled: checked },
+              }))
+            }
+          />
+        ) : (
+          <div className="card-row" title={globalMeta.tooltip}>
+            <span className="card-title">{globalMeta.title}</span>
+            <span className="badge badge-muted">系统托管</span>
+          </div>
+        )}
+        <span className="subtle">{globalMeta.statusLine}</span>
       </PageCard>
     </div>
   );

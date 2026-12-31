@@ -1162,3 +1162,35 @@ body,
   .card:not(.card-spacious) { padding-inline: 14px; }
   .seg-btn { padding-inline: 9px; }
 }
+
+.shortcut-key {
+  min-width: 132px;
+  color: var(--accent-chip-text);
+}
+
+.shortcut-dialog {
+  width: min(470px, 94vw);
+  padding: 0;
+  border: none;
+  border-radius: 12px;
+  color: var(--text-primary);
+  background: var(--bg-card);
+  box-shadow: 0 16px 60px #0006;
+}
+
+.shortcut-dialog::backdrop { background: rgba(5, 7, 14, 0.64); }
+.shortcut-dialog .card { padding: 22px; gap: 16px; }
+.shortcut-picker { display: flex; gap: 6px; }
+.shortcut-picker .select { min-width: 0; flex: 1; padding: 0 6px; }
+.shortcut-picker .btn { padding: 0 10px; }
+.shortcut-capture {
+  min-height: 62px;
+  font-size: 16px;
+  color: var(--text-primary);
+  background: var(--bg-well);
+}
+.shortcut-dialog [aria-pressed="true"] {
+  border-color: var(--lavender);
+  color: var(--accent-chip-text);
+  background: var(--accent-soft);
+}

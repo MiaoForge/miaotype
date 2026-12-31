@@ -163,6 +163,8 @@ enum DeliveryOutcome {
 
 ### 5.1 触发与取消机制
 
+- **共享设置改键**。界面按操作展示绑定，录入和应用分开。Linux 的 [Hyprland 适配器](../apps/desktop/src-tauri/src/shortcuts.rs) 对照喵言专用 Lua 区段与桌面实际绑定，限制可写键名，保留其他窗口规则，重载后校验并在失败时尝试回退。其他桌面未接入时只显示系统管理状态。详见[改键说明](configuration.md#在喵言中改键)。
+
 - **首版一等入口**：窗口管理器绑定调用薄 CLI（`miaotype start` / `stop` / `toggle` / `cancel`）。针对短按场景，需实测 CLI 进程调度的时序保序（必要时附带单调时间戳或校验当前状态）。
 - **Portal 适配（后续）**：`org.freedesktop.portal.GlobalShortcuts` 提供 `Activated` 与 `Deactivated` 信号；仅在目标桌面实测释放信号可靠后才开放「按住说话」，仅支持单次触发的环境降级为「按一下开始、再按一下结束」的切换模式。
 - **不独占键盘**：不使用 `evdev` 独占整块键盘，且被动监听 `evdev` 无法拦截 `Esc`（按键会透传给当前应用）。因此全局取消采用**独立取消快捷键**或**胶囊取消按钮**；仅当草稿卡自身聚焦或合成器可可靠临时拦截时才响应 `Esc`。

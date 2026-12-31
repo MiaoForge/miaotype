@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Sidebar, SettingsClose } from "./components/Sidebar";
 import { settingsApi } from "./lib/api";
 import { toSettingsPatch } from "./lib/format";
+import { resolveClientPlatform } from "./lib/platform";
 import { createSerialSaveQueue, type SerialSaveQueue } from "./lib/saveQueue";
 import { GeneralPage } from "./pages/GeneralPage";
 import { GlossaryPage } from "./pages/GlossaryPage";
@@ -141,6 +142,7 @@ export function App() {
     );
   }
 
+  const platform = resolveClientPlatform(overview.capabilities.platform);
 
   return (
     <div className="app-shell">
@@ -173,6 +175,7 @@ export function App() {
             <ShortcutsPage
               settings={settings}
               overview={overview}
+              platform={platform}
               onUpdate={(m) => commitSettings(m, false)}
             />
           ) : null}
