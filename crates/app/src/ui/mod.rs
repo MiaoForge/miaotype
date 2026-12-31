@@ -3,6 +3,7 @@
 mod capsule;
 mod css;
 mod draft_bar;
+mod overlay;
 
 pub use capsule::{compute_wave_bar_heights, rms_to_normalized_level};
 pub use draft_bar::{
@@ -398,8 +399,9 @@ pub fn run_gtk_loop<F, T>(
             })
         };
 
+        let mut editor_host = overlay::EditorHost::default();
         if let Some(snap) = initial.borrow_mut().take() {
-            apply_snapshot(snap);
+            apply_snapshot(editor_host.route(1, snap, true));
         } else {
             capsule_window.set_visible(false);
             draft_window.set_visible(false);
@@ -407,6 +409,7 @@ pub fn run_gtk_loop<F, T>(
 
         if let Some(rx) = rx_cell.borrow_mut().take() {
             let apply_poll = Rc::clone(&apply_snapshot);
+            let route_cmd = on_cmd.clone();
             let anim_kind = Rc::clone(&last_kind);
             let anim_widgets = Rc::clone(&rec_widgets);
             let anim_state = Rc::clone(&wave_state);
@@ -415,7 +418,7 @@ pub fn run_gtk_loop<F, T>(
             let settings_win = settings_window.clone();
             let mut external = settings_client.borrow_mut().take();
             let last_seq = Cell::new(0u64);
-            glib::timeout_add_local(Duration::from_millis(50), move || {
+            let poll_source = glib::timeout_add_local(Duration::from_millis(50), move || {
                 let requested = settings_flag.swap(false, Ordering::AcqRel);
                 if external
                     .as_mut()
@@ -427,12 +430,15 @@ pub fn run_gtk_loop<F, T>(
                 }
 
                 let mut seq = last_seq.get();
-                let mut drained = Vec::new();
-                while let Ok(item) = rx.try_recv() {
-                    drained.push(item);
+                let mut latest = None;
+                for item in rx.try_iter() {
+                    if let Some(snap) = select_latest_sequenced(&mut seq, [item]) {
+                        // Route every boundary, even when hide and show arrive in one GTK tick.
+                        latest = Some(editor_host.route(seq, snap, is_demo));
+                    }
                 }
-                if let Some(snap) = select_latest_sequenced(&mut seq, drained) {
-                    last_seq.set(seq);
+                last_seq.set(seq);
+                if let Some(snap) = editor_host.pump(&route_cmd).or(latest) {
                     apply_poll(snap);
                 }
 
@@ -464,6 +470,14 @@ pub fn run_gtk_loop<F, T>(
                 }
 
                 glib::ControlFlow::Continue
+            });
+            // Explicitly release private child pipes and settings processes before
+            // the main context stops dispatching timers.
+            let source = Cell::new(Some(poll_source));
+            app.connect_shutdown(move |_| {
+                if let Some(id) = source.take() {
+                    id.remove();
+                }
             });
         }
 

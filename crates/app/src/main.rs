@@ -383,11 +383,17 @@ fn main() -> ExitCode {
 
     let cmd_rt = runtime.clone();
     let (ui_cmd_tx, ui_cmd_rx) = std::sync::mpsc::channel::<UiCommand>();
+    let ui_stop = stop_flag.clone();
     let ui_cmd_thread = thread::Builder::new()
         .name("miaotype-ui-cmd".to_owned())
         .spawn(move || {
-            while let Ok(cmd) = ui_cmd_rx.recv() {
-                cmd_rt.handle_ui_command(cmd);
+            // GTK may retain a sender in a widget after app.quit().
+            while !ui_stop.load(Ordering::Acquire) {
+                match ui_cmd_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(cmd) => cmd_rt.handle_ui_command(cmd),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         })
         .ok();

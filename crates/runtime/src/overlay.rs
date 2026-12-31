@@ -14,6 +14,52 @@ pub struct OverlayAction {
     pub command: UiCommand,
 }
 
+/// Sequence floors for gestures and typing. TTL ticks do not invalidate a
+/// gesture, and consecutive keystrokes can be in flight across text echoes.
+#[derive(Default)]
+pub struct Revision {
+    view: u64,
+    content: u64,
+}
+
+impl Revision {
+    pub fn observe(&mut self, previous: Option<&OverlayFrame>, next: &OverlayFrame) {
+        use UiSnapshot::ExpandedDraftBar as Draft;
+        if let (
+            Some(Draft {
+                showing_original: a,
+                original_text: x,
+                text: old,
+                ..
+            }),
+            Draft {
+                showing_original: b,
+                original_text: y,
+                text: new,
+                ..
+            },
+        ) = (previous.map(|f| &f.snapshot), &next.snapshot)
+            && a == b
+            && x == y
+        {
+            if old != new {
+                self.content = next.seq;
+            }
+            return;
+        }
+        self.view = next.seq;
+        self.content = next.seq;
+    }
+
+    pub fn permits(&self, latest: &OverlayFrame, action: &OverlayAction) -> bool {
+        let floor = match action.command {
+            UiCommand::UpdateText(_) | UiCommand::SetEditing(_) => self.view,
+            _ => self.content,
+        };
+        action.seq >= floor && action.seq <= latest.seq && latest.allows(&action.command)
+    }
+}
+
 impl OverlayFrame {
     pub fn surface(&self) -> Option<&'static str> {
         match self.snapshot {
@@ -75,5 +121,58 @@ mod tests {
             assert!(!frame.allows(&UiCommand::CopyFull));
             assert!(!frame.allows(&UiCommand::UpdateText("new".into())));
         }
+    }
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+    use crate::DraftCapabilities;
+
+    #[test]
+    fn ticks_keep_gestures_but_edits_and_view_changes_invalidate_them() {
+        let draft = |seq, text: &str, showing_original| OverlayFrame {
+            seq,
+            snapshot: UiSnapshot::ExpandedDraftBar {
+                text: text.into(),
+                original_text: "original".into(),
+                showing_original,
+                risk_summaries: vec![],
+                pending_hint: None,
+                suggested_alias: None,
+                remaining_ttl_secs: 60 - seq,
+                editing: true,
+                delivery_attempts: 0,
+                capabilities: DraftCapabilities {
+                    can_copy: true,
+                    can_paste: true,
+                    paste_blocked_reason: None,
+                    can_voice_edit: false,
+                    voice_edit_blocked_reason: None,
+                    can_undo_voice_edit: false,
+                },
+            },
+        };
+        let mut rev = Revision::default();
+        let a = draft(1, "a", false);
+        let tick = draft(2, "a", false);
+        let b = draft(3, "b", false);
+        let original = draft(4, "original", true);
+        let paste = OverlayAction {
+            seq: 1,
+            command: UiCommand::RequestDelayedPaste,
+        };
+        let key = OverlayAction {
+            seq: 1,
+            command: UiCommand::UpdateText("ab".into()),
+        };
+        rev.observe(None, &a);
+        rev.observe(Some(&a), &tick);
+        assert!(rev.permits(&tick, &paste));
+        rev.observe(Some(&tick), &b);
+        assert!(!rev.permits(&b, &paste));
+        assert!(rev.permits(&b, &key));
+        rev.observe(Some(&b), &original);
+        assert!(!rev.permits(&original, &key));
     }
 }
