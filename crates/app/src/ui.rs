@@ -1371,7 +1371,7 @@ fn build_expanded_draft_bar(
             accent.set_valign(Align::Center);
             strip.append(&accent);
 
-            let title = Label::new(Some("⚠ 核对建议"));
+            let title = Label::new(Some("⚠ 核对"));
             title.add_css_class("miao-risk-title");
             title.set_valign(Align::Center);
             strip.append(&title);

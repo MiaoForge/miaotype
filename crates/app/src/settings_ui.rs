@@ -765,10 +765,7 @@ impl SettingsWindow {
         let title = Label::new(Some("MiaoType 喵言"));
         title.add_css_class("miao-brand-title");
         title.set_halign(Align::Start);
-        let sub = Label::new(Some(&format!(
-            "v{} · 本地语音草稿",
-            env!("CARGO_PKG_VERSION")
-        )));
+        let sub = Label::new(Some(&format!("v{}", env!("CARGO_PKG_VERSION"))));
         sub.add_css_class("miao-brand-sub");
         sub.set_halign(Align::Start);
         brand_text.append(&title);
@@ -1083,15 +1080,6 @@ fn build_overview_page(switch_page: Rc<dyn Fn(&str)>) -> (GtkBox, OverviewRefres
     jumps.append(&glossary_jump);
     page.append(&jumps);
 
-    let spacer = GtkBox::new(Orientation::Vertical, 0);
-    spacer.set_vexpand(true);
-    page.append(&spacer);
-
-    let footer = Label::new(Some("仅本地统计字数与时长，绝不保存任何说话原文"));
-    footer.add_css_class("miao-subtle");
-    footer.set_halign(Align::Start);
-    page.append(&footer);
-
     let refresh: OverviewRefresh = Rc::new(move |cfg, stats| {
         let today = miaotype_core::today_local_date_string();
         today_num.set_text(&stats.today_chars(&today).to_string());
@@ -1214,22 +1202,12 @@ fn build_style_page(
 
     let main_card = GtkBox::new(Orientation::Vertical, 12);
     main_card.add_css_class("miao-card");
-    let card_title = Label::new(Some("表达风格微调"));
-    card_title.add_css_class("miao-card-title");
-    card_title.set_halign(Align::Start);
-    main_card.append(&card_title);
 
     // Conciseness slider
-    let c_head = GtkBox::new(Orientation::Horizontal, 8);
     let c_label = Label::new(Some("语言精炼度"));
     c_label.add_css_class("miao-card-title");
-    c_label.set_hexpand(true);
     c_label.set_halign(Align::Start);
-    let c_value = Label::new(Some("轻度顺句"));
-    c_value.add_css_class("miao-muted");
-    c_head.append(&c_label);
-    c_head.append(&c_value);
-    main_card.append(&c_head);
+    main_card.append(&c_label);
 
     let c_scale = Scale::with_range(Orientation::Horizontal, 0.0, 2.0, 1.0);
     c_scale.add_css_class("miao-settings-scale");
@@ -1244,17 +1222,11 @@ fn build_style_page(
     main_card.append(&c_ticks_row);
 
     // Tone slider
-    let t_head = GtkBox::new(Orientation::Horizontal, 8);
-    t_head.set_margin_top(6);
     let t_label = Label::new(Some("语气严谨度"));
     t_label.add_css_class("miao-card-title");
-    t_label.set_hexpand(true);
     t_label.set_halign(Align::Start);
-    let t_value = Label::new(Some("平和适中"));
-    t_value.add_css_class("miao-muted");
-    t_head.append(&t_label);
-    t_head.append(&t_value);
-    main_card.append(&t_head);
+    t_label.set_margin_top(6);
+    main_card.append(&t_label);
 
     let t_scale = Scale::with_range(Orientation::Horizontal, 0.0, 2.0, 1.0);
     t_scale.add_css_class("miao-settings-scale");
@@ -1272,9 +1244,6 @@ fn build_style_page(
     let preview = GtkBox::new(Orientation::Vertical, 8);
     preview.add_css_class("miao-preview-well");
     preview.set_margin_top(8);
-    let preview_title = Label::new(Some("实时效果预览"));
-    preview_title.add_css_class("miao-subtle");
-    preview_title.set_halign(Align::Start);
     let preview_raw = Label::new(None);
     preview_raw.add_css_class("miao-preview-raw");
     preview_raw.set_halign(Align::Start);
@@ -1283,55 +1252,23 @@ fn build_style_page(
     preview_out.add_css_class("miao-preview-out");
     preview_out.set_halign(Align::Start);
     preview_out.set_wrap(true);
-    preview.append(&preview_title);
     preview.append(&preview_raw);
     preview.append(&preview_out);
     main_card.append(&preview);
     page.append(&main_card);
 
-    // Natural formatting & safety card
-    let fmt_card = GtkBox::new(Orientation::Vertical, 10);
+    // Single-row natural formatting switch card
+    let fmt_card = GtkBox::new(Orientation::Vertical, 0);
     fmt_card.add_css_class("miao-card");
-    let fmt_title = Label::new(Some("自然排版与保护"));
-    fmt_title.add_css_class("miao-card-title");
-    fmt_title.set_halign(Align::Start);
-    fmt_card.append(&fmt_title);
-
-    let (sem_row, sem_switch) = switch_row(
-        "按语义自然分段与引述",
-        Some("长口述自动换段，直接引述与报错自动补中文引号"),
-    );
+    let (sem_row, sem_switch) = switch_row("按语义自然分段与引述", None);
+    sem_row.set_tooltip_text(Some("长口述自动换段，直接引述与报错自动补中文引号"));
     fmt_card.append(&sem_row);
-    fmt_card.append(&row_divider());
-
-    let guard_row = GtkBox::new(Orientation::Horizontal, 12);
-    let guard_text = GtkBox::new(Orientation::Vertical, 2);
-    guard_text.set_hexpand(true);
-    let guard_title = Label::new(Some("安全风险守护"));
-    guard_title.add_css_class("miao-card-title");
-    guard_title.set_halign(Align::Start);
-    let guard_sub = Label::new(Some("守住否定词、数字与实体配对"));
-    guard_sub.add_css_class("miao-muted");
-    guard_sub.set_halign(Align::Start);
-    guard_text.append(&guard_title);
-    guard_text.append(&guard_sub);
-    let guard_badge = Label::new(Some("始终开启"));
-    guard_badge.add_css_class("miao-badge-green");
-    guard_badge.set_valign(Align::Center);
-    guard_row.append(&guard_text);
-    guard_row.append(&guard_badge);
-    fmt_card.append(&guard_row);
-
     page.append(&fmt_card);
 
     let update_preview = {
-        let c_value = c_value.clone();
-        let t_value = t_value.clone();
         let preview_raw = preview_raw.clone();
         let preview_out = preview_out.clone();
         Rc::new(move |style: &miaotype_core::StyleConfig| {
-            c_value.set_text(conciseness_label(style.conciseness));
-            t_value.set_text(tone_label(style.tone));
             let c_idx = conciseness_to_scale(style.conciseness) as usize;
             let t_idx = tone_to_scale(style.tone) as usize;
             for (i, lbl) in c_tick_labels.iter().enumerate() {
@@ -1477,17 +1414,13 @@ fn build_shortcuts_page(
     let dict_key = Label::new(Some("右 Alt"));
     dict_key.add_css_class("miao-keycap");
     dict_key.set_halign(Align::Start);
-    let dict_sub = Label::new(Some("语音即文本，直出到光标处"));
-    dict_sub.add_css_class("miao-muted");
-    dict_sub.set_halign(Align::Start);
-    dict_sub.set_wrap(true);
     dict_card.append(&dict_top);
     dict_card.append(&dict_key);
-    dict_card.append(&dict_sub);
 
     let cmd_card = GtkBox::new(Orientation::Vertical, 8);
     cmd_card.add_css_class("miao-card");
     cmd_card.add_css_class("miao-card-command");
+    cmd_card.set_tooltip_text(Some("划选后说“翻译 / 改写 / 解释”"));
     let cmd_top = GtkBox::new(Orientation::Horizontal, 8);
     let cmd_title = Label::new(Some("划词语音指令"));
     cmd_title.add_css_class("miao-card-title");
@@ -1509,13 +1442,8 @@ fn build_shortcuts_page(
     cmd_key_row.append(&cmd_key_alt);
     cmd_key_row.append(&cmd_key_plus);
     cmd_key_row.append(&cmd_key_space);
-    let cmd_sub = Label::new(Some("划选后说“翻译 / 改写 / 解释”"));
-    cmd_sub.add_css_class("miao-muted");
-    cmd_sub.set_halign(Align::Start);
-    cmd_sub.set_wrap(true);
     cmd_card.append(&cmd_top);
     cmd_card.append(&cmd_key_row);
-    cmd_card.append(&cmd_sub);
 
     modes.append(&dict_card);
     modes.append(&cmd_card);
@@ -1531,14 +1459,10 @@ fn build_shortcuts_page(
 
     let (qp_row, qp_switch) = switch_row("自动粘贴到输入框", None);
     let (expand_row, expand_switch) = switch_row("待取时自动展开草稿条", None);
-    let (clip_row, clip_switch) = switch_row(
-        "直出后 10 秒复制改词提示记词",
-        Some("不监控键盘，仅比对主动复制的修正句"),
-    );
-    let (autostart_row, autostart_switch) = switch_row(
-        "开机自动启动",
-        Some("登录桌面后自动常驻，并同步启动本地整理模型"),
-    );
+    let (clip_row, clip_switch) = switch_row("复制改词提示记词", None);
+    clip_row.set_tooltip_text(Some("直出后 10 秒内，不监控键盘，仅比对主动复制的修正句"));
+    let (autostart_row, autostart_switch) = switch_row("开机自动启动", None);
+    autostart_row.set_tooltip_text(Some("登录桌面后自动常驻，并同步启动本地整理模型"));
     let autostart_err = Label::new(None);
     autostart_err.add_css_class("miao-error-text");
     autostart_err.set_halign(Align::Start);
@@ -1557,19 +1481,15 @@ fn build_shortcuts_page(
     // Bottom offline quick-ask card
     let ask_card = GtkBox::new(Orientation::Horizontal, 12);
     ask_card.add_css_class("miao-card");
-    let ask_left = GtkBox::new(Orientation::Horizontal, 8);
-    ask_left.set_hexpand(true);
-    ask_left.set_valign(Align::Center);
     let ask_title = Label::new(Some("本地离线快问"));
     ask_title.add_css_class("miao-card-title");
-    let ask_badge = Label::new(Some("可选"));
-    ask_badge.add_css_class("miao-badge-muted");
-    ask_left.append(&ask_title);
-    ask_left.append(&ask_badge);
+    ask_title.set_hexpand(true);
+    ask_title.set_halign(Align::Start);
+    ask_title.set_valign(Align::Center);
     let ask_switch = Switch::new();
     ask_switch.add_css_class("miao-switch");
     ask_switch.set_valign(Align::Center);
-    ask_card.append(&ask_left);
+    ask_card.append(&ask_title);
     ask_card.append(&ask_switch);
     page.append(&ask_card);
 
@@ -1899,12 +1819,12 @@ fn build_glossary_page(
     let add_row = GtkBox::new(Orientation::Horizontal, 8);
     let to_entry = Entry::new();
     to_entry.add_css_class("miao-entry");
-    to_entry.set_placeholder_text(Some("正确词，如 Qwen3"));
+    to_entry.set_placeholder_text(Some("正确词"));
     to_entry.set_hexpand(true);
 
     let from_entry = Entry::new();
     from_entry.add_css_class("miao-entry");
-    from_entry.set_placeholder_text(Some("听错词（可选），如 昆山"));
+    from_entry.set_placeholder_text(Some("听错词（可选）"));
     from_entry.set_hexpand(true);
 
     let add_btn = Button::with_label("+ 添加");
@@ -1975,20 +1895,12 @@ fn build_glossary_page(
     table_card.append(&list_scroll);
     page.append(&table_card);
 
-    // Footer: subtle hint (left) + match ratio (right).
-    let footer_row = GtkBox::new(Orientation::Horizontal, 12);
-    let footer_hint = Label::new(Some(
-        "草稿条内改词或直出后 10 秒复制也可一键记词 · 改完自动保存并热生效",
-    ));
-    footer_hint.add_css_class("miao-subtle");
-    footer_hint.set_hexpand(true);
-    footer_hint.set_halign(Align::Start);
-
-    let footer_count = Label::new(Some("显示 0 / 0 项"));
+    // Footer: compact match ratio aligned right.
+    let footer_row = GtkBox::new(Orientation::Horizontal, 0);
+    let footer_count = Label::new(Some("0 / 0"));
     footer_count.add_css_class("miao-subtle");
+    footer_count.set_hexpand(true);
     footer_count.set_halign(Align::End);
-
-    footer_row.append(&footer_hint);
     footer_row.append(&footer_count);
     page.append(&footer_row);
 
@@ -2017,7 +1929,7 @@ fn build_glossary_page(
             let rows = build_glossary_rows(&cfg, filter, query.as_str());
             let shown = rows.len();
 
-            footer_count.set_text(&format!("显示 {shown} / {total} 项"));
+            footer_count.set_text(&format!("{shown} / {total}"));
 
             while let Some(child) = rows_box.first_child() {
                 rows_box.remove(&child);
@@ -2309,7 +2221,7 @@ fn build_models_page(
     let catalog_card = GtkBox::new(Orientation::Vertical, 10);
     catalog_card.add_css_class("miao-card");
     let catalog_head = GtkBox::new(Orientation::Horizontal, 8);
-    let catalog_title = Label::new(Some("内置模型库（按需下载）"));
+    let catalog_title = Label::new(Some("模型库"));
     catalog_title.add_css_class("miao-card-title");
     catalog_title.set_hexpand(true);
     catalog_title.set_halign(Align::Start);
@@ -2353,10 +2265,17 @@ fn build_models_page(
                 size_badge.set_valign(Align::Center);
                 title_line.append(&name_lbl);
                 title_line.append(&size_badge);
-                let desc_lbl = Label::new(Some(spec.description));
+                let short_desc = match spec.id {
+                    "qwen3-asr-0.6b-int8" => "语音识别",
+                    "qwen3-4b-instruct-2507-q4_k_m" => "本地整理 · 推荐",
+                    "qwen3-1.7b-q4_k_m" => "本地整理 · 轻量",
+                    _ => spec.description,
+                };
+                let desc_lbl = Label::new(Some(short_desc));
                 desc_lbl.add_css_class("miao-subtle");
                 desc_lbl.set_halign(Align::Start);
-                desc_lbl.set_wrap(true);
+                desc_lbl.set_tooltip_text(Some(spec.description));
+                row_box.set_tooltip_text(Some(spec.description));
                 info_col.append(&title_line);
                 info_col.append(&desc_lbl);
 
@@ -2506,15 +2425,11 @@ fn build_models_page(
     page.append(&error_label);
 
     // Footer
-    let footer = GtkBox::new(Orientation::Horizontal, 10);
-    let hint = Label::new(Some("改完自动保存并即时热生效"));
-    hint.add_css_class("miao-subtle");
-    hint.set_hexpand(true);
-    hint.set_halign(Align::Start);
-    hint.set_valign(Align::Center);
+    let footer = GtkBox::new(Orientation::Horizontal, 0);
     let diag_btn = Button::with_label("诊断自检");
     diag_btn.add_css_class("miao-btn-secondary");
-    footer.append(&hint);
+    diag_btn.set_hexpand(true);
+    diag_btn.set_halign(Align::End);
     footer.append(&diag_btn);
     page.append(&footer);
 
