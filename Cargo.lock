@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "miaotype-app"
-version = "0.2.0"
+version = "0.1.2"
 dependencies = [
  "gtk4",
  "gtk4-layer-shell",
@@ -1040,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "miaotype-asr"
-version = "0.2.0"
+version = "0.1.2"
 dependencies = [
  "libloading",
  "serde",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "miaotype-audio"
-version = "0.2.0"
+version = "0.1.2"
 dependencies = [
  "serde",
  "thiserror",
@@ -1057,7 +1057,7 @@ dependencies = [
 
 [[package]]
 name = "miaotype-cli"
-version = "0.2.0"
+version = "0.1.2"
 dependencies = [
  "miaotype-asr",
  "miaotype-audio",
@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "miaotype-core"
-version = "0.2.0"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1082,7 +1082,7 @@ dependencies = [
 
 [[package]]
 name = "miaotype-delivery"
-version = "0.2.0"
+version = "0.1.2"
 dependencies = [
  "miaotype-core",
  "serde",
@@ -1092,7 +1092,7 @@ dependencies = [
 
 [[package]]
 name = "miaotype-eval"
-version = "0.2.0"
+version = "0.1.2"
 dependencies = [
  "miaotype-asr",
  "miaotype-core",
@@ -1102,7 +1102,7 @@ dependencies = [
 
 [[package]]
 name = "miaotype-ipc"
-version = "0.2.0"
+version = "0.1.2"
 dependencies = [
  "miaotype-core",
  "serde",

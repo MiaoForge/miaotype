@@ -1,6 +1,6 @@
-# MiaoType v0.2.0
+# MiaoType v0.1.2
 
-**v0.2.0** 补齐了面向日常桌面使用的核心系统集成能力：**原生系统托盘、Waybar 状态流、草稿条追说修改、麦克风设备选择与热插拔兜底、真实 `systemd-logind` 锁屏清理监听，以及可选 MPRIS 自动暂停与 XDG GlobalShortcuts Portal 适配**。同时补齐仓库标准双许可证（`MIT OR Apache-2.0`）。
+**v0.1.2** 补齐了面向日常桌面使用的核心系统集成能力：**原生系统托盘、Waybar 状态流、草稿条追说修改、麦克风设备选择与热插拔兜底、真实 `systemd-logind` 锁屏清理监听，以及可选 MPRIS 自动暂停与 XDG GlobalShortcuts Portal 适配**。同时补齐仓库标准双许可证（`MIT OR Apache-2.0`）。
 
 ## 本次新增亮点
 
@@ -23,10 +23,10 @@
 
 | 文件 | 适用环境 | 说明 |
 | --- | --- | --- |
-| `miaotype_0.2.0_amd64.deb` | Debian / Ubuntu 等 | 原生 `.deb` 包，含 `/usr/bin/miaotype{,d}`、桌面入口、图标、`systemd --user` 单元与许可证 |
-| `miaotype-0.2.0-1.x86_64.rpm` | Fedora / openSUSE / RHEL 系 | 原生 `.rpm` 包 |
-| `miaotype-0.2.0-1-x86_64.pkg.tar.zst` | Arch Linux / CachyOS / Manjaro | 原生 pacman 安装包 |
-| `MiaoType-0.2.0-x86_64.AppImage` | 通用 Linux Wayland 便携包 | 双击自动拉起后台进程并打开「喵言设置」 |
+| `miaotype_0.1.2_amd64.deb` | Debian / Ubuntu 等 | 原生 `.deb` 包，含 `/usr/bin/miaotype{,d}`、桌面入口、图标、`systemd --user` 单元与许可证 |
+| `miaotype-0.1.2-1.x86_64.rpm` | Fedora / openSUSE / RHEL 系 | 原生 `.rpm` 包 |
+| `miaotype-0.1.2-1-x86_64.pkg.tar.zst` | Arch Linux / CachyOS / Manjaro | 原生 pacman 安装包 |
+| `MiaoType-0.1.2-x86_64.AppImage` | 通用 Linux Wayland 便携包 | 双击自动拉起后台进程并打开「喵言设置」 |
 | `miaotype-linux-x86_64.tar.gz` | 手动安装与应用内更新 | 严格普通文件结构，支持 **通用 → 版本与更新** SHA-256 校验原子升级 |
 | `SHA256SUMS` / `miaotype-linux-x86_64.tar.gz.sha256` | 校验文件 | 覆盖全部发布产物的 SHA-256 摘要 |
 
