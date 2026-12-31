@@ -20,6 +20,7 @@ pub(crate) const DELAYED_PASTE_FOCUS_MS: u64 = 90;
 
 /// Explicit permissions and block reasons for an expanded draft bar (replaces overloading
 /// `delivery_attempts` to infer UI button availability).
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DraftCapabilities {
     pub can_copy: bool,
@@ -44,6 +45,7 @@ impl Default for DraftCapabilities {
 }
 
 /// Typed view state pushed from [`crate::DaemonRuntime`] to the UI layer.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind")]
 pub enum UiSnapshot {
@@ -172,6 +174,7 @@ impl UiSink for NoopUiSink {
 }
 
 /// User actions sent from the UI back into [`crate::DaemonRuntime`].
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UiCommand {
     StopRecording,

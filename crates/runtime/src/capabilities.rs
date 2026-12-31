@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::platform::LockScreenState;
 
 /// Four-state desktop capability status.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityStatus {
@@ -154,6 +155,7 @@ impl Default for PlatformCapabilityInput {
 }
 
 /// One capability row with explicit status, verification flag, reason, and recovery hint.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityEntry {
     pub id: String,
@@ -166,6 +168,7 @@ pub struct CapabilityEntry {
 }
 
 /// Complete privacy-safe platform capability report.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlatformCapabilityReport {
     pub platform: String,

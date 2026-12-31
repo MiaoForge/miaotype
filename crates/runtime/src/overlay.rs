@@ -2,6 +2,7 @@
 use crate::{UiCommand, UiSnapshot};
 use serde::{Deserialize, Serialize};
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Clone, Serialize, Deserialize)]
 pub struct OverlayFrame {
     pub seq: u64,

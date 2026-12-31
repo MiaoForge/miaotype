@@ -44,6 +44,7 @@ impl fmt::Debug for RedactedSecret {
 }
 
 /// Controls how aggressively Layer 2 trims fillers and redundancy.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Conciseness {
@@ -57,6 +58,7 @@ pub enum Conciseness {
 }
 
 /// Controls the register/voice of Layer 2 output.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Tone {

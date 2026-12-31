@@ -13,3 +13,8 @@ miaotype-core = { path = "../core" }
 miaotype-delivery = { path = "../delivery" }
 miaotype-ipc = { path = "../ipc" }
 serde.workspace = true
+
+ts-rs = { version = "12", optional = true }
+
+[features]
+bindings = ["dep:ts-rs"]

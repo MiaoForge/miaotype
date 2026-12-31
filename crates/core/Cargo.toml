@@ -12,3 +12,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 ureq.workspace = true
+
+ts-rs = { version = "12", optional = true }
+
+[features]
+bindings = ["dep:ts-rs"]
