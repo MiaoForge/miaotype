@@ -1,0 +1,912 @@
+//! Capability-aware Wayland delivery backend, window classification, clipboard
+//! safety checks, and single-shot paste without retries or `PRIMARY` pollution.
+
+use std::fmt;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use miaotype_core::{
+    ClipboardState, DeliveryOutcome, DeliveryPlan, NotSentReason, TargetTrust, UnknownReason,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+const DEFAULT_RESTORE_DELAY_MS: u64 = 150;
+
+/// Coarse classification of the focused window (contains no window title).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowClass {
+    Regular,
+    Terminal,
+    Unknown,
+}
+
+/// Privacy-safe reference to a desktop window.
+///
+/// Stores only a non-reversible hash of the compositor address/handle and the
+/// coarse [`WindowClass`]. Window titles are intentionally never stored or logged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowRef {
+    pub handle_hash: u64,
+    pub class: WindowClass,
+}
+
+/// Runtime capability snapshot for desktop delivery (used by `doctor` and delivery guards).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryCapabilities {
+    pub wayland_display: bool,
+    pub hyprctl_available: bool,
+    pub wl_copy_available: bool,
+    pub wl_paste_available: bool,
+    pub wtype_available: bool,
+    pub layer_shell_available: bool,
+    pub quick_paste_ready: bool,
+}
+
+/// Delivery errors (never contain clipboard contents or window titles).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DeliveryError {
+    #[error("clipboard tool unavailable: {tool}")]
+    ToolUnavailable { tool: &'static str },
+    #[error("failed to write clipboard: {reason}")]
+    ClipboardWriteFailed { reason: String },
+    #[error("failed to read clipboard: {reason}")]
+    ClipboardReadFailed { reason: String },
+}
+
+/// Abstract desktop delivery backend.
+pub trait DeliveryBackend: Send + Sync {
+    fn probe_capabilities(&self) -> DeliveryCapabilities;
+    fn capture_window_ref(&self) -> Option<WindowRef>;
+    fn evaluate_preconditions(
+        &self,
+        quick_paste_enabled: bool,
+        start_window: Option<&WindowRef>,
+    ) -> DeliveryPlan;
+    fn copy_to_clipboard(&self, text: &str) -> Result<(), DeliveryError>;
+    fn attempt_single_paste(&self, text: &str) -> DeliveryOutcome;
+}
+
+/// Internal seam allowing deterministic offline testing of Wayland clipboard/paste logic.
+trait WaylandOps: Send + Sync {
+    fn list_clipboard_types(&self) -> Result<String, DeliveryError>;
+    fn read_plain_clipboard(&self) -> Result<Option<String>, DeliveryError>;
+    fn write_clipboard(&self, text: &str) -> Result<(), DeliveryError>;
+    fn clear_clipboard(&self) -> Result<(), DeliveryError>;
+    fn trigger_ctrl_v(&self) -> Result<(), PasteTriggerError>;
+    fn active_window_json(&self) -> Option<String>;
+    fn capabilities(&self) -> DeliveryCapabilities;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasteTriggerError {
+    Unavailable,
+    SpawnFailed,
+    FailedAfterSpawn,
+}
+
+/// Evaluate target trust from start window vs current window (never exposing titles).
+pub fn evaluate_target_trust(
+    start_window: Option<&WindowRef>,
+    current_window: Option<&WindowRef>,
+) -> TargetTrust {
+    let Some(current) = current_window else {
+        return TargetTrust::Uncertain;
+    };
+    if current.class == WindowClass::Terminal {
+        return TargetTrust::Terminal;
+    }
+    let Some(start) = start_window else {
+        return TargetTrust::Uncertain;
+    };
+    if current.handle_hash != start.handle_hash {
+        return TargetTrust::FocusChanged;
+    }
+    if current.class == WindowClass::Regular {
+        TargetTrust::TrustedRegular
+    } else {
+        TargetTrust::Uncertain
+    }
+}
+
+/// Parse `hyprctl activewindow -j` output into a title-free [`WindowRef`].
+pub fn parse_hyprctl_active_window(json_str: &str) -> Option<WindowRef> {
+    let trimmed = json_str.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct HyprWindow {
+        #[serde(default)]
+        address: String,
+        #[serde(default)]
+        class: String,
+        #[serde(rename = "initialClass", default)]
+        initial_class: String,
+        // Intentionally do NOT deserialize or retain `title` / `initialTitle`.
+    }
+    let parsed: HyprWindow = serde_json::from_str(trimmed).ok()?;
+    if parsed.address.trim().is_empty() {
+        return None;
+    }
+    let handle_hash = fnv1a_64(parsed.address.trim().as_bytes());
+    let class = classify_window_class(&parsed.class, &parsed.initial_class);
+    Some(WindowRef { handle_hash, class })
+}
+
+/// Classify a window as a known terminal or regular app from compositor class fields.
+pub fn classify_window_class(class: &str, initial_class: &str) -> WindowClass {
+    let primary = class.trim().to_ascii_lowercase();
+    let fallback = initial_class.trim().to_ascii_lowercase();
+    if primary.is_empty() && fallback.is_empty() {
+        return WindowClass::Unknown;
+    }
+    if is_known_terminal_class(&primary) || is_known_terminal_class(&fallback) {
+        WindowClass::Terminal
+    } else {
+        WindowClass::Regular
+    }
+}
+
+fn is_known_terminal_class(app_class: &str) -> bool {
+    const TERMINALS: &[&str] = &[
+        "kitty",
+        "alacritty",
+        "foot",
+        "footclient",
+        "wezterm",
+        "org.wezfurlong.wezterm",
+        "ghostty",
+        "com.mitchellh.ghostty",
+        "konsole",
+        "gnome-terminal",
+        "gnome-terminal-server",
+        "org.gnome.terminal",
+        "xfce4-terminal",
+        "xterm",
+        "urxvt",
+        "rxvt",
+        "st",
+        "st-256color",
+        "rio",
+        "contour",
+        "tilix",
+        "terminator",
+        "warp",
+        "dev.warp.warp",
+    ];
+    TERMINALS.contains(&app_class)
+}
+
+/// Classify `wl-paste --list-types` output conservatively.
+pub fn classify_clipboard_mime_types(output: &str) -> ClipboardState {
+    let types: Vec<&str> = output
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if types.is_empty() {
+        return ClipboardState::SafePlainText;
+    }
+
+    let mut saw_plain = false;
+    for mime in types {
+        let lower = mime.to_ascii_lowercase();
+        if lower.starts_with("image/")
+            || lower.starts_with("audio/")
+            || lower.starts_with("video/")
+            || lower.starts_with("application/")
+            || matches!(
+                lower.as_str(),
+                "text/html"
+                    | "text/uri-list"
+                    | "text/rtf"
+                    | "x-special/gnome-copied-files"
+                    | "text/x-moz-url"
+                    | "chromium/x-web-custom-data"
+                    | "text/richtext"
+            )
+        {
+            return ClipboardState::NonText;
+        }
+        if matches!(
+            lower.as_str(),
+            "text/plain" | "text/plain;charset=utf-8" | "utf8_string" | "string" | "text"
+        ) || lower.starts_with("text/plain;")
+        {
+            saw_plain = true;
+        } else {
+            return ClipboardState::Uncertain;
+        }
+    }
+
+    if saw_plain {
+        ClipboardState::SafePlainText
+    } else {
+        ClipboardState::Uncertain
+    }
+}
+
+fn is_wl_paste_empty_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("nothing is copied") || lower.contains("no selection")
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3u64);
+    }
+    hash
+}
+
+/// Execute single-shot paste with plain-text clipboard protection and best-effort restore.
+fn execute_single_paste<O: WaylandOps>(
+    ops: &O,
+    text: &str,
+    restore_delay: Duration,
+) -> DeliveryOutcome {
+    let types = match ops.list_clipboard_types() {
+        Ok(t) => t,
+        Err(_) => return DeliveryOutcome::NotSent(NotSentReason::ClipboardUncertain),
+    };
+    match classify_clipboard_mime_types(&types) {
+        ClipboardState::NonText => {
+            return DeliveryOutcome::NotSent(NotSentReason::NonTextClipboard);
+        }
+        ClipboardState::Uncertain => {
+            return DeliveryOutcome::NotSent(NotSentReason::ClipboardUncertain);
+        }
+        ClipboardState::SafePlainText => {}
+    }
+
+    let previous_plain = if types.trim().is_empty() {
+        None
+    } else {
+        match ops.read_plain_clipboard() {
+            Ok(prev) => prev,
+            Err(_) => return DeliveryOutcome::NotSent(NotSentReason::ClipboardUncertain),
+        }
+    };
+
+    if ops.write_clipboard(text).is_err() {
+        return DeliveryOutcome::NotSent(NotSentReason::ClipboardUncertain);
+    }
+
+    let trigger_res = ops.trigger_ctrl_v();
+    match trigger_res {
+        Ok(()) => {
+            if !restore_delay.is_zero() {
+                thread::sleep(restore_delay);
+            }
+            restore_if_unchanged(ops, text, previous_plain.as_deref());
+            // A simulated keystroke can never confirm target insertion.
+            DeliveryOutcome::Dispatched
+        }
+        Err(PasteTriggerError::Unavailable | PasteTriggerError::SpawnFailed) => {
+            restore_if_unchanged(ops, text, previous_plain.as_deref());
+            DeliveryOutcome::NotSent(NotSentReason::UncertainTarget)
+        }
+        Err(PasteTriggerError::FailedAfterSpawn) => {
+            // Uncertain whether Ctrl+V was emitted; do NOT retry or silently switch backend.
+            DeliveryOutcome::Unknown(UnknownReason::BackendError)
+        }
+    }
+}
+
+/// Restore previous plain-text clipboard ONLY when the clipboard still equals `written_text`.
+/// Never overwrites newer content copied by the user while processing/pasting.
+fn restore_if_unchanged<O: WaylandOps>(ops: &O, written_text: &str, previous: Option<&str>) {
+    let Ok(Some(current)) = ops.read_plain_clipboard() else {
+        return;
+    };
+    if current != written_text {
+        return;
+    }
+    match previous {
+        Some(prev) => {
+            let _ = ops.write_clipboard(prev);
+        }
+        None => {
+            let _ = ops.clear_clipboard();
+        }
+    }
+}
+
+/// Live Linux Wayland + Hyprland delivery backend using `hyprctl`, `wl-copy`, `wl-paste`, and optional `wtype`.
+pub struct WaylandDeliveryBackend {
+    restore_delay: Duration,
+}
+
+impl Default for WaylandDeliveryBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WaylandDeliveryBackend {
+    pub fn new() -> Self {
+        Self {
+            restore_delay: Duration::from_millis(DEFAULT_RESTORE_DELAY_MS),
+        }
+    }
+
+    pub fn with_restore_delay(restore_delay: Duration) -> Self {
+        Self { restore_delay }
+    }
+}
+
+impl WaylandOps for WaylandDeliveryBackend {
+    fn list_clipboard_types(&self) -> Result<String, DeliveryError> {
+        if !command_in_path("wl-paste") {
+            return Err(DeliveryError::ToolUnavailable { tool: "wl-paste" });
+        }
+        // Strictly omit `--primary` so PRIMARY selection is never touched.
+        let out = Command::new("wl-paste")
+            .arg("--list-types")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| DeliveryError::ClipboardReadFailed {
+                reason: e.to_string(),
+            })?;
+        // wl-paste exits non-zero with "Nothing is copied" on stderr when empty.
+        // Any other error (e.g. broken Wayland connection) MUST stay Uncertain.
+        if !out.status.success() {
+            let stderr_text = String::from_utf8_lossy(&out.stderr);
+            if is_wl_paste_empty_stderr(&stderr_text) {
+                return Ok(String::new());
+            }
+            return Err(DeliveryError::ClipboardReadFailed {
+                reason: format!("wl-paste exited with status {}", out.status),
+            });
+        }
+        String::from_utf8(out.stdout).map_err(|_| DeliveryError::ClipboardReadFailed {
+            reason: "wl-paste --list-types returned non-UTF-8 output".to_owned(),
+        })
+    }
+
+    fn read_plain_clipboard(&self) -> Result<Option<String>, DeliveryError> {
+        if !command_in_path("wl-paste") {
+            return Err(DeliveryError::ToolUnavailable { tool: "wl-paste" });
+        }
+        // Strictly omit `--primary`.
+        let out = Command::new("wl-paste")
+            .args(["--no-newline", "--type", "text/plain"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|e| DeliveryError::ClipboardReadFailed {
+                reason: e.to_string(),
+            })?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let text =
+            String::from_utf8(out.stdout).map_err(|_| DeliveryError::ClipboardReadFailed {
+                reason: "clipboard text is not valid UTF-8".to_owned(),
+            })?;
+        Ok(Some(text))
+    }
+
+    fn write_clipboard(&self, text: &str) -> Result<(), DeliveryError> {
+        if !command_in_path("wl-copy") {
+            return Err(DeliveryError::ToolUnavailable { tool: "wl-copy" });
+        }
+        // Strictly omit `--primary`.
+        let mut child = Command::new("wl-copy")
+            .args(["--type", "text/plain;charset=utf-8"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| DeliveryError::ClipboardWriteFailed {
+                reason: e.to_string(),
+            })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| DeliveryError::ClipboardWriteFailed {
+                    reason: e.to_string(),
+                })?;
+        }
+        let status = child
+            .wait()
+            .map_err(|e| DeliveryError::ClipboardWriteFailed {
+                reason: e.to_string(),
+            })?;
+        if !status.success() {
+            return Err(DeliveryError::ClipboardWriteFailed {
+                reason: format!("wl-copy exited with status {status}"),
+            });
+        }
+        Ok(())
+    }
+
+    fn clear_clipboard(&self) -> Result<(), DeliveryError> {
+        if !command_in_path("wl-copy") {
+            return Err(DeliveryError::ToolUnavailable { tool: "wl-copy" });
+        }
+        let status = Command::new("wl-copy")
+            .arg("--clear")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| DeliveryError::ClipboardWriteFailed {
+                reason: e.to_string(),
+            })?;
+        if !status.success() {
+            return Err(DeliveryError::ClipboardWriteFailed {
+                reason: format!("wl-copy --clear exited with status {status}"),
+            });
+        }
+        Ok(())
+    }
+
+    fn trigger_ctrl_v(&self) -> Result<(), PasteTriggerError> {
+        if !command_in_path("wtype") {
+            return Err(PasteTriggerError::Unavailable);
+        }
+        // Send ONLY Ctrl+V; never emit Return / Enter.
+        let mut child = Command::new("wtype")
+            .args(["-M", "ctrl", "-k", "v", "-m", "ctrl"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| PasteTriggerError::SpawnFailed)?;
+        let status = child
+            .wait()
+            .map_err(|_| PasteTriggerError::FailedAfterSpawn)?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(PasteTriggerError::FailedAfterSpawn)
+        }
+    }
+
+    fn active_window_json(&self) -> Option<String> {
+        if !command_in_path("hyprctl") {
+            return None;
+        }
+        let out = Command::new("hyprctl")
+            .args(["activewindow", "-j"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8(out.stdout).ok()
+    }
+
+    fn capabilities(&self) -> DeliveryCapabilities {
+        let wayland_display = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let hyprctl_available = command_in_path("hyprctl");
+        let wl_copy_available = command_in_path("wl-copy");
+        let wl_paste_available = command_in_path("wl-paste");
+        let wtype_available = command_in_path("wtype");
+        let layer_shell_available = detect_gtk4_layer_shell();
+        let quick_paste_ready = wayland_display
+            && hyprctl_available
+            && wl_copy_available
+            && wl_paste_available
+            && wtype_available;
+
+        DeliveryCapabilities {
+            wayland_display,
+            hyprctl_available,
+            wl_copy_available,
+            wl_paste_available,
+            wtype_available,
+            layer_shell_available,
+            quick_paste_ready,
+        }
+    }
+}
+
+impl DeliveryBackend for WaylandDeliveryBackend {
+    fn probe_capabilities(&self) -> DeliveryCapabilities {
+        self.capabilities()
+    }
+
+    fn capture_window_ref(&self) -> Option<WindowRef> {
+        let json = self.active_window_json()?;
+        parse_hyprctl_active_window(&json)
+    }
+
+    fn evaluate_preconditions(
+        &self,
+        quick_paste_enabled: bool,
+        start_window: Option<&WindowRef>,
+    ) -> DeliveryPlan {
+        let current = self.capture_window_ref();
+        let target_trust = evaluate_target_trust(start_window, current.as_ref());
+        let clipboard_state = match self.list_clipboard_types() {
+            Ok(types) => classify_clipboard_mime_types(&types),
+            Err(_) => ClipboardState::Uncertain,
+        };
+        DeliveryPlan {
+            quick_paste_enabled,
+            target_trust,
+            clipboard_state,
+            sensitive: false,
+        }
+    }
+
+    fn copy_to_clipboard(&self, text: &str) -> Result<(), DeliveryError> {
+        self.write_clipboard(text)
+    }
+
+    fn attempt_single_paste(&self, text: &str) -> DeliveryOutcome {
+        execute_single_paste(self, text, self.restore_delay)
+    }
+}
+
+fn command_in_path(name: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| {
+        let candidate = dir.join(name);
+        candidate.is_file() && is_executable(&candidate)
+    })
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(_path: &Path) -> bool {
+    true
+}
+
+fn detect_gtk4_layer_shell() -> bool {
+    const LIB_DIRS: &[&str] = &[
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/local/lib",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+    ];
+    for dir in LIB_DIRS {
+        let p = Path::new(dir);
+        if p.join("libgtk4-layer-shell.so.0").exists() || p.join("libgtk4-layer-shell.so").exists()
+        {
+            return true;
+        }
+    }
+    if let Ok(out) = Command::new("pkg-config")
+        .args(["--exists", "gtk4-layer-shell-0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        return out.success();
+    }
+    false
+}
+
+/// Offline fake delivery backend for deterministic state/delivery tests.
+#[derive(Clone)]
+pub struct FakeDeliveryBackend {
+    inner: Arc<Mutex<FakeDeliveryState>>,
+}
+
+struct FakeDeliveryState {
+    capabilities: DeliveryCapabilities,
+    active_window_json: Option<String>,
+    mime_types: Result<String, DeliveryError>,
+    clipboard_text: Option<String>,
+    /// Optional newer text injected right after `trigger_ctrl_v` to simulate
+    /// a user copying new text during processing/paste.
+    concurrent_user_copy: Option<String>,
+    paste_trigger_result: Result<(), PasteTriggerError>,
+    primary_touched: bool,
+    paste_count: usize,
+    written_history: Vec<String>,
+}
+
+impl fmt::Debug for FakeDeliveryBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Ok(st) = self.inner.lock() {
+            f.debug_struct("FakeDeliveryBackend")
+                .field("paste_count", &st.paste_count)
+                .field("primary_touched", &st.primary_touched)
+                .field("written_count", &st.written_history.len())
+                .finish()
+        } else {
+            f.write_str("FakeDeliveryBackend(<locked>)")
+        }
+    }
+}
+
+impl Default for FakeDeliveryBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FakeDeliveryBackend {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(FakeDeliveryState {
+                capabilities: DeliveryCapabilities {
+                    wayland_display: true,
+                    hyprctl_available: true,
+                    wl_copy_available: true,
+                    wl_paste_available: true,
+                    wtype_available: true,
+                    layer_shell_available: false,
+                    quick_paste_ready: true,
+                },
+                active_window_json: Some(
+                    r#"{"address":"0x1234","class":"code","title":"PRIVATE_TITLE"}"#.to_owned(),
+                ),
+                mime_types: Ok("text/plain;charset=utf-8\n".to_owned()),
+                clipboard_text: Some("original-clipboard".to_owned()),
+                concurrent_user_copy: None,
+                paste_trigger_result: Ok(()),
+                primary_touched: false,
+                paste_count: 0,
+                written_history: Vec::new(),
+            })),
+        }
+    }
+
+    pub fn set_active_window_json(&self, json: Option<String>) {
+        self.inner.lock().unwrap().active_window_json = json;
+    }
+
+    pub fn set_mime_types(&self, mime_types: Result<String, DeliveryError>) {
+        self.inner.lock().unwrap().mime_types = mime_types;
+    }
+
+    pub fn set_clipboard_text(&self, text: Option<String>) {
+        self.inner.lock().unwrap().clipboard_text = text;
+    }
+
+    pub fn set_concurrent_user_copy(&self, text: Option<String>) {
+        self.inner.lock().unwrap().concurrent_user_copy = text;
+    }
+
+    pub fn set_wtype_available(&self, available: bool) {
+        let mut st = self.inner.lock().unwrap();
+        st.capabilities.wtype_available = available;
+        st.capabilities.quick_paste_ready = available;
+        st.paste_trigger_result = if available {
+            Ok(())
+        } else {
+            Err(PasteTriggerError::Unavailable)
+        };
+    }
+
+    pub fn set_paste_failed_after_spawn(&self) {
+        self.inner.lock().unwrap().paste_trigger_result = Err(PasteTriggerError::FailedAfterSpawn);
+    }
+
+    pub fn clipboard_text(&self) -> Option<String> {
+        self.inner.lock().unwrap().clipboard_text.clone()
+    }
+
+    pub fn paste_count(&self) -> usize {
+        self.inner.lock().unwrap().paste_count
+    }
+
+    pub fn primary_touched(&self) -> bool {
+        self.inner.lock().unwrap().primary_touched
+    }
+}
+
+impl WaylandOps for FakeDeliveryBackend {
+    fn list_clipboard_types(&self) -> Result<String, DeliveryError> {
+        self.inner.lock().unwrap().mime_types.clone()
+    }
+
+    fn read_plain_clipboard(&self) -> Result<Option<String>, DeliveryError> {
+        Ok(self.inner.lock().unwrap().clipboard_text.clone())
+    }
+
+    fn write_clipboard(&self, text: &str) -> Result<(), DeliveryError> {
+        let mut st = self.inner.lock().unwrap();
+        st.clipboard_text = Some(text.to_owned());
+        st.written_history.push(text.to_owned());
+        Ok(())
+    }
+
+    fn clear_clipboard(&self) -> Result<(), DeliveryError> {
+        self.inner.lock().unwrap().clipboard_text = None;
+        Ok(())
+    }
+
+    fn trigger_ctrl_v(&self) -> Result<(), PasteTriggerError> {
+        let mut st = self.inner.lock().unwrap();
+        st.paste_count += 1;
+        if let Some(newer) = st.concurrent_user_copy.take() {
+            st.clipboard_text = Some(newer);
+        }
+        st.paste_trigger_result
+    }
+
+    fn active_window_json(&self) -> Option<String> {
+        self.inner.lock().unwrap().active_window_json.clone()
+    }
+
+    fn capabilities(&self) -> DeliveryCapabilities {
+        self.inner.lock().unwrap().capabilities.clone()
+    }
+}
+
+impl DeliveryBackend for FakeDeliveryBackend {
+    fn probe_capabilities(&self) -> DeliveryCapabilities {
+        self.capabilities()
+    }
+
+    fn capture_window_ref(&self) -> Option<WindowRef> {
+        let json = self.active_window_json()?;
+        parse_hyprctl_active_window(&json)
+    }
+
+    fn evaluate_preconditions(
+        &self,
+        quick_paste_enabled: bool,
+        start_window: Option<&WindowRef>,
+    ) -> DeliveryPlan {
+        let current = self.capture_window_ref();
+        let target_trust = evaluate_target_trust(start_window, current.as_ref());
+        let clipboard_state = match self.list_clipboard_types() {
+            Ok(types) => classify_clipboard_mime_types(&types),
+            Err(_) => ClipboardState::Uncertain,
+        };
+        DeliveryPlan {
+            quick_paste_enabled,
+            target_trust,
+            clipboard_state,
+            sensitive: false,
+        }
+    }
+
+    fn copy_to_clipboard(&self, text: &str) -> Result<(), DeliveryError> {
+        self.write_clipboard(text)
+    }
+
+    fn attempt_single_paste(&self, text: &str) -> DeliveryOutcome {
+        execute_single_paste(self, text, Duration::ZERO)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_terminals_and_never_exposes_window_titles() {
+        let json = r#"{"address":"0xabc","class":"kitty","initialClass":"kitty","title":"SECRET_WINDOW_TITLE"}"#;
+        let win = parse_hyprctl_active_window(json).expect("valid window");
+        assert_eq!(win.class, WindowClass::Terminal);
+        assert!(!format!("{win:?}").contains("SECRET_WINDOW_TITLE"));
+
+        let plan = evaluate_target_trust(Some(&win), Some(&win));
+        assert_eq!(plan, TargetTrust::Terminal);
+    }
+
+    #[test]
+    fn detects_focus_change_between_regular_windows() {
+        let start = parse_hyprctl_active_window(r#"{"address":"0x111","class":"code"}"#).unwrap();
+        let other = parse_hyprctl_active_window(r#"{"address":"0x222","class":"code"}"#).unwrap();
+        assert_eq!(
+            evaluate_target_trust(Some(&start), Some(&start)),
+            TargetTrust::TrustedRegular
+        );
+        assert_eq!(
+            evaluate_target_trust(Some(&start), Some(&other)),
+            TargetTrust::FocusChanged
+        );
+        assert_eq!(
+            evaluate_target_trust(Some(&start), None),
+            TargetTrust::Uncertain
+        );
+    }
+
+    #[test]
+    fn classifies_non_text_and_plain_clipboard_mime_types() {
+        assert_eq!(
+            classify_clipboard_mime_types("image/png\ntext/plain"),
+            ClipboardState::NonText
+        );
+        assert_eq!(
+            classify_clipboard_mime_types("text/html\ntext/plain;charset=utf-8"),
+            ClipboardState::NonText
+        );
+        assert_eq!(
+            classify_clipboard_mime_types("text/uri-list"),
+            ClipboardState::NonText
+        );
+        assert_eq!(
+            classify_clipboard_mime_types("text/plain;charset=utf-8\nUTF8_STRING"),
+            ClipboardState::SafePlainText
+        );
+        assert_eq!(
+            classify_clipboard_mime_types(""),
+            ClipboardState::SafePlainText
+        );
+        assert_eq!(
+            classify_clipboard_mime_types("x-custom/opaque"),
+            ClipboardState::Uncertain
+        );
+    }
+
+    #[test]
+    fn single_paste_restores_unchanged_plain_clipboard_and_preserves_newer_copy() {
+        let backend = FakeDeliveryBackend::new();
+        assert_eq!(
+            backend.attempt_single_paste("dictated"),
+            DeliveryOutcome::Dispatched
+        );
+        assert_eq!(backend.paste_count(), 1);
+        assert!(!backend.primary_touched());
+        assert_eq!(
+            backend.clipboard_text().as_deref(),
+            Some("original-clipboard"),
+            "unchanged clipboard should be restored"
+        );
+
+        // User copies newer text during paste -> must NOT be overwritten!
+        backend.set_clipboard_text(Some("before-paste".to_owned()));
+        backend.set_concurrent_user_copy(Some("user-newer-copy".to_owned()));
+        assert_eq!(
+            backend.attempt_single_paste("dictated-2"),
+            DeliveryOutcome::Dispatched
+        );
+        assert_eq!(
+            backend.clipboard_text().as_deref(),
+            Some("user-newer-copy"),
+            "newer copy must never be overwritten"
+        );
+    }
+
+    #[test]
+    fn non_text_clipboard_and_missing_wtype_return_not_sent() {
+        let backend = FakeDeliveryBackend::new();
+        backend.set_mime_types(Ok("image/png\n".to_owned()));
+        assert_eq!(
+            backend.attempt_single_paste("dictated"),
+            DeliveryOutcome::NotSent(NotSentReason::NonTextClipboard)
+        );
+        assert_eq!(backend.paste_count(), 0);
+
+        let backend2 = FakeDeliveryBackend::new();
+        backend2.set_wtype_available(false);
+        assert_eq!(
+            backend2.attempt_single_paste("dictated"),
+            DeliveryOutcome::NotSent(NotSentReason::UncertainTarget)
+        );
+        assert_eq!(
+            backend2.clipboard_text().as_deref(),
+            Some("original-clipboard")
+        );
+    }
+
+    #[test]
+    fn failure_after_spawn_returns_unknown_without_retry() {
+        let backend = FakeDeliveryBackend::new();
+        backend.set_paste_failed_after_spawn();
+        assert_eq!(
+            backend.attempt_single_paste("dictated"),
+            DeliveryOutcome::Unknown(UnknownReason::BackendError)
+        );
+        assert_eq!(backend.paste_count(), 1);
+    }
+}

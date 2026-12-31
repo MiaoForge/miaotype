@@ -1,0 +1,170 @@
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use miaotype_core::{BlockedReason, Notice, SessionId, SessionPhase, StatusSnapshot};
+use miaotype_ipc::{
+    EXIT_BLOCKED, EXIT_DAEMON_OFFLINE, EXIT_OK, EXIT_USAGE, IpcRequest, IpcResponse,
+};
+
+fn unique_sock_path(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "miaotype-cli-it-{label}-{}-{nanos}.sock",
+        std::process::id()
+    ))
+}
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_miaotype")
+}
+
+#[test]
+fn cli_roundtrips_all_commands_and_exit_codes_against_mock_server() {
+    let sock = unique_sock_path("all");
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).expect("bind mock unix socket");
+
+    let seen: Arc<Mutex<Vec<IpcRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen);
+
+    let expected_requests = vec![
+        IpcRequest::Start,
+        IpcRequest::Stop,
+        IpcRequest::Toggle,
+        IpcRequest::Cancel,
+        IpcRequest::Status,
+        IpcRequest::Status,
+        IpcRequest::Show,
+        IpcRequest::Paste,
+        IpcRequest::Discard,
+        IpcRequest::Start, // returns EXIT_BLOCKED
+    ];
+    let count = expected_requests.len();
+
+    let server = thread::spawn(move || {
+        for idx in 0..count {
+            let (stream, _) = listener.accept().expect("accept client");
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read request");
+            let req: IpcRequest = serde_json::from_str(line.trim()).expect("parse request");
+            seen_srv.lock().unwrap().push(req);
+
+            let resp = if idx == count - 1 {
+                IpcResponse::blocked(
+                    Notice::Blocked(BlockedReason::Busy),
+                    "busy: processing active session",
+                    None,
+                )
+            } else if req == IpcRequest::Status {
+                IpcResponse::ok_status(StatusSnapshot {
+                    phase: SessionPhase::Idle,
+                    active_session_id: Some(SessionId(3)),
+                    recording_elapsed_ms: None,
+                    draft_remaining_ttl_ms: None,
+                    draft_editing: false,
+                    draft_risk_flagged: false,
+                    delivery_attempts: 0,
+                })
+            } else {
+                IpcResponse::ok_notice(Notice::Cancelled, None)
+            };
+
+            let mut writer = &stream;
+            writer
+                .write_all(serde_json::to_string(&resp).unwrap().as_bytes())
+                .unwrap();
+            writer.write_all(b"\n").unwrap();
+        }
+    });
+
+    for args in [
+        vec!["start"],
+        vec!["stop"],
+        vec!["toggle"],
+        vec!["cancel"],
+        vec!["status"],
+        vec!["status", "--json"],
+        vec!["show"],
+        vec!["paste"],
+        vec!["discard"],
+    ] {
+        let out = Command::new(bin_path())
+            .env("MIAOTYPE_SOCKET", &sock)
+            .args(&args)
+            .output()
+            .expect("run miaotype");
+        assert_eq!(
+            out.status.code(),
+            Some(EXIT_OK),
+            "command {args:?} failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if args == vec!["status", "--json"] {
+            let v: serde_json::Value =
+                serde_json::from_slice(&out.stdout).expect("valid status json");
+            assert_eq!(v["status"]["phase"], "Idle");
+        }
+    }
+
+    let blocked_out = Command::new(bin_path())
+        .env("MIAOTYPE_SOCKET", &sock)
+        .arg("start")
+        .output()
+        .expect("run blocked start");
+    assert_eq!(blocked_out.status.code(), Some(EXIT_BLOCKED));
+
+    server.join().expect("mock server join");
+    assert_eq!(*seen.lock().unwrap(), expected_requests);
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[test]
+fn cli_reports_offline_and_usage_exit_codes() {
+    let missing_sock = unique_sock_path("offline");
+    let out = Command::new(bin_path())
+        .env("MIAOTYPE_SOCKET", &missing_sock)
+        .arg("status")
+        .output()
+        .expect("run offline status");
+    assert_eq!(out.status.code(), Some(EXIT_DAEMON_OFFLINE));
+
+    let bad = Command::new(bin_path())
+        .arg("no-such-cmd")
+        .output()
+        .expect("run invalid cmd");
+    assert_eq!(bad.status.code(), Some(EXIT_USAGE));
+}
+
+#[test]
+fn cli_doctor_json_never_opens_mic_or_uses_network() {
+    let missing_sock = unique_sock_path("doctor-offline");
+    let out = Command::new(bin_path())
+        .env("MIAOTYPE_SOCKET", &missing_sock)
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run doctor --json");
+    assert_eq!(out.status.code(), Some(EXIT_OK));
+
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid doctor json");
+    assert_eq!(v["mic_opened"], false);
+    assert_eq!(v["network_used"], false);
+    let checks = v["checks"].as_array().expect("checks array");
+    assert!(checks.iter().any(|c| c["name"] == "audio_capture_path"));
+    assert!(checks.iter().any(|c| c["name"] == "asr_model_dir"));
+    assert!(checks.iter().any(|c| c["name"] == "asr_runtime"));
+    assert!(checks.iter().any(|c| c["name"] == "layer_shell"));
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["name"] == "daemon_ipc" && c["status"] == "unavailable")
+    );
+}

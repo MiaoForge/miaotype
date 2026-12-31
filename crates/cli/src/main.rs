@@ -1,0 +1,485 @@
+//! Thin CLI control client and read-only `doctor` command for MiaoType.
+//!
+//! `doctor` never opens the microphone, never initiates network requests, and
+//! explicitly distinguishes `Ready` / `Unconfigured` / `Unavailable` / `Untested`.
+
+use std::env;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use miaotype_asr::{inspect_qwen3_asr_model_dir, probe_sherpa_runtime};
+use miaotype_audio::{AudioProbeStatus, probe_audio_capability};
+use miaotype_core::Config;
+use miaotype_delivery::{DeliveryBackend, WaylandDeliveryBackend};
+use miaotype_ipc::{
+    EXIT_DAEMON_OFFLINE, EXIT_ERROR, EXIT_OK, EXIT_USAGE, IpcError, IpcRequest, IpcResponse,
+    default_socket_path, send_request,
+};
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CheckStatus {
+    Ready,
+    Unconfigured,
+    Unavailable,
+    Untested,
+}
+
+impl CheckStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "READY",
+            Self::Unconfigured => "UNCONFIGURED",
+            Self::Unavailable => "UNAVAILABLE",
+            Self::Untested => "UNTESTED",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DoctorCheck {
+    name: &'static str,
+    status: CheckStatus,
+    detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DoctorReport {
+    checks: Vec<DoctorCheck>,
+    mic_opened: bool,
+    network_used: bool,
+}
+
+fn default_config_path() -> Option<PathBuf> {
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("miaotype").join("config.toml"));
+    }
+    env::var_os("HOME").filter(|h| !h.is_empty()).map(|home| {
+        PathBuf::from(home)
+            .join(".config")
+            .join("miaotype")
+            .join("config.toml")
+    })
+}
+
+fn run_doctor(config_override: Option<PathBuf>) -> DoctorReport {
+    let mut checks = Vec::new();
+    let explicit_config = config_override.is_some();
+    let config_path = config_override.or_else(default_config_path);
+
+    let loaded_config = match config_path.as_deref() {
+        Some(path) if path.is_file() => match Config::from_toml_file(path) {
+            Ok(cfg) => {
+                checks.push(DoctorCheck {
+                    name: "config",
+                    status: CheckStatus::Ready,
+                    detail: format!("loaded valid config from {}", path.display()),
+                });
+                Some(cfg)
+            }
+            Err(err) => {
+                checks.push(DoctorCheck {
+                    name: "config",
+                    status: CheckStatus::Unavailable,
+                    detail: err.to_string(),
+                });
+                None
+            }
+        },
+        Some(path) if explicit_config => {
+            checks.push(DoctorCheck {
+                name: "config",
+                status: CheckStatus::Unavailable,
+                detail: format!("explicit config file not found: {}", path.display()),
+            });
+            None
+        }
+        Some(path) => {
+            checks.push(DoctorCheck {
+                name: "config",
+                status: CheckStatus::Unconfigured,
+                detail: format!("no config file at {} (using defaults)", path.display()),
+            });
+            Some(Config::default())
+        }
+        None => {
+            checks.push(DoctorCheck {
+                name: "config",
+                status: CheckStatus::Unconfigured,
+                detail: "no config path resolved (using defaults)".to_owned(),
+            });
+            Some(Config::default())
+        }
+    };
+
+    // ASR model directory (strictly read-only).
+    match loaded_config.as_ref().and_then(|c| c.model_dir.as_deref()) {
+        Some(model_dir) => {
+            let report = inspect_qwen3_asr_model_dir(model_dir);
+            if report.valid {
+                checks.push(DoctorCheck {
+                    name: "asr_model_dir",
+                    status: CheckStatus::Ready,
+                    detail: format!(
+                        "read-only check passed (encoder={}, decoder={})",
+                        report.encoder_file.unwrap_or_default(),
+                        report.decoder_file.unwrap_or_default()
+                    ),
+                });
+            } else {
+                checks.push(DoctorCheck {
+                    name: "asr_model_dir",
+                    status: CheckStatus::Unavailable,
+                    detail: format!("missing: {}", report.missing.join(", ")),
+                });
+            }
+        }
+        None => {
+            checks.push(DoctorCheck {
+                name: "asr_model_dir",
+                status: CheckStatus::Unconfigured,
+                detail: "model_dir is not set in config".to_owned(),
+            });
+        }
+    }
+
+    // ASR runtime library (dynamic probe, zero compile-time hard dependency).
+    let rt_path = loaded_config
+        .as_ref()
+        .and_then(|c| c.asr_runtime_lib.as_deref());
+    let rt_report = probe_sherpa_runtime(rt_path);
+    checks.push(DoctorCheck {
+        name: "asr_runtime",
+        status: if rt_report.available {
+            CheckStatus::Ready
+        } else {
+            CheckStatus::Unavailable
+        },
+        detail: rt_report.detail,
+    });
+
+    // Audio stack probe (never opens microphone!).
+    let audio_probe = probe_audio_capability();
+    checks.push(DoctorCheck {
+        name: "audio_tools",
+        status: if audio_probe.backend.is_some() {
+            CheckStatus::Ready
+        } else {
+            CheckStatus::Unavailable
+        },
+        detail: format!(
+            "pw-record={}, parecord={}",
+            audio_probe.pw_record_available, audio_probe.parecord_available
+        ),
+    });
+    checks.push(DoctorCheck {
+        name: "audio_capture_path",
+        status: match audio_probe.capture_path_status {
+            AudioProbeStatus::Untested => CheckStatus::Untested,
+            AudioProbeStatus::Unavailable => CheckStatus::Unavailable,
+            AudioProbeStatus::Ready => CheckStatus::Ready,
+        },
+        detail: audio_probe.note,
+    });
+
+    // Optional polish endpoint (config inspection only — zero network traffic!).
+    match loaded_config.as_ref().and_then(|c| c.polish.as_ref()) {
+        None => checks.push(DoctorCheck {
+            name: "polish_endpoint",
+            status: CheckStatus::Unconfigured,
+            detail: "disabled (offline rule-only mode)".to_owned(),
+        }),
+        Some(polish) => {
+            let scope = if polish.is_remote() {
+                "remote (allow_remote=true)"
+            } else {
+                "loopback"
+            };
+            checks.push(DoctorCheck {
+                name: "polish_endpoint",
+                status: CheckStatus::Untested,
+                detail: format!(
+                    "configured ({scope}, model={}); not probed over network",
+                    polish.model
+                ),
+            });
+        }
+    }
+
+    // Wayland / Hyprland / Layer-Shell / clipboard / paste trigger capabilities.
+    let caps = WaylandDeliveryBackend::new().probe_capabilities();
+    checks.push(DoctorCheck {
+        name: "wayland_session",
+        status: if caps.wayland_display {
+            CheckStatus::Ready
+        } else {
+            CheckStatus::Unavailable
+        },
+        detail: if caps.wayland_display {
+            "WAYLAND_DISPLAY is set".to_owned()
+        } else {
+            "WAYLAND_DISPLAY is not set".to_owned()
+        },
+    });
+    checks.push(DoctorCheck {
+        name: "hyprctl",
+        status: if caps.hyprctl_available {
+            CheckStatus::Ready
+        } else {
+            CheckStatus::Unavailable
+        },
+        detail: if caps.hyprctl_available {
+            "hyprctl found in PATH".to_owned()
+        } else {
+            "hyprctl missing (window focus/terminal detection unavailable)".to_owned()
+        },
+    });
+    checks.push(DoctorCheck {
+        name: "wl_clipboard",
+        status: if caps.wl_copy_available && caps.wl_paste_available {
+            CheckStatus::Ready
+        } else {
+            CheckStatus::Unavailable
+        },
+        detail: format!(
+            "wl-copy={}, wl-paste={}",
+            caps.wl_copy_available, caps.wl_paste_available
+        ),
+    });
+    checks.push(DoctorCheck {
+        name: "layer_shell",
+        status: if caps.layer_shell_available {
+            CheckStatus::Ready
+        } else {
+            CheckStatus::Unavailable
+        },
+        detail: if caps.layer_shell_available {
+            "gtk4-layer-shell detected".to_owned()
+        } else {
+            "gtk4-layer-shell not installed (UI will fall back to standard popup/notification)"
+                .to_owned()
+        },
+    });
+    let quick_paste_enabled = loaded_config
+        .as_ref()
+        .is_some_and(|c| c.quick_paste_enabled);
+    checks.push(DoctorCheck {
+        name: "quick_paste_trigger",
+        status: if caps.wtype_available {
+            CheckStatus::Untested
+        } else if quick_paste_enabled {
+            CheckStatus::Unavailable
+        } else {
+            CheckStatus::Unconfigured
+        },
+        detail: format!(
+            "wtype={}, quick_paste_enabled={}, quick_paste_ready={}",
+            caps.wtype_available, quick_paste_enabled, caps.quick_paste_ready
+        ),
+    });
+
+    // Daemon IPC socket reachability (read-only ping).
+    let sock = default_socket_path();
+    let daemon_status = match send_request(&sock, IpcRequest::Ping) {
+        Ok(resp) if resp.ok => DoctorCheck {
+            name: "daemon_ipc",
+            status: CheckStatus::Ready,
+            detail: format!("reachable at {}", sock.display()),
+        },
+        Ok(resp) => DoctorCheck {
+            name: "daemon_ipc",
+            status: CheckStatus::Unavailable,
+            detail: resp
+                .message
+                .unwrap_or_else(|| format!("unexpected error at {}", sock.display())),
+        },
+        Err(IpcError::Offline) => DoctorCheck {
+            name: "daemon_ipc",
+            status: CheckStatus::Unavailable,
+            detail: format!("offline (no listener at {})", sock.display()),
+        },
+        Err(err) => DoctorCheck {
+            name: "daemon_ipc",
+            status: CheckStatus::Unavailable,
+            detail: err.to_string(),
+        },
+    };
+    checks.push(daemon_status);
+
+    DoctorReport {
+        checks,
+        mic_opened: false,
+        network_used: false,
+    }
+}
+
+fn print_doctor_table(report: &DoctorReport) {
+    println!("{:<22} {:<13} DETAIL", "CHECK", "STATUS");
+    println!("{}", "-".repeat(78));
+    for c in &report.checks {
+        println!("{:<22} {:<13} {}", c.name, c.status.label(), c.detail);
+    }
+    println!("{}", "-".repeat(78));
+    println!(
+        "safety: mic_opened={} network_used={}",
+        report.mic_opened, report.network_used
+    );
+}
+
+fn dispatch_ipc(request: IpcRequest, json_output: bool) -> ExitCode {
+    let sock = default_socket_path();
+    match send_request(&sock, request) {
+        Ok(resp) => {
+            print_ipc_response(&resp, json_output);
+            exit_code_from_i32(resp.exit_code)
+        }
+        Err(IpcError::Offline) => {
+            if json_output {
+                let err_resp = IpcResponse {
+                    ok: false,
+                    exit_code: EXIT_DAEMON_OFFLINE,
+                    notice: None,
+                    message: Some("miaotyped is offline".to_owned()),
+                    status: None,
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string(&err_resp).expect("serialize offline response")
+                );
+            } else {
+                eprintln!("miaotyped is offline (socket: {})", sock.display());
+            }
+            exit_code_from_i32(EXIT_DAEMON_OFFLINE)
+        }
+        Err(err) => {
+            eprintln!("ipc error: {err}");
+            exit_code_from_i32(EXIT_ERROR)
+        }
+    }
+}
+
+fn print_ipc_response(resp: &IpcResponse, json_output: bool) {
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string(resp).expect("serialize IPC response")
+        );
+        return;
+    }
+    if let Some(status) = &resp.status {
+        println!("phase={:?}", status.phase);
+        if let Some(id) = status.active_session_id {
+            println!("session_id={}", id.0);
+        }
+        if let Some(elapsed) = status.recording_elapsed_ms {
+            println!("recording_elapsed_ms={elapsed}");
+        }
+        if let Some(ttl) = status.draft_remaining_ttl_ms {
+            println!("draft_remaining_ttl_ms={ttl}");
+        }
+        if status.draft_risk_flagged {
+            println!("draft_risk_flagged=true");
+        }
+    } else if let Some(msg) = &resp.message {
+        if resp.ok {
+            println!("{msg}");
+        } else {
+            eprintln!("{msg}");
+        }
+    } else if let Some(notice) = &resp.notice {
+        println!("{notice:?}");
+    } else {
+        println!("{}", if resp.ok { "ok" } else { "error" });
+    }
+}
+
+fn exit_code_from_i32(code: i32) -> ExitCode {
+    ExitCode::from(code.clamp(0, 255) as u8)
+}
+
+fn print_usage() {
+    eprintln!(
+        "usage: miaotype <start|stop|toggle|cancel|status [--json]|show|paste|discard|doctor [--config <path>] [--json]>"
+    );
+}
+
+fn parse_doctor_args(args: &[String]) -> Result<(Option<PathBuf>, bool), String> {
+    let mut config: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                let next = args.get(i + 1).ok_or("--config requires a file path")?;
+                if next.trim().is_empty() {
+                    return Err("--config requires a non-empty file path".to_owned());
+                }
+                config = Some(PathBuf::from(next));
+                i += 2;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown doctor flag: {other}")),
+        }
+    }
+    Ok((config, json))
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let Some(cmd) = args.first().map(String::as_str) else {
+        print_usage();
+        return exit_code_from_i32(EXIT_USAGE);
+    };
+    let rest = &args[1..];
+
+    match cmd {
+        "start" if rest.is_empty() => dispatch_ipc(IpcRequest::Start, false),
+        "stop" if rest.is_empty() => dispatch_ipc(IpcRequest::Stop, false),
+        "toggle" if rest.is_empty() => dispatch_ipc(IpcRequest::Toggle, false),
+        "cancel" if rest.is_empty() => dispatch_ipc(IpcRequest::Cancel, false),
+        "show" if rest.is_empty() => dispatch_ipc(IpcRequest::Show, false),
+        "paste" if rest.is_empty() => dispatch_ipc(IpcRequest::Paste, false),
+        "discard" if rest.is_empty() => dispatch_ipc(IpcRequest::Discard, false),
+        "status" => match rest {
+            [] => dispatch_ipc(IpcRequest::Status, false),
+            [flag] if flag == "--json" => dispatch_ipc(IpcRequest::Status, true),
+            _ => {
+                print_usage();
+                exit_code_from_i32(EXIT_USAGE)
+            }
+        },
+        "doctor" => match parse_doctor_args(rest) {
+            Ok((config, json)) => {
+                let report = run_doctor(config);
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).expect("serialize doctor report")
+                    );
+                } else {
+                    print_doctor_table(&report);
+                }
+                exit_code_from_i32(EXIT_OK)
+            }
+            Err(msg) => {
+                eprintln!("{msg}");
+                print_usage();
+                exit_code_from_i32(EXIT_USAGE)
+            }
+        },
+        "-h" | "--help" | "help" => {
+            print_usage();
+            exit_code_from_i32(EXIT_OK)
+        }
+        _ => {
+            print_usage();
+            exit_code_from_i32(EXIT_USAGE)
+        }
+    }
+}

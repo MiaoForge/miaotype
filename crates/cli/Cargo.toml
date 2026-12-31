@@ -1,0 +1,20 @@
+[package]
+name = "miaotype-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Thin CLI control client and read-only doctor command for MiaoType."
+
+[[bin]]
+name = "miaotype"
+path = "src/main.rs"
+
+[dependencies]
+miaotype-asr = { path = "../asr" }
+miaotype-audio = { path = "../audio" }
+miaotype-core = { path = "../core" }
+miaotype-delivery = { path = "../delivery" }
+miaotype-ipc = { path = "../ipc" }
+serde.workspace = true
+serde_json.workspace = true

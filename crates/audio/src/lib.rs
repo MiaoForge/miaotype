@@ -1,0 +1,663 @@
+//! Audio capture abstraction, PipeWire/PulseAudio subprocess backend, RMS level
+//! calculation, and gentle head/tail silence trimming (never splitting mid-sentence).
+
+use std::fmt;
+use std::io::Read;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub const TARGET_SAMPLE_RATE_HZ: u32 = 16_000;
+pub const TARGET_CHANNELS: u16 = 1;
+const READ_CHUNK_BYTES: usize = 1280; // 40ms of 16kHz mono s16le
+
+/// Errors emitted by audio capture backends (never contain audio samples).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum AudioError {
+    #[error("no supported audio capture backend found (expected `pw-record` or `parecord`)")]
+    BackendUnavailable,
+    #[error("failed to spawn audio capture process: {reason}")]
+    SpawnFailed { reason: String },
+    #[error("audio capture failed: {reason}")]
+    CaptureFailed { reason: String },
+    #[error("audio capture handle already stopped")]
+    AlreadyStopped,
+}
+
+/// Real-time events emitted during active capture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AudioEvent {
+    /// Emitted once when the first non-empty PCM chunk arrives.
+    FirstFrame,
+    /// Normalized RMS energy level in `[0.0, 1.0]`.
+    Level { rms: f32 },
+}
+
+/// Supported capture backend kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioBackendKind {
+    PipeWireRecord,
+    PulseRecord,
+    Fake,
+}
+
+/// Non-invasive probe status (never equates binary presence with live recording).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioProbeStatus {
+    Ready,
+    Unavailable,
+    Untested,
+}
+
+/// Result of probing local audio tools without opening the microphone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioCapabilityProbe {
+    pub backend: Option<AudioBackendKind>,
+    pub pw_record_available: bool,
+    pub parecord_available: bool,
+    /// Always `Untested` from `probe_audio_capability()` because the mic is never opened.
+    pub capture_path_status: AudioProbeStatus,
+    pub note: String,
+}
+
+/// Probe local audio capture tools without opening a recording stream.
+pub fn probe_audio_capability() -> AudioCapabilityProbe {
+    let pw_record_available = command_in_path("pw-record");
+    let parecord_available = command_in_path("parecord");
+    let backend = if pw_record_available {
+        Some(AudioBackendKind::PipeWireRecord)
+    } else if parecord_available {
+        Some(AudioBackendKind::PulseRecord)
+    } else {
+        None
+    };
+
+    let note = match backend {
+        Some(AudioBackendKind::PipeWireRecord) => {
+            "pw-record found; live microphone capture has not been tested".to_owned()
+        }
+        Some(AudioBackendKind::PulseRecord) => {
+            "parecord found (pw-record missing); live microphone capture has not been tested"
+                .to_owned()
+        }
+        Some(AudioBackendKind::Fake) => "fake audio backend active".to_owned(),
+        None => "neither pw-record nor parecord found in PATH".to_owned(),
+    };
+
+    AudioCapabilityProbe {
+        backend,
+        pw_record_available,
+        parecord_available,
+        capture_path_status: if backend.is_some() {
+            AudioProbeStatus::Untested
+        } else {
+            AudioProbeStatus::Unavailable
+        },
+        note,
+    }
+}
+
+fn command_in_path(name: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| {
+        let candidate = dir.join(name);
+        candidate.is_file() && is_executable(&candidate)
+    })
+}
+
+#[cfg(unix)]
+fn is_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(_path: &std::path::Path) -> bool {
+    true
+}
+
+type StopCallback = Box<dyn FnOnce() + Send>;
+
+/// RAII handle guarding a single active audio capture stream.
+///
+/// Dropping this handle guarantees the underlying capture stream is immediately
+/// terminated and cleaned up.
+pub struct CaptureHandle {
+    stopped: Arc<AtomicBool>,
+    samples: Arc<Mutex<Vec<f32>>>,
+    last_rms_bits: Arc<AtomicU32>,
+    stop_cb: Option<StopCallback>,
+    worker: Option<JoinHandle<Result<(), AudioError>>>,
+}
+
+impl fmt::Debug for CaptureHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CaptureHandle")
+            .field("active", &self.is_active())
+            .field("last_rms", &self.last_rms())
+            .finish()
+    }
+}
+
+impl CaptureHandle {
+    fn new(
+        stopped: Arc<AtomicBool>,
+        samples: Arc<Mutex<Vec<f32>>>,
+        last_rms_bits: Arc<AtomicU32>,
+        stop_cb: Option<StopCallback>,
+        worker: Option<JoinHandle<Result<(), AudioError>>>,
+    ) -> Self {
+        Self {
+            stopped,
+            samples,
+            last_rms_bits,
+            stop_cb,
+            worker,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.stopped.load(Ordering::Acquire)
+    }
+
+    pub fn last_rms(&self) -> f32 {
+        f32::from_bits(self.last_rms_bits.load(Ordering::Acquire)).clamp(0.0, 1.0)
+    }
+
+    /// Stop capture, wait for the reader thread to exit, and return captured 16kHz mono PCM.
+    pub fn stop(mut self) -> Result<Vec<f32>, AudioError> {
+        let worker_res = self.shutdown();
+        let captured = self
+            .samples
+            .lock()
+            .map(|mut buf| std::mem::take(&mut *buf))
+            .unwrap_or_default();
+        worker_res?;
+        Ok(captured)
+    }
+
+    fn shutdown(&mut self) -> Result<(), AudioError> {
+        self.stopped.store(true, Ordering::Release);
+        if let Some(cb) = self.stop_cb.take() {
+            cb();
+        }
+        if let Some(worker) = self.worker.take() {
+            return worker.join().unwrap_or(Err(AudioError::CaptureFailed {
+                reason: "capture worker panicked".to_owned(),
+            }));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CaptureHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+/// Callback invoked for first-frame arrival and RMS level updates.
+pub type AudioEventCallback = Box<dyn Fn(AudioEvent) + Send + Sync>;
+
+/// Abstract audio capture source (16kHz mono `f32` PCM).
+pub trait AudioCapture: Send + Sync {
+    fn backend_kind(&self) -> AudioBackendKind;
+    fn start(&self, on_event: AudioEventCallback) -> Result<CaptureHandle, AudioError>;
+}
+
+/// System backend preferring `pw-record`, falling back to `parecord`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemAudioCapture;
+
+impl SystemAudioCapture {
+    pub fn new() -> Self {
+        Self
+    }
+
+    fn spawn_backend(&self) -> Result<(AudioBackendKind, Child), AudioError> {
+        if command_in_path("pw-record") {
+            let child = Command::new("pw-record")
+                .args([
+                    "--rate",
+                    "16000",
+                    "--channels",
+                    "1",
+                    "--format",
+                    "s16",
+                    "--container",
+                    "raw",
+                    "-",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| AudioError::SpawnFailed {
+                    reason: e.to_string(),
+                })?;
+            return Ok((AudioBackendKind::PipeWireRecord, child));
+        }
+
+        if command_in_path("parecord") {
+            let child = Command::new("parecord")
+                .args(["--rate=16000", "--channels=1", "--format=s16le", "--raw"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| AudioError::SpawnFailed {
+                    reason: e.to_string(),
+                })?;
+            return Ok((AudioBackendKind::PulseRecord, child));
+        }
+
+        Err(AudioError::BackendUnavailable)
+    }
+}
+
+impl AudioCapture for SystemAudioCapture {
+    fn backend_kind(&self) -> AudioBackendKind {
+        if command_in_path("pw-record") {
+            AudioBackendKind::PipeWireRecord
+        } else {
+            AudioBackendKind::PulseRecord
+        }
+    }
+
+    fn start(&self, on_event: AudioEventCallback) -> Result<CaptureHandle, AudioError> {
+        let (_kind, mut child) = self.spawn_backend()?;
+        let mut stdout = child.stdout.take().ok_or_else(|| AudioError::SpawnFailed {
+            reason: "missing stdout pipe on capture child".to_owned(),
+        })?;
+
+        let child_arc = Arc::new(Mutex::new(child));
+        let stop_child = Arc::clone(&child_arc);
+        let stop_cb: StopCallback = Box::new(move || {
+            if let Ok(mut proc_guard) = stop_child.lock() {
+                let _ = proc_guard.kill();
+                let _ = proc_guard.wait();
+            }
+        });
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let worker_stopped = Arc::clone(&stopped);
+        let samples = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let worker_samples = Arc::clone(&samples);
+        let last_rms_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let worker_rms = Arc::clone(&last_rms_bits);
+
+        let worker = thread::spawn(move || {
+            let mut buf = [0u8; READ_CHUNK_BYTES];
+            let mut leftover: Option<u8> = None;
+            let mut saw_first_frame = false;
+
+            loop {
+                if worker_stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                match stdout.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut frame_bytes =
+                            Vec::with_capacity(n + usize::from(leftover.is_some()));
+                        if let Some(prev) = leftover.take() {
+                            frame_bytes.push(prev);
+                        }
+                        frame_bytes.extend_from_slice(&buf[..n]);
+                        if frame_bytes.len() % 2 == 1 {
+                            leftover = frame_bytes.pop();
+                        }
+                        if frame_bytes.is_empty() {
+                            continue;
+                        }
+                        let pcm = s16le_bytes_to_f32(&frame_bytes);
+                        let rms = compute_rms(&pcm);
+                        worker_rms.store(rms.to_bits(), Ordering::Release);
+                        if !saw_first_frame {
+                            saw_first_frame = true;
+                            on_event(AudioEvent::FirstFrame);
+                        }
+                        on_event(AudioEvent::Level { rms });
+                        if let Ok(mut out) = worker_samples.lock() {
+                            out.extend_from_slice(&pcm);
+                        }
+                    }
+                    Err(e) => {
+                        if worker_stopped.load(Ordering::Acquire) {
+                            break;
+                        }
+                        return Err(AudioError::CaptureFailed {
+                            reason: e.to_string(),
+                        });
+                    }
+                }
+            }
+            if let Ok(mut proc_guard) = child_arc.lock() {
+                let _ = proc_guard.kill();
+                let _ = proc_guard.wait();
+            }
+            Ok(())
+        });
+
+        Ok(CaptureHandle::new(
+            stopped,
+            samples,
+            last_rms_bits,
+            Some(stop_cb),
+            Some(worker),
+        ))
+    }
+}
+
+/// Convert little-endian signed 16-bit PCM bytes into normalized `f32` samples in `[-1.0, 1.0]`.
+pub fn s16le_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
+    let sample_count = bytes.len() / 2;
+    let mut out = Vec::with_capacity(sample_count);
+    for &[lo, hi] in bytes.as_chunks::<2>().0 {
+        let val = i16::from_le_bytes([lo, hi]);
+        out.push((val as f32 / 32_768.0).clamp(-1.0, 1.0));
+    }
+    out
+}
+
+/// Compute normalized RMS energy level in `[0.0, 1.0]`.
+pub fn compute_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples
+        .iter()
+        .map(|&s| {
+            let v = s as f64;
+            v * v
+        })
+        .sum();
+    ((sum_sq / samples.len() as f64).sqrt() as f32).clamp(0.0, 1.0)
+}
+
+/// Parameters for gentle head/tail silence trimming (never splits mid-sentence).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SilenceConfig {
+    /// Analysis frame size in samples (default 320 = 20ms at 16kHz).
+    pub frame_samples: usize,
+    /// Minimum RMS energy for a frame to count as speech.
+    pub rms_threshold: f32,
+    /// Padding frames retained before the first and after the last active frame.
+    pub pad_frames: usize,
+}
+
+impl Default for SilenceConfig {
+    fn default() -> Self {
+        Self {
+            frame_samples: 320,
+            rms_threshold: 0.008,
+            pad_frames: 8,
+        }
+    }
+}
+
+/// Result of head/tail silence analysis and trimming.
+#[derive(Clone, PartialEq)]
+pub struct TrimmedAudio {
+    pub samples: Vec<f32>,
+    pub is_silence: bool,
+    pub trimmed_leading_samples: usize,
+    pub trimmed_trailing_samples: usize,
+    pub peak_rms: f32,
+}
+
+impl fmt::Debug for TrimmedAudio {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrimmedAudio")
+            .field("samples_len", &self.samples.len())
+            .field("is_silence", &self.is_silence)
+            .field("trimmed_leading_samples", &self.trimmed_leading_samples)
+            .field("trimmed_trailing_samples", &self.trimmed_trailing_samples)
+            .field("peak_rms", &self.peak_rms)
+            .finish()
+    }
+}
+
+/// Detect pure silence and lightly trim leading/trailing silence while keeping
+/// ALL internal pauses (e.g., mid-sentence thinking pauses) intact.
+pub fn analyze_and_trim_audio(samples: &[f32], config: SilenceConfig) -> TrimmedAudio {
+    if samples.is_empty() || config.frame_samples == 0 {
+        return TrimmedAudio {
+            samples: Vec::new(),
+            is_silence: true,
+            trimmed_leading_samples: 0,
+            trimmed_trailing_samples: 0,
+            peak_rms: 0.0,
+        };
+    }
+
+    let frame_size = config.frame_samples;
+    let total_frames = samples.len().div_ceil(frame_size);
+    let mut first_active: Option<usize> = None;
+    let mut last_active: Option<usize> = None;
+    let mut peak_rms = 0.0f32;
+
+    for frame_idx in 0..total_frames {
+        let start = frame_idx * frame_size;
+        let end = (start + frame_size).min(samples.len());
+        let rms = compute_rms(&samples[start..end]);
+        if rms > peak_rms {
+            peak_rms = rms;
+        }
+        if rms >= config.rms_threshold {
+            if first_active.is_none() {
+                first_active = Some(frame_idx);
+            }
+            last_active = Some(frame_idx);
+        }
+    }
+
+    let (Some(first), Some(last)) = (first_active, last_active) else {
+        return TrimmedAudio {
+            samples: Vec::new(),
+            is_silence: true,
+            trimmed_leading_samples: samples.len(),
+            trimmed_trailing_samples: 0,
+            peak_rms,
+        };
+    };
+
+    let keep_start = first.saturating_sub(config.pad_frames) * frame_size;
+    let keep_end = last
+        .saturating_add(1)
+        .saturating_add(config.pad_frames)
+        .saturating_mul(frame_size)
+        .min(samples.len());
+
+    TrimmedAudio {
+        samples: samples[keep_start..keep_end].to_vec(),
+        is_silence: false,
+        trimmed_leading_samples: keep_start,
+        trimmed_trailing_samples: samples.len().saturating_sub(keep_end),
+        peak_rms,
+    }
+}
+
+/// Offline fake capture backend tracking active stream count for RAII tests.
+#[derive(Clone)]
+pub struct FakeAudioCapture {
+    chunks: Arc<Vec<Vec<f32>>>,
+    fail_with: Option<AudioError>,
+    active_streams: Arc<AtomicUsize>,
+}
+
+impl FakeAudioCapture {
+    pub fn with_chunks(chunks: Vec<Vec<f32>>) -> Self {
+        Self {
+            chunks: Arc::new(chunks),
+            fail_with: None,
+            active_streams: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn failing(error: AudioError) -> Self {
+        Self {
+            chunks: Arc::new(Vec::new()),
+            fail_with: Some(error),
+            active_streams: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn active_streams(&self) -> usize {
+        self.active_streams.load(Ordering::Acquire)
+    }
+}
+
+impl AudioCapture for FakeAudioCapture {
+    fn backend_kind(&self) -> AudioBackendKind {
+        AudioBackendKind::Fake
+    }
+
+    fn start(&self, on_event: AudioEventCallback) -> Result<CaptureHandle, AudioError> {
+        if let Some(err) = &self.fail_with {
+            return Err(err.clone());
+        }
+
+        self.active_streams.fetch_add(1, Ordering::AcqRel);
+        let active_counter = Arc::clone(&self.active_streams);
+        let stop_cb: StopCallback = Box::new(move || {
+            active_counter.fetch_sub(1, Ordering::AcqRel);
+        });
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let last_rms_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+
+        let mut saw_first = false;
+        if let Ok(mut buf) = samples.lock() {
+            for chunk in self.chunks.iter() {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let rms = compute_rms(chunk);
+                last_rms_bits.store(rms.to_bits(), Ordering::Release);
+                if !saw_first {
+                    saw_first = true;
+                    on_event(AudioEvent::FirstFrame);
+                }
+                on_event(AudioEvent::Level { rms });
+                buf.extend_from_slice(chunk);
+            }
+        }
+
+        Ok(CaptureHandle::new(
+            stopped,
+            samples,
+            last_rms_bits,
+            Some(stop_cb),
+            None,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fake_capture_emits_first_frame_rms_and_releases_on_drop() {
+        let capture =
+            FakeAudioCapture::with_chunks(vec![vec![0.0; 320], vec![0.5; 320], vec![-0.25; 320]]);
+        let first_frames = Arc::new(AtomicUsize::new(0));
+        let levels = Arc::new(Mutex::new(Vec::new()));
+
+        let ff = Arc::clone(&first_frames);
+        let lv = Arc::clone(&levels);
+        let handle = capture
+            .start(Box::new(move |ev| match ev {
+                AudioEvent::FirstFrame => {
+                    ff.fetch_add(1, Ordering::AcqRel);
+                }
+                AudioEvent::Level { rms } => {
+                    lv.lock().unwrap().push(rms);
+                }
+            }))
+            .expect("start fake capture");
+
+        assert_eq!(capture.active_streams(), 1);
+        assert_eq!(first_frames.load(Ordering::Acquire), 1);
+        let recorded_levels = levels.lock().unwrap().clone();
+        assert_eq!(recorded_levels.len(), 3);
+        assert!(recorded_levels.iter().all(|&r| (0.0..=1.0).contains(&r)));
+        assert!((handle.last_rms() - 0.25).abs() < 1e-5);
+
+        drop(handle);
+        assert_eq!(
+            capture.active_streams(),
+            0,
+            "Drop must immediately release stream"
+        );
+    }
+
+    #[test]
+    fn s16le_conversion_and_rms_are_normalized() {
+        let bytes = [
+            0x00, 0x00, // 0
+            0x00, 0x40, // +16384 -> +0.5
+            0x00, 0xC0, // -16384 -> -0.5
+        ];
+        let pcm = s16le_bytes_to_f32(&bytes);
+        assert_eq!(pcm.len(), 3);
+        assert!((pcm[0] - 0.0).abs() < 1e-6);
+        assert!((pcm[1] - 0.5).abs() < 1e-6);
+        assert!((pcm[2] + 0.5).abs() < 1e-6);
+        assert!(compute_rms(&pcm) > 0.4 && compute_rms(&pcm) < 0.42);
+        assert_eq!(compute_rms(&[]), 0.0);
+        assert_eq!(compute_rms(&[2.5, -2.5]), 1.0);
+    }
+
+    #[test]
+    fn pure_silence_is_detected_and_emptied() {
+        let silence = vec![0.0005f32; 16_000];
+        let trimmed = analyze_and_trim_audio(&silence, SilenceConfig::default());
+        assert!(trimmed.is_silence);
+        assert!(trimmed.samples.is_empty());
+    }
+
+    #[test]
+    fn mid_sentence_pause_of_1_5s_is_preserved_intact() {
+        let sr = TARGET_SAMPLE_RATE_HZ as usize;
+        let mut samples = Vec::new();
+        // 1.0s leading silence
+        samples.extend(std::iter::repeat_n(0.0f32, sr));
+        // 0.4s speech
+        samples.extend(std::iter::repeat_n(0.2f32, sr * 4 / 10));
+        // 1.5s internal thinking pause (MUST NOT be cut!)
+        samples.extend(std::iter::repeat_n(0.0f32, sr * 15 / 10));
+        // 0.4s speech
+        samples.extend(std::iter::repeat_n(0.2f32, sr * 4 / 10));
+        // 1.0s trailing silence
+        samples.extend(std::iter::repeat_n(0.0f32, sr));
+
+        let trimmed = analyze_and_trim_audio(&samples, SilenceConfig::default());
+        assert!(!trimmed.is_silence);
+        // Should keep 0.4s + 1.5s + 0.4s = 2.3s plus 160ms padding at head and tail.
+        let min_expected = sr * 23 / 10;
+        assert!(
+            trimmed.samples.len() >= min_expected,
+            "mid-sentence pause must not be split: got {} samples",
+            trimmed.samples.len()
+        );
+        assert!(trimmed.trimmed_leading_samples > 0);
+        assert!(trimmed.trimmed_trailing_samples > 0);
+    }
+
+    #[test]
+    fn probe_never_reports_capture_path_as_tested() {
+        let probe = probe_audio_capability();
+        assert_ne!(probe.capture_path_status, AudioProbeStatus::Ready);
+    }
+}

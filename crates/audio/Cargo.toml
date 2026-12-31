@@ -1,0 +1,11 @@
+[package]
+name = "miaotype-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Audio capture abstraction, PipeWire/PulseAudio CLI backend, RMS calculation, and head/tail silence trimming for MiaoType."
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

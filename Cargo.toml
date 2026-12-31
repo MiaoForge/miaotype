@@ -2,6 +2,11 @@
 resolver = "2"
 members = [
     "crates/core",
+    "crates/audio",
+    "crates/asr",
+    "crates/delivery",
+    "crates/ipc",
+    "crates/cli",
     "crates/eval",
 ]
 
@@ -12,6 +17,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/MiaoForge/miaotype"
 
 [workspace.dependencies]
+libloading = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

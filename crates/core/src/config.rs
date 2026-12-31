@@ -48,6 +48,8 @@ pub struct Config {
     pub draft_ttl_secs: u64,
     pub quick_paste_enabled: bool,
     pub model_dir: Option<PathBuf>,
+    /// Optional path to `libsherpa-onnx-c-api.so` loaded dynamically at runtime.
+    pub asr_runtime_lib: Option<PathBuf>,
     pub polish: Option<PolishConfig>,
     pub glossary: GlossaryConfig,
 }
@@ -59,6 +61,7 @@ impl Default for Config {
             draft_ttl_secs: DEFAULT_DRAFT_TTL_SECS,
             quick_paste_enabled: false,
             model_dir: None,
+            asr_runtime_lib: None,
             polish: None,
             glossary: GlossaryConfig::default(),
         }
@@ -165,6 +168,14 @@ impl Config {
             return Err(ConfigError::Validation {
                 field: "draft_ttl_secs",
                 reason: "must be greater than 0".to_owned(),
+            });
+        }
+        if let Some(lib_path) = &self.asr_runtime_lib
+            && lib_path.as_os_str().is_empty()
+        {
+            return Err(ConfigError::Validation {
+                field: "asr_runtime_lib",
+                reason: "must not be empty when set".to_owned(),
             });
         }
         if let Some(polish) = &self.polish {

@@ -1,0 +1,12 @@
+[package]
+name = "miaotype-asr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Read-only Qwen3-ASR model validation and dynamic sherpa-onnx runtime loading for MiaoType."
+
+[dependencies]
+libloading.workspace = true
+serde.workspace = true
+thiserror.workspace = true
