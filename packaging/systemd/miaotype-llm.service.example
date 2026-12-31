@@ -7,7 +7,7 @@ After=default.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/llama-server --model %h/.local/share/miaotype/models/Qwen3-4B-Instruct-2507.gguf --host 127.0.0.1 --port 18080 --ctx-size 4096
+ExecStart=%h/.local/bin/llama-server --model %h/.local/share/miaotype/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf --host 127.0.0.1 --port 18080 --ctx-size 4096
 Restart=on-failure
 RestartSec=3
 
