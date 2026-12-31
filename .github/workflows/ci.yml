@@ -39,6 +39,9 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          # Keep the original main CI key so releases can restore its warm cache.
+          shared-key: check
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -88,3 +91,55 @@ jobs:
               sys.exit(1)
           print(f"OK: checked {len(files)} markdown files.")
           PY
+
+  layer-shell:
+    name: Optional layer-shell Feature Check
+    env:
+      LAYER_SHELL_VERSION: v1.0.4
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore gtk4-layer-shell installation
+        id: layer-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/gtk4-layer-shell
+          key: gtk4-layer-shell-ubuntu-24.04-${{ runner.arch }}-${{ env.LAYER_SHELL_VERSION }}-v1
+
+      - name: Install GTK4 dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev pkg-config build-essential
+
+      - name: Build gtk4-layer-shell on cache miss
+        if: steps.layer-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -y --no-install-recommends meson ninja-build libwayland-dev wayland-protocols
+          git clone --depth 1 --branch "$LAYER_SHELL_VERSION" https://github.com/wmww/gtk4-layer-shell.git /tmp/gtk4-layer-shell
+          meson setup /tmp/gtk4-layer-shell/build /tmp/gtk4-layer-shell \
+            --prefix="$HOME/.local/gtk4-layer-shell" --libdir=lib \
+            -Dexamples=false -Ddocs=false -Dtests=false -Dvapi=false -Dintrospection=false
+          meson install -C /tmp/gtk4-layer-shell/build
+
+      - name: Verify and expose gtk4-layer-shell
+        run: |
+          lib="$HOME/.local/gtk4-layer-shell/lib"
+          export PKG_CONFIG_PATH="$lib/pkgconfig"
+          pkg-config --exact-version="${LAYER_SHELL_VERSION#v}" gtk4-layer-shell-0
+          echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check and lint optional layer-shell feature
+        run: |
+          cargo check -p miaotype-app --all-targets --features layer-shell
+          cargo clippy -p miaotype-app --all-targets --features layer-shell -- -D warnings

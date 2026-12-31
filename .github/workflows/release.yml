@@ -75,6 +75,10 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          # Keep the original main CI key so releases can restore its warm cache.
+          shared-key: check
+          save-if: "false"
 
       - name: Install nfpm and appimagetool
         run: |
