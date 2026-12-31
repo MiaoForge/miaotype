@@ -114,6 +114,12 @@ window.miaotype-window {
     font-size: 12.5px;
 }
 
+.miao-hint-muted {
+    color: #94A3B8;
+    font-size: 11.5px;
+    padding-right: 4px;
+}
+
 .miao-draft-card {
     background-image: none;
     background-color: #181B26;
@@ -269,6 +275,7 @@ pub fn demo_snapshot(mode: &str) -> Option<UiSnapshot> {
                     .to_owned(),
             showing_original: false,
             risk_summaries: Vec::new(),
+            pending_hint: None,
             remaining_ttl_secs: 54,
             editing: false,
             delivery_attempts: 0,
@@ -278,6 +285,7 @@ pub fn demo_snapshot(mode: &str) -> Option<UiSnapshot> {
             original_text: "原始长文口述示例".to_owned(),
             showing_original: false,
             risk_summaries: Vec::new(),
+            pending_hint: None,
             remaining_ttl_secs: 52,
             editing: false,
             delivery_attempts: 0,
@@ -287,6 +295,7 @@ pub fn demo_snapshot(mode: &str) -> Option<UiSnapshot> {
             original_text: "先把超时改成十五秒，呃不，五十秒，只改 staging，别碰 prod".to_owned(),
             showing_original: false,
             risk_summaries: vec!["疑似删除数值与单位：「十五秒」".to_owned()],
+            pending_hint: None,
             remaining_ttl_secs: 58,
             editing: false,
             delivery_attempts: 0,
@@ -500,6 +509,7 @@ fn render_snapshot(
             original_text,
             showing_original,
             risk_summaries,
+            pending_hint,
             remaining_ttl_secs,
             editing: _,
             delivery_attempts,
@@ -514,6 +524,7 @@ fn render_snapshot(
                     &original_text,
                     showing_original,
                     &risk_summaries,
+                    pending_hint.as_deref(),
                     remaining_ttl_secs,
                     delivery_attempts,
                     on_cmd,
@@ -701,6 +712,7 @@ fn build_expanded_draft_bar(
     original_text: &str,
     showing_original: bool,
     risk_summaries: &[String],
+    pending_hint: Option<&str>,
     remaining_ttl_secs: u64,
     delivery_attempts: u8,
     on_cmd: &UiCommandHandler,
@@ -851,6 +863,13 @@ fn build_expanded_draft_bar(
         .child(&text_view)
         .build();
     row.append(&scroller);
+
+    if let Some(hint) = pending_hint {
+        let hint_label = Label::new(Some(hint));
+        hint_label.add_css_class("miao-hint-muted");
+        hint_label.set_valign(Align::Center);
+        row.append(&hint_label);
+    }
 
     let toggle_btn = Button::with_label(if showing_original {
         "整理版 Tab"

@@ -15,7 +15,8 @@ use miaotype_core::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-const DEFAULT_RESTORE_DELAY_MS: u64 = 150;
+const DEFAULT_PRE_PASTE_DELAY_MS: u64 = 30;
+const DEFAULT_RESTORE_DELAY_MS: u64 = 250;
 
 /// Coarse classification of the focused window (contains no window title).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +70,12 @@ pub trait DeliveryBackend: Send + Sync {
     ) -> DeliveryPlan;
     fn copy_to_clipboard(&self, text: &str) -> Result<(), DeliveryError>;
     fn attempt_single_paste(&self, text: &str) -> DeliveryOutcome;
+    /// Explicit user-initiated paste (e.g. clicking `粘贴 ↵` in the draft bar).
+    /// Allows overwriting an existing non-text clipboard (without restoring it),
+    /// while still emitting at most one Ctrl+v and never touching `PRIMARY`.
+    fn attempt_explicit_paste(&self, text: &str) -> DeliveryOutcome {
+        self.attempt_single_paste(text)
+    }
 }
 
 /// Internal seam allowing deterministic offline testing of Wayland clipboard/paste logic.
@@ -182,49 +189,44 @@ fn is_known_terminal_class(app_class: &str) -> bool {
     TERMINALS.contains(&app_class)
 }
 
-/// Classify `wl-paste --list-types` output conservatively.
+/// Classify `wl-paste --list-types` output.
+///
+/// Browser/Electron/editor plain-text copies routinely include `text/html`,
+/// `chromium/x-web-custom-data`, `text/x-vscode-editor-data`, and X11 selection
+/// metadata (`TARGETS`, `TIMESTAMP`, etc.) alongside `text/plain`. Only genuinely
+/// binary/media/file clipboards are treated as `NonText` so auto-paste is not
+/// permanently blocked after copying text in Chrome, VS Code, or T3 Code.
 pub fn classify_clipboard_mime_types(output: &str) -> ClipboardState {
-    let types: Vec<&str> = output
+    let types: Vec<String> = output
         .lines()
-        .map(str::trim)
+        .map(|l| l.trim().to_ascii_lowercase())
         .filter(|l| !l.is_empty())
         .collect();
     if types.is_empty() {
         return ClipboardState::SafePlainText;
     }
 
-    let mut saw_plain = false;
-    for mime in types {
-        let lower = mime.to_ascii_lowercase();
+    for lower in &types {
         if lower.starts_with("image/")
             || lower.starts_with("audio/")
             || lower.starts_with("video/")
-            || lower.starts_with("application/")
             || matches!(
                 lower.as_str(),
-                "text/html"
-                    | "text/uri-list"
-                    | "text/rtf"
-                    | "x-special/gnome-copied-files"
-                    | "text/x-moz-url"
-                    | "chromium/x-web-custom-data"
-                    | "text/richtext"
+                "text/uri-list" | "x-special/gnome-copied-files"
             )
         {
             return ClipboardState::NonText;
         }
-        if matches!(
+    }
+
+    let has_plain = types.iter().any(|lower| {
+        matches!(
             lower.as_str(),
             "text/plain" | "text/plain;charset=utf-8" | "utf8_string" | "string" | "text"
         ) || lower.starts_with("text/plain;")
-        {
-            saw_plain = true;
-        } else {
-            return ClipboardState::Uncertain;
-        }
-    }
+    });
 
-    if saw_plain {
+    if has_plain {
         ClipboardState::SafePlainText
     } else {
         ClipboardState::Uncertain
@@ -249,27 +251,39 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 fn execute_single_paste<O: WaylandOps>(
     ops: &O,
     text: &str,
+    pre_paste_delay: Duration,
     restore_delay: Duration,
+    allow_overwrite_non_text: bool,
 ) -> DeliveryOutcome {
     let types = match ops.list_clipboard_types() {
         Ok(t) => t,
-        Err(_) => return DeliveryOutcome::NotSent(NotSentReason::ClipboardUncertain),
+        Err(_) => {
+            if allow_overwrite_non_text {
+                String::new()
+            } else {
+                return DeliveryOutcome::NotSent(NotSentReason::ClipboardUncertain);
+            }
+        }
     };
-    match classify_clipboard_mime_types(&types) {
+    let clip_state = classify_clipboard_mime_types(&types);
+    let can_restore_plain = match clip_state {
+        ClipboardState::SafePlainText => true,
+        ClipboardState::NonText if allow_overwrite_non_text => false,
+        ClipboardState::Uncertain if allow_overwrite_non_text => false,
         ClipboardState::NonText => {
             return DeliveryOutcome::NotSent(NotSentReason::NonTextClipboard);
         }
         ClipboardState::Uncertain => {
             return DeliveryOutcome::NotSent(NotSentReason::ClipboardUncertain);
         }
-        ClipboardState::SafePlainText => {}
-    }
+    };
 
-    let previous_plain = if types.trim().is_empty() {
+    let previous_plain = if !can_restore_plain || types.trim().is_empty() {
         None
     } else {
         match ops.read_plain_clipboard() {
             Ok(prev) => prev,
+            Err(_) if allow_overwrite_non_text => None,
             Err(_) => return DeliveryOutcome::NotSent(NotSentReason::ClipboardUncertain),
         }
     };
@@ -278,22 +292,30 @@ fn execute_single_paste<O: WaylandOps>(
         return DeliveryOutcome::NotSent(NotSentReason::ClipboardUncertain);
     }
 
+    if !pre_paste_delay.is_zero() {
+        thread::sleep(pre_paste_delay);
+    }
+
     let trigger_res = ops.trigger_ctrl_v();
     match trigger_res {
         Ok(()) => {
-            if !restore_delay.is_zero() {
-                thread::sleep(restore_delay);
+            if can_restore_plain {
+                if !restore_delay.is_zero() {
+                    thread::sleep(restore_delay);
+                }
+                restore_if_unchanged(ops, text, previous_plain.as_deref());
             }
-            restore_if_unchanged(ops, text, previous_plain.as_deref());
             // A simulated keystroke can never confirm target insertion.
             DeliveryOutcome::Dispatched
         }
         Err(PasteTriggerError::Unavailable | PasteTriggerError::SpawnFailed) => {
-            restore_if_unchanged(ops, text, previous_plain.as_deref());
+            if can_restore_plain {
+                restore_if_unchanged(ops, text, previous_plain.as_deref());
+            }
             DeliveryOutcome::NotSent(NotSentReason::UncertainTarget)
         }
         Err(PasteTriggerError::FailedAfterSpawn) => {
-            // Uncertain whether Ctrl+V was emitted; do NOT retry or silently switch backend.
+            // Uncertain whether Ctrl+v was emitted; do NOT retry or silently switch backend.
             DeliveryOutcome::Unknown(UnknownReason::BackendError)
         }
     }
@@ -320,6 +342,7 @@ fn restore_if_unchanged<O: WaylandOps>(ops: &O, written_text: &str, previous: Op
 
 /// Live Linux Wayland + Hyprland delivery backend using `hyprctl`, `wl-copy`, `wl-paste`, and optional `wtype`.
 pub struct WaylandDeliveryBackend {
+    pre_paste_delay: Duration,
     restore_delay: Duration,
 }
 
@@ -332,12 +355,16 @@ impl Default for WaylandDeliveryBackend {
 impl WaylandDeliveryBackend {
     pub fn new() -> Self {
         Self {
+            pre_paste_delay: Duration::from_millis(DEFAULT_PRE_PASTE_DELAY_MS),
             restore_delay: Duration::from_millis(DEFAULT_RESTORE_DELAY_MS),
         }
     }
 
     pub fn with_restore_delay(restore_delay: Duration) -> Self {
-        Self { restore_delay }
+        Self {
+            pre_paste_delay: Duration::from_millis(DEFAULT_PRE_PASTE_DELAY_MS),
+            restore_delay,
+        }
     }
 }
 
@@ -457,7 +484,7 @@ impl WaylandOps for WaylandDeliveryBackend {
             let out = Command::new("hyprctl")
                 .args([
                     "eval",
-                    r#"hl.dispatch(hl.dsp.send_shortcut({ mods = "CTRL", key = "V" }))"#,
+                    r#"hl.dispatch(hl.dsp.send_shortcut({ mods = "CTRL", key = "v" }))"#,
                 ])
                 .stdin(Stdio::null())
                 .output()
@@ -567,7 +594,11 @@ impl DeliveryBackend for WaylandDeliveryBackend {
     }
 
     fn attempt_single_paste(&self, text: &str) -> DeliveryOutcome {
-        execute_single_paste(self, text, self.restore_delay)
+        execute_single_paste(self, text, self.pre_paste_delay, self.restore_delay, false)
+    }
+
+    fn attempt_explicit_paste(&self, text: &str) -> DeliveryOutcome {
+        execute_single_paste(self, text, self.pre_paste_delay, self.restore_delay, true)
     }
 }
 
@@ -818,7 +849,11 @@ impl DeliveryBackend for FakeDeliveryBackend {
     }
 
     fn attempt_single_paste(&self, text: &str) -> DeliveryOutcome {
-        execute_single_paste(self, text, Duration::ZERO)
+        execute_single_paste(self, text, Duration::ZERO, Duration::ZERO, false)
+    }
+
+    fn attempt_explicit_paste(&self, text: &str) -> DeliveryOutcome {
+        execute_single_paste(self, text, Duration::ZERO, Duration::ZERO, true)
     }
 }
 
@@ -861,9 +896,12 @@ mod tests {
             classify_clipboard_mime_types("image/png\ntext/plain"),
             ClipboardState::NonText
         );
+        // Browser / Electron / VS Code plain-text copies attach HTML and custom metadata.
         assert_eq!(
-            classify_clipboard_mime_types("text/html\ntext/plain;charset=utf-8"),
-            ClipboardState::NonText
+            classify_clipboard_mime_types(
+                "text/plain;charset=utf-8\ntext/html\nchromium/x-web-custom-data\ntext/x-vscode-editor-data\nTARGETS\nTIMESTAMP"
+            ),
+            ClipboardState::SafePlainText
         );
         assert_eq!(
             classify_clipboard_mime_types("text/uri-list"),
@@ -881,6 +919,26 @@ mod tests {
             classify_clipboard_mime_types("x-custom/opaque"),
             ClipboardState::Uncertain
         );
+    }
+
+    #[test]
+    fn explicit_paste_allows_overwriting_non_text_clipboard_without_restore() {
+        let backend = FakeDeliveryBackend::new();
+        backend.set_mime_types(Ok("image/png\n".to_owned()));
+        // Auto-paste must still protect the screenshot.
+        assert_eq!(
+            backend.attempt_single_paste("dictated"),
+            DeliveryOutcome::NotSent(NotSentReason::NonTextClipboard)
+        );
+        assert_eq!(backend.paste_count(), 0);
+
+        // Explicit user paste proceeds once and skips restoring the non-text clipboard.
+        assert_eq!(
+            backend.attempt_explicit_paste("dictated"),
+            DeliveryOutcome::Dispatched
+        );
+        assert_eq!(backend.paste_count(), 1);
+        assert_eq!(backend.clipboard_text().as_deref(), Some("dictated"));
     }
 
     #[test]

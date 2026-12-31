@@ -92,7 +92,10 @@ fn full_pending_draft_flow_over_unix_socket_with_edit_selection_and_full_copy() 
     };
 
     let rt = DaemonRuntime::new(RuntimeDeps {
-        config: Config::default(), // quick_paste_enabled = false
+        config: Config {
+            auto_expand_draft: false, // test strict collapsed capsule privacy mode
+            ..Config::default()
+        }, // quick_paste_enabled = false
         audio: Arc::new(audio.clone()),
         asr: Arc::new(asr),
         polish: Some(Arc::new(polish)),
@@ -196,6 +199,7 @@ fn risk_flagged_entity_value_swap_blocks_quick_paste_and_lands_in_pending_capsul
 
     let cfg = Config {
         quick_paste_enabled: true,
+        auto_expand_draft: false,
         ..Config::default()
     };
 
@@ -363,9 +367,8 @@ fn lock_screen_while_editing_clears_draft_and_hides_ui() {
     assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
     assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
     sink.wait_for(Duration::from_secs(2), |s| {
-        matches!(s, UiSnapshot::CapsulePending { .. })
+        matches!(s, UiSnapshot::ExpandedDraftBar { .. })
     });
-    assert_eq!(rt.handle_ipc(IpcRequest::Show).exit_code, EXIT_OK);
     rt.handle_ui_command(UiCommand::SetEditing(true));
 
     // Lock screen / sensitive signal clears immediately despite editing = true.
@@ -447,6 +450,7 @@ fn request_delayed_paste_hides_first_then_rechecks_and_dispatches_once() {
     let rt = DaemonRuntime::new(RuntimeDeps {
         config: Config {
             quick_paste_enabled: true,
+            auto_expand_draft: false,
             ..Config::default()
         },
         audio: Arc::new(audio),
@@ -486,6 +490,7 @@ fn request_delayed_paste_hides_first_then_rechecks_and_dispatches_once() {
     let rt2 = DaemonRuntime::new(RuntimeDeps {
         config: Config {
             quick_paste_enabled: true,
+            auto_expand_draft: false,
             ..Config::default()
         },
         audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
@@ -512,5 +517,52 @@ fn request_delayed_paste_hides_first_then_rechecks_and_dispatches_once() {
     assert_eq!(
         rt2.handle_ipc(IpcRequest::Status).status.unwrap().phase,
         SessionPhase::PendingDraft
+    );
+}
+
+#[test]
+fn auto_expand_draft_opens_draft_bar_directly_with_pending_hint() {
+    let sink = CollectingUiSink::new();
+    let delivery = FakeDeliveryBackend::new();
+    delivery.set_mime_types(Ok("image/png\n".to_owned()));
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: Config {
+            quick_paste_enabled: true,
+            auto_expand_draft: true,
+            ..Config::default()
+        },
+        audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+        asr: Arc::new(FakeAsrEngine::returning("图片剪贴板时的草稿")),
+        polish: None,
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: sink.clone(),
+        clock: Arc::new(|| 1_000),
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+
+    let expanded = sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { .. })
+    });
+    assert_eq!(delivery.paste_count(), 0);
+    match expanded {
+        UiSnapshot::ExpandedDraftBar { pending_hint, .. } => {
+            assert_eq!(pending_hint.as_deref(), Some("剪贴板含图片/文件"));
+        }
+        _ => unreachable!(),
+    }
+
+    // Explicit click on `粘贴 ↵` may overwrite the stale image clipboard for a regular target.
+    rt.handle_ui_command(UiCommand::RequestDelayedPaste);
+    assert!(matches!(sink.all().last(), Some(UiSnapshot::Hidden)));
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::CapsuleDispatched { .. })
+    });
+    assert_eq!(delivery.paste_count(), 1);
+    assert_eq!(
+        delivery.clipboard_text().as_deref(),
+        Some("图片剪贴板时的草稿")
     );
 }

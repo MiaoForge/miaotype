@@ -12,6 +12,9 @@ draft_ttl_secs = 60
 # 是否启用快速粘贴（默认关闭，仅建议在已实测验证的桌面与编辑区组合中显式开启）
 quick_paste_enabled = false
 
+# 落入待取草稿时是否直接展开方案 B 底部条（设为 false 则保留隐藏正文的折叠胶囊）
+auto_expand_draft = true
+
 # 本地 Qwen3-ASR 0.6B INT8 模型目录（只读使用，不自动联网下载）
 # model_dir = "/path/to/models/qwen3-asr-0.6b-int8"
 

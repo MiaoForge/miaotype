@@ -16,6 +16,7 @@ pub const DEFAULT_RECORDING_MAX_SECS: u64 = 60;
 pub const DEFAULT_DRAFT_TTL_SECS: u64 = 60;
 pub const DEFAULT_POLISH_TIMEOUT_MS: u64 = 8_000;
 pub const DEFAULT_ASR_NUM_THREADS: u32 = 6;
+pub const DEFAULT_AUTO_EXPAND_DRAFT: bool = true;
 
 /// Wrapper for sensitive values that never reveals contents through `Debug`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +49,9 @@ pub struct Config {
     pub recording_max_secs: u64,
     pub draft_ttl_secs: u64,
     pub quick_paste_enabled: bool,
+    /// When true, drafts landing in `PendingDraft` open the Scheme B bar directly
+    /// instead of requiring an extra click on the collapsed capsule.
+    pub auto_expand_draft: bool,
     pub model_dir: Option<PathBuf>,
     /// Optional path to `libsherpa-onnx-c-api.so` loaded dynamically at runtime.
     pub asr_runtime_lib: Option<PathBuf>,
@@ -63,6 +67,7 @@ impl Default for Config {
             recording_max_secs: DEFAULT_RECORDING_MAX_SECS,
             draft_ttl_secs: DEFAULT_DRAFT_TTL_SECS,
             quick_paste_enabled: false,
+            auto_expand_draft: DEFAULT_AUTO_EXPAND_DRAFT,
             model_dir: None,
             asr_runtime_lib: None,
             asr_num_threads: DEFAULT_ASR_NUM_THREADS,
@@ -461,6 +466,7 @@ api_key = 123456789
         assert_eq!(cfg.recording_max_secs, 60);
         assert_eq!(cfg.draft_ttl_secs, 60);
         assert!(!cfg.quick_paste_enabled);
+        assert!(cfg.auto_expand_draft);
         assert_eq!(cfg.asr_num_threads, 6);
         assert!(cfg.polish.is_none());
         assert!(!cfg.glossary.is_empty());

@@ -50,6 +50,7 @@ pub enum UiSnapshot {
         original_text: String,
         showing_original: bool,
         risk_summaries: Vec<String>,
+        pending_hint: Option<String>,
         remaining_ttl_secs: u64,
         editing: bool,
         delivery_attempts: u8,
@@ -86,6 +87,7 @@ impl fmt::Debug for UiSnapshot {
                 original_text,
                 showing_original,
                 risk_summaries,
+                pending_hint,
                 remaining_ttl_secs,
                 editing,
                 delivery_attempts,
@@ -95,6 +97,7 @@ impl fmt::Debug for UiSnapshot {
                 .field("original_chars", &original_text.chars().count())
                 .field("showing_original", showing_original)
                 .field("risk_count", &risk_summaries.len())
+                .field("has_pending_hint", &pending_hint.is_some())
                 .field("remaining_ttl_secs", remaining_ttl_secs)
                 .field("editing", editing)
                 .field("delivery_attempts", delivery_attempts)
@@ -297,7 +300,7 @@ impl DaemonRuntime {
                 let rt = self.clone();
                 thread::spawn(move || {
                     thread::sleep(Duration::from_millis(DELAYED_PASTE_FOCUS_MS));
-                    let _ = rt.trigger_paste();
+                    let _ = rt.trigger_paste_with_mode(true);
                 });
             }
             UiCommand::Discard => {
@@ -830,6 +833,10 @@ impl DaemonRuntime {
     }
 
     fn trigger_paste(&self) -> IpcResponse {
+        self.trigger_paste_with_mode(false)
+    }
+
+    fn trigger_paste_with_mode(&self, explicit_user_paste: bool) -> IpcResponse {
         let (quick_paste_enabled, start_window) = {
             let inner = self.inner.lock().unwrap();
             if inner.state_machine.pending_draft().is_none() {
@@ -844,9 +851,19 @@ impl DaemonRuntime {
         };
 
         // Re-check target window & clipboard outside the lock before single paste attempt.
-        let plan = self
+        let mut plan = self
             .delivery
             .evaluate_preconditions(quick_paste_enabled, start_window.as_ref());
+        // Explicit click on `粘贴 ↵` may overwrite a stale non-text clipboard (without restoring it),
+        // while still strictly honoring terminal/focus/lock/quick_paste_enabled checks.
+        if explicit_user_paste
+            && matches!(
+                plan.clipboard_state,
+                miaotype_core::ClipboardState::NonText | miaotype_core::ClipboardState::Uncertain
+            )
+        {
+            plan.clipboard_state = miaotype_core::ClipboardState::SafePlainText;
+        }
         let now = self.now_ms();
         let (paste_cmd, blocked_notice, status, snap) = {
             let mut inner = self.inner.lock().unwrap();
@@ -878,7 +895,11 @@ impl DaemonRuntime {
         self.ui_sink.send(snap);
 
         if let Some((session_id, text)) = paste_cmd {
-            let outcome = self.delivery.attempt_single_paste(&text);
+            let outcome = if explicit_user_paste {
+                self.delivery.attempt_explicit_paste(&text)
+            } else {
+                self.delivery.attempt_single_paste(&text)
+            };
             let done_now = self.now_ms();
             let (final_notice, final_status, final_snap) = {
                 let mut inner = self.inner.lock().unwrap();
@@ -1020,6 +1041,11 @@ impl DaemonRuntime {
                     }
                     _ => None,
                 });
+                if inner.state_machine.phase() == SessionPhase::PendingDraft
+                    && inner.config.auto_expand_draft
+                {
+                    inner.expanded = true;
+                }
                 apply_notice_actions(&mut inner, &actions, done_now);
                 (paste_cmd, build_ui_snapshot(&inner, done_now, 0.0))
             };
@@ -1100,17 +1126,23 @@ fn build_ui_snapshot(inner: &RuntimeInner, now_ms: u64, live_rms: f32) -> UiSnap
     if inner.expanded
         && let Some(draft) = inner.state_machine.pending_draft()
     {
-        let risk_summaries = draft
+        let risk_summaries: Vec<String> = draft
             .risk
             .findings()
             .iter()
             .map(|f| f.summary().to_owned())
             .collect();
+        let pending_hint = if risk_summaries.is_empty() {
+            pending_reason_hint(draft.pending_reason).map(str::to_owned)
+        } else {
+            None
+        };
         return UiSnapshot::ExpandedDraftBar {
             text: draft.active_text().to_owned(),
             original_text: draft.original_text.clone(),
             showing_original: draft.showing_original,
             risk_summaries,
+            pending_hint,
             remaining_ttl_secs: draft.remaining_ttl_ms.div_ceil(1_000),
             editing: draft.editing,
             delivery_attempts: draft.delivery_attempts,
@@ -1155,5 +1187,20 @@ fn build_ui_snapshot(inner: &RuntimeInner, now_ms: u64, live_rms: f32) -> UiSnap
             }
             UiSnapshot::Hidden
         }
+    }
+}
+
+fn pending_reason_hint(reason: miaotype_core::NotSentReason) -> Option<&'static str> {
+    use miaotype_core::NotSentReason;
+    match reason {
+        NotSentReason::NonTextClipboard => Some("剪贴板含图片/文件"),
+        NotSentReason::ClipboardUncertain => Some("剪贴板不确定"),
+        NotSentReason::TerminalTarget => Some("终端保护"),
+        NotSentReason::FocusChanged => Some("焦点已切换"),
+        NotSentReason::UncertainTarget => Some("目标未知"),
+        NotSentReason::RecordingLimitReached => Some("已达 60s 上限"),
+        NotSentReason::PolishDegraded => Some("整理已降级"),
+        NotSentReason::AlreadyAttempted => Some("已发出粘贴"),
+        NotSentReason::QuickPasteDisabled | NotSentReason::RiskFlagged => None,
     }
 }
