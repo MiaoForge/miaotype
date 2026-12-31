@@ -27,7 +27,7 @@
 | --- | --- |
 | [产品需求文档（PRD）](prd-zh.md) | 产品定位、用户预期、核心规则（R01–R09）与目标应用矩阵 |
 | [技术架构设计](design-zh.md) | 守护进程编排、三层文字管线、诚实投递状态机与隐私保护设计 |
-| [三端功能需求](desktop-features-zh.md) · [桌面设计](desktop-design-zh.md) · [任务与验收](desktop-goals-zh.md) | Linux、Windows、macOS 的统一体验、平台差异与迁移计划（待实施） |
+| [三端功能需求](desktop-features-zh.md) · [桌面设计](desktop-design-zh.md) · [任务与验收](desktop-goals-zh.md) | Linux、Windows、macOS 的统一体验、平台差异与迁移计划。另见 [Linux 共享客户端试用与验收](desktop-linux-zh.md) |
 | [功能支持清单](features-zh.md) | 逐项功能实现状态、启用条件、降级行为与实测范围说明 |
 | [视觉规范总览](assets/miaotype-design-spec.svg) | 图标、悬浮胶囊与草稿条矢量设计稿（预览图：[miaotype-design-spec-preview.png](assets/miaotype-design-spec-preview.png)） |
 | [示例配置](../config.example.toml) | 无私有路径的 `config.toml` 模板，受仓内测试持续校验 |
