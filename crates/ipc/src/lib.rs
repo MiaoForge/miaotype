@@ -8,7 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use miaotype_core::{Notice, StatusSnapshot};
+use miaotype_core::{Notice, SessionPhase, StatusSnapshot};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -107,6 +107,67 @@ pub enum IpcError {
     Io(#[from] std::io::Error),
     #[error("IPC serialization error: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+/// Non-sensitive status JSON payload formatted for Waybar `custom/*` modules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaybarStatus {
+    pub text: String,
+    pub alt: String,
+    pub class: Vec<String>,
+    pub tooltip: String,
+}
+
+/// Map an optional [`StatusSnapshot`] into a privacy-safe [`WaybarStatus`].
+///
+/// Never includes transcript text, clipboard contents, credentials, or window titles.
+pub fn format_waybar_status(status: Option<&StatusSnapshot>) -> WaybarStatus {
+    match status {
+        None => WaybarStatus {
+            text: "○".to_owned(),
+            alt: "offline".to_owned(),
+            class: vec!["miaotype-offline".to_owned()],
+            tooltip: "MiaoType · 离线".to_owned(),
+        },
+        Some(snap) => match snap.phase {
+            SessionPhase::Idle => WaybarStatus {
+                text: "◈".to_owned(),
+                alt: "idle".to_owned(),
+                class: vec!["miaotype-idle".to_owned()],
+                tooltip: "MiaoType · 就绪".to_owned(),
+            },
+            SessionPhase::Preparing | SessionPhase::Recording => WaybarStatus {
+                text: "●".to_owned(),
+                alt: "recording".to_owned(),
+                class: vec!["miaotype-recording".to_owned()],
+                tooltip: "MiaoType · 录音中…".to_owned(),
+            },
+            SessionPhase::Processing => WaybarStatus {
+                text: "◌".to_owned(),
+                alt: "processing".to_owned(),
+                class: vec!["miaotype-processing".to_owned()],
+                tooltip: "MiaoType · 整理中…".to_owned(),
+            },
+            SessionPhase::Delivering => WaybarStatus {
+                text: "◌".to_owned(),
+                alt: "processing".to_owned(),
+                class: vec!["miaotype-processing".to_owned()],
+                tooltip: "MiaoType · 投递中…".to_owned(),
+            },
+            SessionPhase::PendingDraft if snap.draft_risk_flagged => WaybarStatus {
+                text: "⚠".to_owned(),
+                alt: "risk".to_owned(),
+                class: vec!["miaotype-risk".to_owned()],
+                tooltip: "MiaoType · 草稿待核对".to_owned(),
+            },
+            SessionPhase::PendingDraft => WaybarStatus {
+                text: "▤".to_owned(),
+                alt: "pending".to_owned(),
+                class: vec!["miaotype-pending".to_owned()],
+                tooltip: "MiaoType · 草稿待取".to_owned(),
+            },
+        },
+    }
 }
 
 /// Resolve the Unix socket path (`MIAOTYPE_SOCKET` override or `$XDG_RUNTIME_DIR/miaotype/miaotyped.sock`).
@@ -221,5 +282,61 @@ mod tests {
             send_request(missing, IpcRequest::Ping),
             Err(IpcError::Offline)
         ));
+    }
+
+    #[test]
+    fn format_waybar_status_maps_all_phases_without_leaking_content() {
+        let make = |phase: SessionPhase, risk: bool| StatusSnapshot {
+            phase,
+            active_session_id: Some(SessionId(42)),
+            recording_elapsed_ms: Some(1_000),
+            draft_remaining_ttl_ms: Some(30_000),
+            draft_editing: false,
+            draft_risk_flagged: risk,
+            delivery_attempts: 0,
+        };
+
+        let cases = [
+            (None, "offline", "miaotype-offline"),
+            (
+                Some(make(SessionPhase::Idle, false)),
+                "idle",
+                "miaotype-idle",
+            ),
+            (
+                Some(make(SessionPhase::Preparing, false)),
+                "recording",
+                "miaotype-recording",
+            ),
+            (
+                Some(make(SessionPhase::Recording, false)),
+                "recording",
+                "miaotype-recording",
+            ),
+            (
+                Some(make(SessionPhase::Processing, false)),
+                "processing",
+                "miaotype-processing",
+            ),
+            (
+                Some(make(SessionPhase::PendingDraft, false)),
+                "pending",
+                "miaotype-pending",
+            ),
+            (
+                Some(make(SessionPhase::PendingDraft, true)),
+                "risk",
+                "miaotype-risk",
+            ),
+        ];
+
+        for (snap, expected_alt, expected_class) in cases {
+            let wb = format_waybar_status(snap.as_ref());
+            assert_eq!(wb.alt, expected_alt);
+            assert_eq!(wb.class, vec![expected_class.to_owned()]);
+            let json = serde_json::to_string(&wb).unwrap();
+            assert!(!json.contains("session_id"));
+            assert!(wb.tooltip.starts_with("MiaoType"));
+        }
     }
 }

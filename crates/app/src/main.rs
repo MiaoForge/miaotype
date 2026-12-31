@@ -13,21 +13,23 @@ use std::time::Duration;
 
 use miaotype_app::lock_screen::spawn_lock_screen_watcher;
 use miaotype_app::mpris::DbusMprisController;
+use miaotype_app::portal::spawn_global_shortcuts_watcher;
 use miaotype_app::runtime::{
     DaemonRuntime, NoopUiSink, RuntimeDeps, UiCommand, UiSink, default_monotonic_clock,
 };
 use miaotype_app::settings_ui::SettingsBackend;
+use miaotype_app::tray::spawn_tray;
 use miaotype_app::ui::{ChannelUiSink, demo_snapshot, run_gtk_loop, run_settings_demo};
 use miaotype_asr::{
     AsrEngine, AsrError, SherpaQwen3AsrEngine, SherpaQwen3Config, inspect_qwen3_asr_model_dir,
 };
 use miaotype_audio::SystemAudioCapture;
 use miaotype_core::{
-    Config, OpenAiCompatibleProvider, PolishProvider, UsageStats, default_stats_path,
+    Config, OpenAiCompatibleProvider, PolishProvider, SessionPhase, UsageStats, default_stats_path,
     today_local_date_string,
 };
 use miaotype_delivery::WaylandDeliveryBackend;
-use miaotype_ipc::default_socket_path;
+use miaotype_ipc::{IpcRequest, default_socket_path};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
 
@@ -285,6 +287,7 @@ fn main() -> ExitCode {
         };
     }
 
+    let portal_enabled = config.features.global_shortcuts_portal_enabled;
     let (sink, rx) = ChannelUiSink::pair();
     let runtime = build_runtime(config, config_path, Arc::new(sink));
 
@@ -294,6 +297,36 @@ fn main() -> ExitCode {
         move || lock_rt.handle_ui_command(UiCommand::SensitiveOrLock),
         Arc::clone(&stop_flag),
     );
+
+    let _portal_watcher = if portal_enabled {
+        let toggle_rt = runtime.clone();
+        let cmd_rt = runtime.clone();
+        spawn_global_shortcuts_watcher(
+            Arc::clone(&stop_flag),
+            move || {
+                let _ = toggle_rt.handle_ipc(IpcRequest::Toggle);
+            },
+            move || {
+                let _ = cmd_rt.handle_ipc(IpcRequest::CommandToggle);
+            },
+        )
+    } else {
+        None
+    };
+
+    let tray_toggle_rt = runtime.clone();
+    let tray_show_rt = runtime.clone();
+    let tray_handle = spawn_tray(
+        runtime.open_settings_flag(),
+        Arc::clone(&stop_flag),
+        move || {
+            let _ = tray_toggle_rt.handle_ipc(IpcRequest::Toggle);
+        },
+        move || {
+            let _ = tray_show_rt.handle_ipc(IpcRequest::Show);
+        },
+    )
+    .map(Arc::new);
 
     let ipc_rt = runtime.clone();
     let ipc_stop = Arc::clone(&stop_flag);
@@ -309,6 +342,8 @@ fn main() -> ExitCode {
     let cfg_rt = runtime.clone();
     let save_rt = runtime.clone();
     let stats_rt = runtime.clone();
+    let tray_tick_handle = tray_handle.clone();
+    let last_tray_state = std::cell::Cell::new((SessionPhase::Idle, false));
     let live_rms = runtime.live_rms_atomic();
     let open_settings_flag = runtime.open_settings_flag();
     let settings_backend = SettingsBackend {
@@ -325,9 +360,25 @@ fn main() -> ExitCode {
         open_settings_flag,
         Some(settings_backend),
         move |cmd| cmd_rt.handle_ui_command(cmd),
-        move || tick_rt.tick(),
+        move || {
+            tick_rt.tick();
+            if let Some(ref tray) = tray_tick_handle
+                && let Some(status) = tick_rt.handle_ipc(IpcRequest::Ping).status
+            {
+                let next = (status.phase, status.draft_risk_flagged);
+                if next != last_tray_state.get() {
+                    last_tray_state.set(next);
+                    tray.update_status(next.0, next.1);
+                }
+            }
+        },
     );
 
+    if let Some(tray) = tray_handle
+        && let Ok(owned) = Arc::try_unwrap(tray)
+    {
+        owned.shutdown();
+    }
     stop_flag.store(true, Ordering::Release);
     let _ = ipc_thread.join();
     runtime.shutdown();

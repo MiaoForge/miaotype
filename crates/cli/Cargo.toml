@@ -18,3 +18,4 @@ miaotype-delivery = { path = "../delivery" }
 miaotype-ipc = { path = "../ipc" }
 serde.workspace = true
 serde_json.workspace = true
+zbus.workspace = true

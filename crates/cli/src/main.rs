@@ -16,7 +16,7 @@ use miaotype_core::{
 use miaotype_delivery::{DeliveryBackend, WaylandDeliveryBackend};
 use miaotype_ipc::{
     EXIT_DAEMON_OFFLINE, EXIT_ERROR, EXIT_OK, EXIT_USAGE, IpcError, IpcRequest, IpcResponse,
-    default_socket_path, send_request,
+    default_socket_path, format_waybar_status, send_request,
 };
 use serde::Serialize;
 
@@ -288,6 +288,32 @@ fn run_doctor(config_override: Option<PathBuf>) -> DoctorReport {
         ),
     });
 
+    let portal_enabled = loaded_config
+        .as_ref()
+        .is_some_and(|c| c.features.global_shortcuts_portal_enabled);
+    let portal_version = query_global_shortcuts_portal_version();
+    checks.push(DoctorCheck {
+        name: "portal_shortcuts",
+        status: if !portal_enabled {
+            CheckStatus::Unconfigured
+        } else if portal_version.is_some_and(|v| v >= 1) {
+            CheckStatus::Ready
+        } else {
+            CheckStatus::Unavailable
+        },
+        detail: match (portal_enabled, portal_version) {
+            (false, Some(v)) => {
+                format!("disabled in config (portal GlobalShortcuts v{v} available)")
+            }
+            (false, None) => "disabled in config (portal GlobalShortcuts not detected)".to_owned(),
+            (true, Some(v)) if v >= 1 => {
+                format!("portal GlobalShortcuts v{v} available (read-only probe)")
+            }
+            (true, Some(v)) => format!("portal GlobalShortcuts v{v} is older than v1"),
+            (true, None) => "enabled in config, but portal GlobalShortcuts not detected".to_owned(),
+        },
+    });
+
     // Daemon IPC socket reachability (read-only ping).
     let sock = default_socket_path();
     let daemon_status = match send_request(&sock, IpcRequest::Ping) {
@@ -417,8 +443,140 @@ fn exit_code_from_i32(code: i32) -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: miaotype <start|stop|toggle|command [--socket <path>]|cancel|status [--json]|show|paste|discard|settings [--socket <path>]|doctor [--config <path>] [--json]|glossary <add <term>|alias <from> <to>|list> [--config <path>] [--socket <path>]|models <list|download <id> [--mirror]> [--models-dir <dir>]>"
+        "usage: miaotype <start|stop|toggle|command [--socket <path>]|cancel|status [--json|--waybar] [--watch] [--socket <path>]|show|paste|discard|settings [--socket <path>]|doctor [--config <path>] [--json]|glossary <add <term>|alias <from> <to>|list> [--config <path>] [--socket <path>]|models <list|download <id> [--mirror]> [--models-dir <dir>]>"
     );
+}
+
+fn query_global_shortcuts_portal_version() -> Option<u32> {
+    let conn = zbus::blocking::Connection::session().ok()?;
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.freedesktop.portal.GlobalShortcuts", "version"),
+        )
+        .ok()?;
+    let val: zbus::zvariant::OwnedValue = reply.body().deserialize().ok()?;
+    val.downcast_ref::<u32>().ok()
+}
+
+struct StatusArgs {
+    json: bool,
+    waybar: bool,
+    watch: bool,
+    socket: Option<PathBuf>,
+}
+
+fn parse_status_args(args: &[String]) -> Result<StatusArgs, String> {
+    let mut out = StatusArgs {
+        json: false,
+        waybar: false,
+        watch: false,
+        socket: None,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                out.json = true;
+                i += 1;
+            }
+            "--waybar" => {
+                out.waybar = true;
+                i += 1;
+            }
+            "--watch" => {
+                out.watch = true;
+                i += 1;
+            }
+            "--socket" => {
+                let next = args.get(i + 1).ok_or("--socket requires a path")?;
+                if next.trim().is_empty() {
+                    return Err("--socket requires a non-empty path".to_owned());
+                }
+                out.socket = Some(PathBuf::from(next));
+                i += 2;
+            }
+            other => return Err(format!("unknown status flag: {other}")),
+        }
+    }
+    if out.json && out.waybar {
+        return Err("cannot combine --json and --waybar".to_owned());
+    }
+    Ok(out)
+}
+
+fn run_status(args: StatusArgs) -> ExitCode {
+    use std::io::Write;
+    let sock = args.socket.unwrap_or_else(default_socket_path);
+
+    if args.waybar {
+        if !args.watch {
+            let resp = send_request(&sock, IpcRequest::Status).ok();
+            let wb = format_waybar_status(resp.as_ref().and_then(|r| r.status.as_ref()));
+            println!(
+                "{}",
+                serde_json::to_string(&wb).expect("serialize waybar status")
+            );
+            return exit_code_from_i32(EXIT_OK);
+        }
+        let mut last_line: Option<String> = None;
+        loop {
+            let resp = send_request(&sock, IpcRequest::Status).ok();
+            let wb = format_waybar_status(resp.as_ref().and_then(|r| r.status.as_ref()));
+            let line = serde_json::to_string(&wb).expect("serialize waybar status");
+            if last_line.as_deref() != Some(line.as_str()) {
+                let _ = writeln!(std::io::stdout(), "{line}");
+                let _ = std::io::stdout().flush();
+                last_line = Some(line);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+
+    if args.watch {
+        let mut last_key: Option<(bool, i32, String)> = None;
+        loop {
+            let resp = match send_request(&sock, IpcRequest::Status) {
+                Ok(r) => r,
+                Err(IpcError::Offline) => IpcResponse {
+                    ok: false,
+                    exit_code: EXIT_DAEMON_OFFLINE,
+                    notice: None,
+                    message: Some("miaotyped is offline".to_owned()),
+                    status: None,
+                },
+                Err(err) => IpcResponse::error(err.to_string()),
+            };
+            let phase_key = match &resp.status {
+                Some(s) => format!(
+                    "{:?}:{}:{}:{}:{}",
+                    s.phase,
+                    s.active_session_id.map(|id| id.0).unwrap_or(0),
+                    s.draft_risk_flagged,
+                    s.draft_editing,
+                    s.delivery_attempts
+                ),
+                None => "none".to_owned(),
+            };
+            let key = (resp.ok, resp.exit_code, phase_key);
+            if last_key.as_ref() != Some(&key) {
+                if args.json {
+                    let line = serde_json::to_string(&resp).expect("serialize status response");
+                    let _ = writeln!(std::io::stdout(), "{line}");
+                } else {
+                    print_ipc_response(&resp, false);
+                }
+                let _ = std::io::stdout().flush();
+                last_key = Some(key);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+
+    dispatch_ipc_to(Some(sock), IpcRequest::Status, args.json)
 }
 
 enum ModelsSubcmd {
@@ -821,10 +979,10 @@ fn main() -> ExitCode {
                 exit_code_from_i32(EXIT_USAGE)
             }
         },
-        "status" => match rest {
-            [] => dispatch_ipc(IpcRequest::Status, false),
-            [flag] if flag == "--json" => dispatch_ipc(IpcRequest::Status, true),
-            _ => {
+        "status" => match parse_status_args(rest) {
+            Ok(status_args) => run_status(status_args),
+            Err(msg) => {
+                eprintln!("{msg}");
                 print_usage();
                 exit_code_from_i32(EXIT_USAGE)
             }

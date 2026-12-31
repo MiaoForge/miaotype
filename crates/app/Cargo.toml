@@ -17,6 +17,7 @@ layer-shell = ["dep:gtk4-layer-shell"]
 [dependencies]
 gtk4 = { version = "0.9", features = ["v4_12"] }
 gtk4-layer-shell = { version = "0.4", optional = true }
+ksni.workspace = true
 miaotype-asr = { path = "../asr" }
 miaotype-audio = { path = "../audio" }
 miaotype-core = { path = "../core" }
