@@ -431,6 +431,16 @@ impl SessionStateMachine {
         }
     }
 
+    /// Restore a saved draft back into `PendingDraft` (for lossless voice-edit rollback
+    /// and committing an in-place revision while preserving `original_text` and attempts).
+    pub fn restore_pending_draft(&mut self, mut draft: Draft, now_ms: u64) {
+        draft.remaining_ttl_ms = self.config.draft_ttl_ms;
+        draft.last_tick_ms = now_ms;
+        draft.editing = false;
+        draft.showing_original = false;
+        self.state = InternalState::PendingDraft { draft };
+    }
+
     pub fn recent_draft(&self) -> Option<&Draft> {
         self.recent_draft.as_ref()
     }

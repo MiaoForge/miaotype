@@ -25,9 +25,10 @@ pub use pipeline::{
 };
 pub use polish::{
     FakePolishProvider, OpenAiCompatibleProvider, PolishDegradeReason, PolishOutcome,
-    PolishProvider, PolishRequest, PolishResponse, SYSTEM_PROMPT, build_quick_ask_prompt,
-    build_selection_command_prompt, build_system_prompt, polish_with_fallback,
-    polish_with_fallback_styled, sanitize_polish_output, style_preview_sample,
+    PolishProvider, PolishRequest, PolishResponse, SYSTEM_PROMPT, build_draft_edit_prompt,
+    build_quick_ask_prompt, build_selection_command_prompt, build_system_prompt,
+    polish_with_fallback, polish_with_fallback_styled, sanitize_polish_output,
+    style_preview_sample,
 };
 pub use risk::{ChangeDirection, RiskAssessment, RiskFinding, RiskKind, assess_risk};
 pub use state::{

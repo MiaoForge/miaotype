@@ -297,6 +297,7 @@ pub fn list_input_devices() -> Vec<AudioInputDevice> {
         return Vec::new();
     }
     let default_name = Command::new("pactl")
+        .env("LC_ALL", "C")
         .args(["get-default-source"])
         .stdin(Stdio::null())
         .output()
@@ -306,6 +307,7 @@ pub fn list_input_devices() -> Vec<AudioInputDevice> {
         .filter(|s| !s.is_empty());
 
     let verbose = Command::new("pactl")
+        .env("LC_ALL", "C")
         .args(["list", "sources"])
         .stdin(Stdio::null())
         .output()
@@ -313,10 +315,14 @@ pub fn list_input_devices() -> Vec<AudioInputDevice> {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
     if let Some(out) = verbose {
-        return parse_pactl_sources(&out, default_name.as_deref());
+        let parsed = parse_pactl_sources(&out, default_name.as_deref());
+        if !parsed.is_empty() {
+            return parsed;
+        }
     }
 
     let short = Command::new("pactl")
+        .env("LC_ALL", "C")
         .args(["list", "short", "sources"])
         .stdin(Stdio::null())
         .output()
@@ -443,7 +449,15 @@ impl SystemAudioCapture {
         target_device: Option<&str>,
         on_event: AudioEventCallback,
     ) -> Result<CaptureHandle, AudioError> {
-        let (_kind, mut child) = self.spawn_backend(target_device)?;
+        let (_kind, child) = self.spawn_backend(target_device)?;
+        self.wrap_child_handle(child, on_event)
+    }
+
+    fn wrap_child_handle(
+        &self,
+        mut child: Child,
+        on_event: AudioEventCallback,
+    ) -> Result<CaptureHandle, AudioError> {
         let mut stdout = child.stdout.take().ok_or_else(|| AudioError::SpawnFailed {
             reason: "missing stdout pipe on capture child".to_owned(),
         })?;
@@ -563,19 +577,63 @@ impl AudioCapture for SystemAudioCapture {
         on_event: AudioEventCallback,
     ) -> Result<CaptureStartResult, AudioError> {
         let cleaned = device.map(str::trim).filter(|s| !s.is_empty());
-        let (target_device, fell_back_to_default) = match cleaned {
-            None => (None, false),
-            Some(req) if command_in_path("pactl") => {
+        if let Some(req) = cleaned {
+            if command_in_path("pactl") {
                 let devices = list_input_devices();
-                resolve_capture_device(Some(req), fallback_to_default, &devices)?
+                let (target_device, fell_back_to_default) =
+                    resolve_capture_device(Some(req), fallback_to_default, &devices)?;
+                let handle = self.start_resolved(target_device.as_deref(), on_event)?;
+                return Ok(CaptureStartResult {
+                    handle,
+                    fell_back_to_default,
+                    used_device: target_device,
+                });
             }
-            Some(req) => (Some(req.to_owned()), false),
-        };
-        let handle = self.start_resolved(target_device.as_deref(), on_event)?;
+            // Without `pactl`, attempt the requested target directly; if spawning fails
+            // and fallback is enabled, retry on the system default source.
+            match self.spawn_backend(Some(req)) {
+                Ok((_kind, mut child)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    if let Ok(Some(_)) = child.try_wait() {
+                        if fallback_to_default {
+                            let handle = self.start_resolved(None, on_event)?;
+                            return Ok(CaptureStartResult {
+                                handle,
+                                fell_back_to_default: true,
+                                used_device: None,
+                            });
+                        }
+                        return Err(AudioError::DeviceUnavailable {
+                            device: req.to_owned(),
+                        });
+                    }
+                    let handle = self.wrap_child_handle(child, on_event)?;
+                    return Ok(CaptureStartResult {
+                        handle,
+                        fell_back_to_default: false,
+                        used_device: Some(req.to_owned()),
+                    });
+                }
+                Err(_) if fallback_to_default => {
+                    let handle = self.start_resolved(None, on_event)?;
+                    return Ok(CaptureStartResult {
+                        handle,
+                        fell_back_to_default: true,
+                        used_device: None,
+                    });
+                }
+                Err(_) => {
+                    return Err(AudioError::DeviceUnavailable {
+                        device: req.to_owned(),
+                    });
+                }
+            }
+        }
+        let handle = self.start_resolved(None, on_event)?;
         Ok(CaptureStartResult {
             handle,
-            fell_back_to_default,
-            used_device: target_device,
+            fell_back_to_default: false,
+            used_device: None,
         })
     }
 }

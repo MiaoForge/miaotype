@@ -1298,15 +1298,24 @@ fn preparing_timeout_releases_capture_without_hanging() {
 
 #[derive(Default)]
 struct FakeMpris {
-    playing: Mutex<Vec<String>>,
-    paused_calls: Mutex<Vec<Vec<String>>>,
-    resumed_calls: Mutex<Vec<Vec<String>>>,
+    playing: Mutex<Vec<miaotype_app::mpris::PausedPlayer>>,
+    paused_calls: Mutex<Vec<Vec<miaotype_app::mpris::PausedPlayer>>>,
+    resumed_calls: Mutex<Vec<Vec<miaotype_app::mpris::PausedPlayer>>>,
 }
 
 impl FakeMpris {
     fn with_playing(players: &[&str]) -> Arc<Self> {
         Arc::new(Self {
-            playing: Mutex::new(players.iter().map(|s| (*s).to_owned()).collect()),
+            playing: Mutex::new(
+                players
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| miaotype_app::mpris::PausedPlayer {
+                        bus_name: (*s).to_owned(),
+                        owner: format!(":1.{}", 100 + i),
+                    })
+                    .collect(),
+            ),
             paused_calls: Mutex::new(Vec::new()),
             resumed_calls: Mutex::new(Vec::new()),
         })
@@ -1314,13 +1323,13 @@ impl FakeMpris {
 }
 
 impl miaotype_app::mpris::MprisController for FakeMpris {
-    fn pause_playing(&self) -> Vec<String> {
+    fn pause_playing(&self) -> Vec<miaotype_app::mpris::PausedPlayer> {
         let list = self.playing.lock().unwrap().clone();
         self.paused_calls.lock().unwrap().push(list.clone());
         list
     }
 
-    fn resume_paused(&self, players: &[String]) {
+    fn resume_paused(&self, players: &[miaotype_app::mpris::PausedPlayer]) {
         self.resumed_calls.lock().unwrap().push(players.to_vec());
     }
 }
@@ -1439,16 +1448,35 @@ fn mpris_pauses_on_record_and_resumes_on_stop_or_cancel_when_enabled() {
     sink.wait_for(Duration::from_secs(2), |s| {
         matches!(s, UiSnapshot::ExpandedDraftBar { .. })
     });
+    // Resume runs asynchronously after capture stops; wait briefly for background thread.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while mpris.resumed_calls.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(
         mpris.resumed_calls.lock().unwrap().as_slice(),
-        &[vec!["org.mpris.MediaPlayer2.spotify".to_owned()]]
+        &[vec![miaotype_app::mpris::PausedPlayer {
+            bus_name: "org.mpris.MediaPlayer2.spotify".to_owned(),
+            owner: ":1.100".to_owned(),
+        }]]
     );
     rt_on.handle_ui_command(UiCommand::Discard);
 
-    // Cancel path also resumes.
+    // Cancel path also resumes asynchronously.
     assert_eq!(rt_on.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
     assert_eq!(mpris.paused_calls.lock().unwrap().len(), 2);
     rt_on.handle_ui_command(UiCommand::Cancel);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while mpris.resumed_calls.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(mpris.resumed_calls.lock().unwrap().len(), 2);
+
+    // Screen lock MUST NOT resume playback.
+    assert_eq!(rt_on.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(mpris.paused_calls.lock().unwrap().len(), 3);
+    rt_on.handle_ui_command(UiCommand::SensitiveOrLock);
+    thread::sleep(Duration::from_millis(60));
     assert_eq!(mpris.resumed_calls.lock().unwrap().len(), 2);
 }
 
@@ -1723,4 +1751,206 @@ fn cancelling_draft_voice_edit_restores_original_draft_losslessly() {
         rt.handle_ipc(IpcRequest::Status).status.unwrap().phase,
         SessionPhase::PendingDraft
     );
+}
+
+struct BlockingOnSecondPolish {
+    calls: Mutex<usize>,
+    entered: Arc<(Mutex<bool>, Condvar)>,
+    release: Arc<(Mutex<bool>, Condvar)>,
+    reply_on_second: Result<String, miaotype_core::PolishDegradeReason>,
+}
+
+impl miaotype_core::PolishProvider for BlockingOnSecondPolish {
+    fn polish(
+        &self,
+        _request: &miaotype_core::PolishRequest,
+    ) -> Result<miaotype_core::PolishResponse, miaotype_core::PolishDegradeReason> {
+        let idx = {
+            let mut g = self.calls.lock().unwrap();
+            *g += 1;
+            *g
+        };
+        if idx == 1 {
+            return Ok(miaotype_core::PolishResponse {
+                text: "初版草稿".to_owned(),
+            });
+        }
+        {
+            let (m, cv) = &*self.entered;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        {
+            let (m, cv) = &*self.release;
+            let mut done = m.lock().unwrap();
+            while !*done {
+                done = cv.wait(done).unwrap();
+            }
+        }
+        self.reply_on_second
+            .clone()
+            .map(|text| miaotype_core::PolishResponse { text })
+    }
+}
+
+#[test]
+fn cancel_during_blocked_llm_draft_edit_restores_original_draft_and_ignores_late_result() {
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let polish = Arc::new(BlockingOnSecondPolish {
+        calls: Mutex::new(0),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        reply_on_second: Ok("迟到修订结果绝不应覆盖".to_owned()),
+    });
+    let clock = Arc::new(AtomicU64::new(100));
+    let clock_fn: miaotype_app::runtime::ClockFn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    let sink = CollectingUiSink::new();
+    let cfg = Config {
+        polish: Some(miaotype_core::PolishConfig {
+            enabled: true,
+            endpoint: "http://127.0.0.1:18080/v1".to_owned(),
+            model: "local".to_owned(),
+            api_key_env: None,
+            api_key: None,
+            timeout_ms: 5000,
+            allow_remote: false,
+        }),
+        ..Config::default()
+    };
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+        asr: Arc::new(FakeAsrEngine::returning("原始口述")),
+        polish: Some(polish),
+        delivery: Arc::new(FakeDeliveryBackend::new()),
+        ui_sink: Arc::clone(&sink) as Arc<dyn UiSink>,
+        clock: clock_fn,
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    sink.wait_for(
+        Duration::from_secs(2),
+        |s| matches!(s, UiSnapshot::ExpandedDraftBar { text, .. } if text == "初版草稿"),
+    );
+
+    rt.handle_ui_command(UiCommand::ToggleDraftVoiceEdit);
+    rt.handle_ui_command(UiCommand::ToggleDraftVoiceEdit);
+
+    // Wait until worker is blocked inside LLM call.
+    {
+        let (m, cv) = &*entered;
+        let mut guard = m.lock().unwrap();
+        while !*guard {
+            guard = cv.wait_timeout(guard, Duration::from_secs(2)).unwrap().0;
+        }
+    }
+
+    // Cancel while LLM is still blocked -> MUST restore original draft immediately.
+    rt.handle_ui_command(UiCommand::Cancel);
+    assert_eq!(
+        rt.handle_ipc(IpcRequest::Status).status.unwrap().phase,
+        SessionPhase::PendingDraft
+    );
+
+    // Unblock late LLM completion -> MUST NOT overwrite the restored draft.
+    {
+        let (m, cv) = &*release;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    thread::sleep(Duration::from_millis(80));
+    let events = sink.all();
+    assert!(!events.iter().any(|s| matches!(
+        s,
+        UiSnapshot::ExpandedDraftBar { text, .. } if text.contains("迟到修订结果")
+    )));
+    assert!(matches!(
+        events.last(),
+        Some(UiSnapshot::ExpandedDraftBar { text, .. }) if text == "初版草稿"
+    ));
+}
+
+#[test]
+fn lock_during_blocked_llm_draft_edit_never_resurrects_draft_on_late_failure_or_completion() {
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let polish = Arc::new(BlockingOnSecondPolish {
+        calls: Mutex::new(0),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        reply_on_second: Err(miaotype_core::PolishDegradeReason::Timeout),
+    });
+    let clock = Arc::new(AtomicU64::new(100));
+    let clock_fn: miaotype_app::runtime::ClockFn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    let sink = CollectingUiSink::new();
+    let cfg = Config {
+        polish: Some(miaotype_core::PolishConfig {
+            enabled: true,
+            endpoint: "http://127.0.0.1:18080/v1".to_owned(),
+            model: "local".to_owned(),
+            api_key_env: None,
+            api_key: None,
+            timeout_ms: 5000,
+            allow_remote: false,
+        }),
+        ..Config::default()
+    };
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+        asr: Arc::new(FakeAsrEngine::returning("敏感草稿原文")),
+        polish: Some(polish),
+        delivery: Arc::new(FakeDeliveryBackend::new()),
+        ui_sink: Arc::clone(&sink) as Arc<dyn UiSink>,
+        clock: clock_fn,
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { .. })
+    });
+
+    rt.handle_ui_command(UiCommand::ToggleDraftVoiceEdit);
+    rt.handle_ui_command(UiCommand::ToggleDraftVoiceEdit);
+    {
+        let (m, cv) = &*entered;
+        let mut guard = m.lock().unwrap();
+        while !*guard {
+            guard = cv.wait_timeout(guard, Duration::from_secs(2)).unwrap().0;
+        }
+    }
+
+    // Lock screen clears memory and discards the rollback copy completely.
+    rt.session_locked_flag().store(true, Ordering::Release);
+    rt.handle_ui_command(UiCommand::SensitiveOrLock);
+    assert_eq!(
+        rt.handle_ipc(IpcRequest::Status).status.unwrap().phase,
+        SessionPhase::Idle
+    );
+
+    // Late LLM failure MUST NOT resurrect the cleared draft.
+    {
+        let (m, cv) = &*release;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        rt.handle_ipc(IpcRequest::Status).status.unwrap().phase,
+        SessionPhase::Idle
+    );
+    assert!(matches!(sink.all().last(), Some(UiSnapshot::Hidden)));
 }

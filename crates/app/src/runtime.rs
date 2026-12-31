@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::mpris::{MprisController, NoopMprisController};
+use crate::mpris::{MprisController, NoopMprisController, PausedPlayer};
 use miaotype_asr::AsrEngine;
 use miaotype_audio::{
     AudioCapture, AudioError, AudioEvent, CaptureHandle, SilenceConfig, analyze_and_trim_audio,
@@ -239,7 +239,7 @@ struct RuntimeInner {
     state_machine: SessionStateMachine,
     active_capture: Option<(SessionId, CaptureHandle)>,
     active_command: Option<(SessionId, CommandContext)>,
-    mpris_paused_players: Vec<String>,
+    mpris_paused_players: Vec<PausedPlayer>,
     preparing_started_at: Option<(SessionId, u64)>,
     start_window: Option<WindowRef>,
     expanded: bool,
@@ -324,13 +324,18 @@ impl DaemonRuntime {
         Arc::clone(&self.session_locked)
     }
 
-    fn resume_mpris_if_any(&self) {
+    fn resume_mpris_async(&self) {
         let players = {
             let mut inner = self.inner.lock().unwrap();
             std::mem::take(&mut inner.mpris_paused_players)
         };
         if !players.is_empty() {
-            self.mpris.resume_paused(&players);
+            let mpris = Arc::clone(&self.mpris);
+            let _ = thread::Builder::new()
+                .name("miaotype-mpris-resume".to_owned())
+                .spawn(move || {
+                    mpris.resume_paused(&players);
+                });
         }
     }
 
@@ -713,9 +718,6 @@ impl DaemonRuntime {
         };
         let expired_preparing_handle_stopped = expired_preparing_handle.is_some();
         drop(expired_preparing_handle);
-        if stop_capture.0.is_some() || expired_preparing_handle_stopped {
-            self.resume_mpris_if_any();
-        }
 
         // Probe plain clipboard outside the lock only every 3rd tick during the 10s watch window.
         if let Some((pasted_text, baseline_clipboard)) = watch_probe
@@ -742,9 +744,13 @@ impl DaemonRuntime {
                 self.finish_capture_and_spawn_processing(sid, handle);
             } else {
                 drop(handle);
+                self.resume_mpris_async();
             }
         } else if let Some((_, handle)) = stop_capture.0 {
             drop(handle);
+            self.resume_mpris_async();
+        } else if expired_preparing_handle_stopped {
+            self.resume_mpris_async();
         }
     }
 
@@ -769,7 +775,7 @@ impl DaemonRuntime {
             inner.active_capture.take().map(|(_, h)| h)
         };
         drop(handle);
-        self.resume_mpris_if_any();
+        self.resume_mpris_async();
         self.live_rms_bits
             .store(0.0f32.to_bits(), Ordering::Release);
         self.ui_sink.send(UiSnapshot::Hidden);
@@ -1040,14 +1046,16 @@ impl DaemonRuntime {
         // Capture starting window reference outside the lock.
         let win_ref = self.delivery.capture_window_ref();
         let now = self.now_ms();
-        let preflight = if self.session_locked.load(Ordering::Acquire) {
-            Err(BlockedReason::SensitiveOrLocked)
-        } else {
-            Ok(())
-        };
 
         let (actions, status_after, snap) = {
             let mut inner = self.inner.lock().unwrap();
+            // Check session_locked under the SAME lock as the state transition to close
+            // any race with concurrent lock-screen signals.
+            let preflight = if self.session_locked.load(Ordering::Acquire) {
+                Err(BlockedReason::SensitiveOrLocked)
+            } else {
+                Ok(())
+            };
             let ev = if is_toggle {
                 Event::Toggle {
                     now_ms: now,
@@ -1107,7 +1115,6 @@ impl DaemonRuntime {
                 inner.active_capture.take()
             };
             if let Some((sid, handle)) = stopped {
-                self.resume_mpris_if_any();
                 self.finish_capture_and_spawn_processing(sid, handle);
             }
             return IpcResponse::ok_notice(Notice::Processing, Some(status_after));
@@ -1315,7 +1322,6 @@ impl DaemonRuntime {
         self.ui_sink.send(snap);
 
         if let Some((sid, handle)) = handle_opt {
-            self.resume_mpris_if_any();
             self.finish_capture_and_spawn_processing(sid, handle);
             return IpcResponse::ok_notice(Notice::Processing, Some(status));
         }
@@ -1346,7 +1352,7 @@ impl DaemonRuntime {
             (handle, build_ui_snapshot(&inner, now, 0.0))
         };
         drop(handle);
-        self.resume_mpris_if_any();
+        self.resume_mpris_async();
         self.live_rms_bits
             .store(0.0f32.to_bits(), Ordering::Release);
         self.ui_sink.send(snap);
@@ -1363,6 +1369,8 @@ impl DaemonRuntime {
             inner.expanded = false;
             inner.start_window = None;
             inner.active_command = None;
+            // On screen lock, drop paused player list without auto-resuming playback!
+            inner.mpris_paused_players.clear();
             inner.preparing_started_at = None;
             inner.draft_initial_candidate = None;
             inner.draft_custom_hint = None;
@@ -1375,7 +1383,6 @@ impl DaemonRuntime {
             (handle, UiSnapshot::Hidden)
         };
         drop(handle);
-        self.resume_mpris_if_any();
         self.live_rms_bits
             .store(0.0f32.to_bits(), Ordering::Release);
         self.ui_sink.send(snap);
@@ -1710,9 +1717,13 @@ impl DaemonRuntime {
         let rt = self.clone();
         thread::spawn(move || {
             let raw_pcm = match handle.stop() {
-                Ok(samples) => samples,
+                Ok(samples) => {
+                    // Resume MPRIS asynchronously only AFTER audio capture has fully stopped.
+                    rt.resume_mpris_async();
+                    samples
+                }
                 Err(_) => {
-                    rt.resume_mpris_if_any();
+                    rt.resume_mpris_async();
                     let now = rt.now_ms();
                     let snap = {
                         let mut inner = rt.inner.lock().unwrap();
@@ -1812,6 +1823,7 @@ impl DaemonRuntime {
             let now_chk = rt.now_ms();
             let (
                 active_command,
+                draft_edit_base_text,
                 glossary,
                 style,
                 polish,
@@ -1822,17 +1834,23 @@ impl DaemonRuntime {
             ) = {
                 let mut inner = rt.inner.lock().unwrap();
                 let snap = inner.state_machine.snapshot(now_chk);
-                // Atomically verify session identity and take matching command context under one lock.
+                // Atomically verify session identity under one lock.
+                // Keep `CommandContext::DraftEdit` INSIDE `inner.active_command` during
+                // LLM inference so `trigger_cancel` can still restore it losslessly while
+                // `SensitiveOrLock` clears it cleanly.
                 if snap.phase != SessionPhase::Processing
                     || snap.active_session_id != Some(session_id)
                 {
                     return;
                 }
-                let cmd_ctx = if matches!(&inner.active_command, Some((sid, _)) if *sid == session_id)
-                {
-                    inner.active_command.take().map(|(_, ctx)| ctx)
-                } else {
-                    None
+                let (cmd_ctx, edit_text) = match inner.active_command.as_ref() {
+                    Some((sid, CommandContext::DraftEdit(base))) if *sid == session_id => {
+                        (None, Some(base.draft.active_text().to_owned()))
+                    }
+                    Some((sid, _)) if *sid == session_id => {
+                        (inner.active_command.take().map(|(_, ctx)| ctx), None)
+                    }
+                    _ => (None, None),
                 };
                 let is_loopback = inner
                     .config
@@ -1841,6 +1859,7 @@ impl DaemonRuntime {
                     .is_none_or(|p| p.is_loopback_endpoint());
                 (
                     cmd_ctx,
+                    edit_text,
                     inner.config.glossary.clone(),
                     inner.config.style.clone(),
                     inner.polish.clone(),
@@ -1851,71 +1870,87 @@ impl DaemonRuntime {
                 )
             };
 
-            // Separate track for selection voice commands, offline quick-ask, and draft voice edits:
-            // strictly loopback-only and NEVER auto-pastes or overwrites user selections blindly.
-            if let Some(cmd_ctx) = active_command {
-                if let CommandContext::DraftEdit(base) = cmd_ctx {
-                    if !polish_is_loopback || polish.is_none() {
-                        let now = rt.now_ms();
-                        let snap = {
-                            let mut inner = rt.inner.lock().unwrap();
-                            let _ = inner.state_machine.handle(Event::ProcessingFailed {
-                                session_id,
-                                now_ms: now,
-                                error: SessionError::ModelError,
-                            });
-                            restore_saved_draft(&mut inner, base, now);
-                            inner.draft_custom_hint = Some("追说修改仅支持本地整理模型".to_owned());
-                            build_ui_snapshot(&inner, now, 0.0)
-                        };
-                        rt.ui_sink.send(snap);
-                        return;
-                    }
-                    let provider = polish.unwrap();
-                    let base_text = base.draft.active_text().to_owned();
-                    let (sys_prompt, user_content) = build_draft_edit_prompt(&base_text, &asr_text);
-                    let cleaned = provider
-                        .run_chat(&sys_prompt, &user_content)
-                        .ok()
-                        .and_then(|resp| sanitize_polish_output(&resp.text, &base_text));
-
-                    if !rt.is_active_processing(session_id) {
-                        return;
-                    }
-                    let done_now = rt.now_ms();
+            // Separate track for follow-up draft voice edits:
+            // rollback context stays under lock in `inner.active_command` until completion/cancel/lock.
+            if let Some(base_text) = draft_edit_base_text {
+                if !polish_is_loopback || polish.is_none() {
+                    let now = rt.now_ms();
                     let snap = {
                         let mut inner = rt.inner.lock().unwrap();
-                        if inner.state_machine.snapshot(done_now).active_session_id
-                            != Some(session_id)
+                        let s = inner.state_machine.snapshot(now);
+                        if s.phase != SessionPhase::Processing
+                            || s.active_session_id != Some(session_id)
                         {
                             return;
                         }
-                        if let Some(revised_text) = cleaned {
-                            let mut updated = base.draft;
-                            // Preserve original_text (for Tab) and delivery_attempts (at-most-once auto paste).
-                            updated.candidate_text = revised_text;
-                            updated.showing_original = false;
-                            updated.editing = false;
-                            inner.state_machine.restore_pending_draft(updated, done_now);
-                            inner.start_window = base.start_window;
-                            inner.draft_custom_hint = base.custom_hint;
-                            inner.draft_is_quick_ask = base.is_quick_ask;
-                            inner.draft_initial_candidate = base.initial_candidate;
-                            inner.expanded = true;
-                        } else {
-                            let _ = inner.state_machine.handle(Event::ProcessingFailed {
-                                session_id,
-                                now_ms: done_now,
-                                error: SessionError::ModelError,
-                            });
-                            restore_saved_draft(&mut inner, base, done_now);
-                            inner.draft_custom_hint = Some("修订失败，已保留原草稿".to_owned());
-                        }
-                        build_ui_snapshot(&inner, done_now, 0.0)
+                        let Some((_, CommandContext::DraftEdit(base))) =
+                            take_matching_draft_edit(&mut inner, session_id)
+                        else {
+                            return;
+                        };
+                        let _ = inner.state_machine.handle(Event::ProcessingFailed {
+                            session_id,
+                            now_ms: now,
+                            error: SessionError::ModelError,
+                        });
+                        restore_saved_draft(&mut inner, base, now);
+                        inner.draft_custom_hint = Some("追说修改仅支持本地整理模型".to_owned());
+                        build_ui_snapshot(&inner, now, 0.0)
                     };
                     rt.ui_sink.send(snap);
                     return;
                 }
+                let provider = polish.unwrap();
+                let (sys_prompt, user_content) = build_draft_edit_prompt(&base_text, &asr_text);
+                let cleaned = provider
+                    .run_chat(&sys_prompt, &user_content)
+                    .ok()
+                    .and_then(|resp| sanitize_polish_output(&resp.text, &base_text));
+
+                let done_now = rt.now_ms();
+                let snap = {
+                    let mut inner = rt.inner.lock().unwrap();
+                    let s = inner.state_machine.snapshot(done_now);
+                    if s.phase != SessionPhase::Processing
+                        || s.active_session_id != Some(session_id)
+                    {
+                        return;
+                    }
+                    let Some((_, CommandContext::DraftEdit(base))) =
+                        take_matching_draft_edit(&mut inner, session_id)
+                    else {
+                        return;
+                    };
+                    if let Some(revised_text) = cleaned {
+                        let mut updated = base.draft;
+                        // Preserve original_text (for Tab) and delivery_attempts (at-most-once auto paste).
+                        updated.candidate_text = revised_text;
+                        updated.showing_original = false;
+                        updated.editing = false;
+                        inner.state_machine.restore_pending_draft(updated, done_now);
+                        inner.start_window = base.start_window;
+                        inner.draft_custom_hint = base.custom_hint;
+                        inner.draft_is_quick_ask = base.is_quick_ask;
+                        inner.draft_initial_candidate = base.initial_candidate;
+                        inner.expanded = true;
+                    } else {
+                        let _ = inner.state_machine.handle(Event::ProcessingFailed {
+                            session_id,
+                            now_ms: done_now,
+                            error: SessionError::ModelError,
+                        });
+                        restore_saved_draft(&mut inner, base, done_now);
+                        inner.draft_custom_hint = Some("修订失败，已保留原草稿".to_owned());
+                    }
+                    build_ui_snapshot(&inner, done_now, 0.0)
+                };
+                rt.ui_sink.send(snap);
+                return;
+            }
+
+            // Separate track for selection voice commands and offline quick-ask:
+            // strictly loopback-only and NEVER auto-pastes or overwrites user selections blindly.
+            if let Some(cmd_ctx) = active_command {
                 if !polish_is_loopback {
                     let now = rt.now_ms();
                     let snap = {

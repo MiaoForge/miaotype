@@ -1,12 +1,14 @@
 //! Systemd-logind session lock and sleep watcher via pure-Rust D-Bus (`zbus`).
 //!
-//! Gracefully degrades (returns `None`) when systemd/logind or the system D-Bus
-//! is unavailable, never blocking or crashing the daemon.
+//! Connects and subscribes strictly inside a background thread, creates the message
+//! receiver and registers match rules BEFORE querying the initial `LockedHint` (avoiding
+//! missed lock signals in the startup window), and fails closed on wake query errors.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::Type as MessageType;
@@ -18,32 +20,31 @@ const LOGIN1_MANAGER_PATH: &str = "/org/freedesktop/login1";
 const LOGIN1_MANAGER_IFACE: &str = "org.freedesktop.login1.Manager";
 const LOGIN1_SESSION_IFACE: &str = "org.freedesktop.login1.Session";
 const DBUS_PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
+const RECONNECT_BACKOFF: Duration = Duration::from_secs(3);
 
 /// Spawn a background thread listening for `logind` session lock/unlock, `LockedHint`,
-/// and `PrepareForSleep(true)` events.
-///
-/// Returns `None` if the system D-Bus or `org.freedesktop.login1` session cannot be reached.
+/// and `PrepareForSleep` events without blocking the main thread.
 pub fn spawn_lock_screen_watcher(
     locked: Arc<AtomicBool>,
     on_lock: impl Fn() + Send + 'static,
     stop_flag: Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
-    let conn = Connection::system().ok()?;
-    let session_path = resolve_session_path(&conn)?;
-
-    // Initialize current lock hint before entering the signal loop.
-    if query_locked_hint(&conn, &session_path) == Some(true) {
-        locked.store(true, Ordering::Release);
-        on_lock();
-    }
-
-    let handle = thread::Builder::new()
+    thread::Builder::new()
         .name("miaotype-lock-watcher".to_owned())
         .spawn(move || {
-            run_watch_loop(conn, session_path, locked, on_lock, stop_flag);
+            while !stop_flag.load(Ordering::Acquire) {
+                let connected = run_watch_session(&locked, &on_lock, &stop_flag);
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                if !connected {
+                    // System D-Bus / logind unavailable on this host; exit cleanly.
+                    break;
+                }
+                thread::sleep(RECONNECT_BACKOFF);
+            }
         })
-        .ok()?;
-    Some(handle)
+        .ok()
 }
 
 fn resolve_session_path(conn: &Connection) -> Option<OwnedObjectPath> {
@@ -84,15 +85,14 @@ fn query_locked_hint(conn: &Connection, session_path: &OwnedObjectPath) -> Optio
     value.downcast_ref::<bool>().ok()
 }
 
-fn run_watch_loop(
-    conn: Connection,
-    session_path: OwnedObjectPath,
-    locked: Arc<AtomicBool>,
-    on_lock: impl Fn(),
-    stop_flag: Arc<AtomicBool>,
-) {
-    // Subscribe to all signals on the session object (Lock/Unlock/PropertiesChanged)
-    // and PrepareForSleep on the login1 Manager object.
+fn run_watch_session(locked: &AtomicBool, on_lock: &impl Fn(), stop_flag: &AtomicBool) -> bool {
+    let Ok(conn) = Connection::system() else {
+        return false;
+    };
+    let Some(session_path) = resolve_session_path(&conn) else {
+        return false;
+    };
+
     let session_rule = MatchRule::builder()
         .msg_type(MessageType::Signal)
         .sender(LOGIN1_BUS)
@@ -113,31 +113,48 @@ fn run_watch_loop(
         .map(|b| b.build());
 
     let (Some(session_rule), Some(sleep_rule)) = (session_rule, sleep_rule) else {
-        return;
+        return false;
     };
 
-    let _ = conn.call_method(
-        Some("org.freedesktop.DBus"),
-        "/org/freedesktop/DBus",
-        Some("org.freedesktop.DBus"),
-        "AddMatch",
-        &(session_rule.to_string(),),
-    );
-    let _ = conn.call_method(
-        Some("org.freedesktop.DBus"),
-        "/org/freedesktop/DBus",
-        Some("org.freedesktop.DBus"),
-        "AddMatch",
-        &(sleep_rule.to_string(),),
-    );
-
+    // Create the message receiver and install match rules BEFORE querying initial LockedHint
+    // so no Lock signal emitted in the startup gap can be missed.
     let iter = MessageIterator::from(&conn);
+    if conn
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "AddMatch",
+            &(session_rule.to_string(),),
+        )
+        .is_err()
+        || conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "AddMatch",
+                &(sleep_rule.to_string(),),
+            )
+            .is_err()
+    {
+        return false;
+    }
+
+    if query_locked_hint(&conn, &session_path) == Some(true) {
+        let prev = locked.swap(true, Ordering::AcqRel);
+        if !prev {
+            on_lock();
+        }
+    }
+
     for msg in iter {
         if stop_flag.load(Ordering::Acquire) {
             break;
         }
         let Ok(msg) = msg else {
-            continue;
+            // Connection error/disconnect -> return true so outer loop reconnects and re-subscribes.
+            return true;
         };
         let header = msg.header();
         if header.message_type() != MessageType::Signal {
@@ -181,11 +198,13 @@ fn run_watch_loop(
                 locked.store(true, Ordering::Release);
                 on_lock();
             } else {
-                // Re-sync with actual session lock state on wake so desktops without a
-                // screen locker do not remain permanently stuck in `locked = true`.
-                let still_locked = query_locked_hint(&conn, &session_path).unwrap_or(false);
-                locked.store(still_locked, Ordering::Release);
+                // Fail-closed on wake: if querying LockedHint fails, keep locked=true.
+                match query_locked_hint(&conn, &session_path) {
+                    Some(still_locked) => locked.store(still_locked, Ordering::Release),
+                    None => locked.store(true, Ordering::Release),
+                }
             }
         }
     }
+    true
 }

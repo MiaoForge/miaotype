@@ -2621,28 +2621,55 @@ fn build_general_page(
         |c, v| c.features.mpris_pause_enabled = v,
     );
 
-    let devices: Vec<AudioInputDevice> = if is_demo {
-        Vec::new()
-    } else {
-        list_input_devices()
-    };
     let device_ids: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(vec![None]));
     let model = StringList::new(&["系统默认"]);
-    for dev in &devices {
-        device_ids.borrow_mut().push(Some(dev.id.clone()));
-        model.append(&dev.description);
-    }
     let mic_row = GtkBox::new(Orientation::Horizontal, 12);
     let mic_lbl = Label::new(Some("输入麦克风"));
     mic_lbl.add_css_class("miao-card-title");
     mic_lbl.set_hexpand(true);
     mic_lbl.set_halign(Align::Start);
     mic_lbl.set_valign(Align::Center);
-    let mic_dropdown = DropDown::new(Some(model), Option::<gtk4::Expression>::None);
+    let mic_dropdown = DropDown::new(Some(model.clone()), Option::<gtk4::Expression>::None);
     mic_dropdown.set_valign(Align::Center);
-    mic_dropdown.set_sensitive(!is_demo);
+    mic_dropdown.set_sensitive(false);
     mic_row.append(&mic_lbl);
     mic_row.append(&mic_dropdown);
+
+    // Enumerate audio input devices off the GTK main thread to avoid UI freezes.
+    if !is_demo {
+        let (tx, rx) = mpsc::channel::<Vec<AudioInputDevice>>();
+        thread::spawn(move || {
+            let _ = tx.send(list_input_devices());
+        });
+        let ids_poll = Rc::clone(&device_ids);
+        let model_poll = model.clone();
+        let dd_poll = mic_dropdown.clone();
+        let cfg_poll = Rc::clone(&current_cfg);
+        let syncing_poll = Rc::clone(&syncing);
+        glib::timeout_add_local(Duration::from_millis(50), move || match rx.try_recv() {
+            Ok(devices) => {
+                let mut ids = ids_poll.borrow_mut();
+                for dev in devices {
+                    ids.push(Some(dev.id));
+                    model_poll.append(&dev.description);
+                }
+                let wanted = cfg_poll.borrow().audio_input_device.clone();
+                let selected_idx = ids.iter().position(|id| *id == wanted).unwrap_or(0);
+                drop(ids);
+                syncing_poll.set(true);
+                dd_poll.set_selected(selected_idx as u32);
+                syncing_poll.set(false);
+                dd_poll.set_sensitive(true);
+                glib::ControlFlow::Break
+            }
+            Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                dd_poll.set_sensitive(true);
+                glib::ControlFlow::Break
+            }
+        });
+    }
+
     {
         let cfg_ref = Rc::clone(&current_cfg);
         let syncing = Rc::clone(&syncing);

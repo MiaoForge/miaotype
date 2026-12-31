@@ -511,15 +511,17 @@ fn parse_status_args(args: &[String]) -> Result<StatusArgs, String> {
 fn run_status(args: StatusArgs) -> ExitCode {
     use std::io::Write;
     let sock = args.socket.unwrap_or_else(default_socket_path);
+    let write_line = |line: &str| -> bool {
+        let mut stdout = std::io::stdout().lock();
+        writeln!(stdout, "{line}").is_ok() && stdout.flush().is_ok()
+    };
 
     if args.waybar {
         if !args.watch {
             let resp = send_request(&sock, IpcRequest::Status).ok();
             let wb = format_waybar_status(resp.as_ref().and_then(|r| r.status.as_ref()));
-            println!(
-                "{}",
-                serde_json::to_string(&wb).expect("serialize waybar status")
-            );
+            let line = serde_json::to_string(&wb).expect("serialize waybar status");
+            let _ = write_line(&line);
             return exit_code_from_i32(EXIT_OK);
         }
         let mut last_line: Option<String> = None;
@@ -528,8 +530,9 @@ fn run_status(args: StatusArgs) -> ExitCode {
             let wb = format_waybar_status(resp.as_ref().and_then(|r| r.status.as_ref()));
             let line = serde_json::to_string(&wb).expect("serialize waybar status");
             if last_line.as_deref() != Some(line.as_str()) {
-                let _ = writeln!(std::io::stdout(), "{line}");
-                let _ = std::io::stdout().flush();
+                if !write_line(&line) {
+                    return exit_code_from_i32(EXIT_OK);
+                }
                 last_line = Some(line);
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
@@ -565,11 +568,36 @@ fn run_status(args: StatusArgs) -> ExitCode {
             if last_key.as_ref() != Some(&key) {
                 if args.json {
                     let line = serde_json::to_string(&resp).expect("serialize status response");
-                    let _ = writeln!(std::io::stdout(), "{line}");
+                    if !write_line(&line) {
+                        return exit_code_from_i32(EXIT_OK);
+                    }
                 } else {
-                    print_ipc_response(&resp, false);
+                    let mut out = String::new();
+                    if let Some(status) = &resp.status {
+                        out.push_str(&format!("phase={:?}", status.phase));
+                        if let Some(id) = status.active_session_id {
+                            out.push_str(&format!("\nsession_id={}", id.0));
+                        }
+                        if let Some(elapsed) = status.recording_elapsed_ms {
+                            out.push_str(&format!("\nrecording_elapsed_ms={elapsed}"));
+                        }
+                        if let Some(ttl) = status.draft_remaining_ttl_ms {
+                            out.push_str(&format!("\ndraft_remaining_ttl_ms={ttl}"));
+                        }
+                        if status.draft_risk_flagged {
+                            out.push_str("\ndraft_risk_flagged=true");
+                        }
+                    } else if let Some(msg) = &resp.message {
+                        out.push_str(msg);
+                    } else if let Some(notice) = &resp.notice {
+                        out.push_str(&format!("{notice:?}"));
+                    } else {
+                        out.push_str(if resp.ok { "ok" } else { "error" });
+                    }
+                    if !write_line(&out) {
+                        return exit_code_from_i32(EXIT_OK);
+                    }
                 }
-                let _ = std::io::stdout().flush();
                 last_key = Some(key);
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
