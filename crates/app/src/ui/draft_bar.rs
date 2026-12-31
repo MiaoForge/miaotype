@@ -326,7 +326,35 @@ pub(super) fn build_expanded_draft_bar(
             .hexpand(true)
             .child(&text_view)
             .build();
-        scroller.set_width_request((width - 112).clamp(480, 776));
+        scroller.set_width_request((width - 112).clamp(240, 776));
+        // The compositor chooses the actual output on mapping. Recompute there,
+        // including when moving between outputs with different scale factors.
+        let handler = Rc::new(RefCell::new(None));
+        let current = handler.clone();
+        scroller.connect_map(move |scroll| {
+            if let Some(surface) = scroll.native().and_then(|native| native.surface()) {
+                let weak = scroll.downgrade();
+                let resize = move |monitor: &gtk4::gdk::Monitor| {
+                    if let Some(scroll) = weak.upgrade() {
+                        let area = monitor.geometry();
+                        scroll.set_width_request((area.width() - 112).clamp(240, 776));
+                        scroll.set_max_content_height((area.height() * 45 / 100).clamp(90, 420));
+                    }
+                };
+                if let Some(output) = surface.display().monitor_at_surface(&surface) {
+                    resize(&output);
+                }
+                let id = surface.connect_enter_monitor(move |_, output| resize(output));
+                *current.borrow_mut() = Some((surface.downgrade(), id));
+            }
+        });
+        scroller.connect_unmap(move |_| {
+            if let Some((weak, id)) = handler.borrow_mut().take()
+                && let Some(surface) = weak.upgrade()
+            {
+                surface.disconnect(id);
+            }
+        });
         body.append(&scroller);
         card.append(&body);
 

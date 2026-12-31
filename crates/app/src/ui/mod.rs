@@ -95,10 +95,10 @@ pub fn demo_snapshot(mode: &str) -> Option<UiSnapshot> {
             risk_flagged: false,
         }),
         "draft-normal" => Some(UiSnapshot::ExpandedDraftBar {
-            text: "帮我检查 Vivado 的 timing report，重点看 setup violation，不要修改 XDC 文件。"
+            text: "检查 Vivado 的 timing report。"
                 .to_owned(),
             original_text:
-                "嗯那个帮我检查 vivado 的 timing report 重点看 setup violation 不要修改 xdc 文件"
+                "嗯检查 vivado 的 timing report"
                     .to_owned(),
             showing_original: false,
             risk_summaries: Vec::new(),
@@ -292,13 +292,19 @@ pub fn run_gtk_loop<F, T>(
 
         // Window-level Capture key controller so shortcuts work whether focus is in the
         // TextView or on any button inside `MiaoType Draft`.
+        let composing = Rc::new(Cell::new(false));
         let key_ctrl = EventControllerKey::new();
         key_ctrl.set_propagation_phase(PropagationPhase::Capture);
         {
             let cb = Rc::clone(&on_cmd);
             let buf_ref = Rc::clone(&active_buffer);
             let can_paste_ref = Rc::clone(&active_can_paste);
+            let preedit = Rc::clone(&composing);
             key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+                // Let the IM context handle candidate selection, confirmation and cancellation.
+                if preedit.get() {
+                    return glib::Propagation::Proceed;
+                }
                 if mods.contains(ModifierType::CONTROL_MASK) && matches!(key, Key::c | Key::C) {
                     let selected = buf_ref.borrow().as_ref().and_then(|buf| {
                         let (start, end) = buf.selection_bounds()?;
@@ -387,6 +393,7 @@ pub fn run_gtk_loop<F, T>(
                     &active_suggested_alias,
                     &rec_widgets,
                     &wave_state,
+                    &composing,
                 );
             })
         };
@@ -480,6 +487,9 @@ pub fn run_gtk_loop<F, T>(
 #[cfg(feature = "layer-shell")]
 fn configure_layer_shell(window: &ApplicationWindow, interactive: bool) {
     use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+    if !gtk4_layer_shell::is_supported() {
+        return;
+    }
     if !window.is_layer_window() {
         window.init_layer_shell();
         window.set_layer(Layer::Overlay);
@@ -520,7 +530,11 @@ fn render_snapshot(
     active_suggested_alias: &Rc<RefCell<Option<(String, String)>>>,
     rec_widgets: &Rc<RefCell<Option<RecordingWidgets>>>,
     wave_state: &Rc<RefCell<WaveAnimState>>,
+    composing: &Rc<Cell<bool>>,
 ) {
+    if !matches!(snapshot, UiSnapshot::ExpandedDraftBar { .. }) {
+        composing.set(false);
+    }
     match snapshot {
         UiSnapshot::Hidden => {
             *last_kind.borrow_mut() = "hidden".to_owned();
@@ -665,6 +679,11 @@ fn render_snapshot(
             let next_stacked =
                 pending_hint.is_some() || is_stacked_draft_layout(&text, &risk_summaries);
             let already_expanded = last_kind.borrow().as_str() == "expanded";
+            // A refresh during preedit would detach the IM context from its TextView.
+            // Hidden and other non-editor states always bypass this guard.
+            if already_expanded && composing.get() {
+                return;
+            }
             let needs_structural_rebuild = !already_expanded
                 || draft_layout_meta
                     .borrow()
@@ -700,6 +719,19 @@ fn render_snapshot(
                     updating_buffer,
                     active_suggested_alias,
                 );
+                let preedit = Rc::clone(composing);
+                text_view.connect_preedit_changed(move |_, text| preedit.set(!text.is_empty()));
+                // Reuse the buffer (including undo history and its single changed handler)
+                // across layout-only transitions. Never carry it over to a different draft.
+                if already_expanded
+                    && let Some(previous) = active_buffer.borrow().as_ref()
+                    && previous
+                        .text(&previous.start_iter(), &previous.end_iter(), false)
+                        .as_str()
+                        == text
+                {
+                    text_view.set_buffer(Some(previous));
+                }
                 let new_buf = text_view.buffer();
                 if let Some((ins, bnd)) = saved_cursor {
                     let max_off = new_buf.char_count();
@@ -731,6 +763,64 @@ fn render_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires isolated GTK display"]
+    fn layout_transition_preserves_undo_and_preedit_but_lock_clears() {
+        gtk4::init().unwrap();
+        let capsule = ApplicationWindow::builder().build();
+        let draft = ApplicationWindow::builder().build();
+        let capsule_root = GtkBox::new(Orientation::Vertical, 0);
+        let root = GtkBox::new(Orientation::Vertical, 0);
+        draft.set_child(Some(&root));
+        let cmd: UiCommandHandler = Rc::new(|_| {});
+        let guard = Rc::new(Cell::new(false));
+        let kind = Rc::new(RefCell::new(String::new()));
+        let layout = Rc::new(RefCell::new(None));
+        let buffer = Rc::new(RefCell::new(None));
+        let composing = Rc::new(Cell::new(false));
+        let render = |snapshot| {
+            render_snapshot(
+                &capsule,
+                &capsule_root,
+                &draft,
+                &root,
+                snapshot,
+                &cmd,
+                &guard,
+                &kind,
+                &layout,
+                &buffer,
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &composing,
+            )
+        };
+        render(demo_snapshot("draft-normal").unwrap());
+        let first = buffer.borrow().clone().unwrap();
+        first.insert_at_cursor("0123456789012345678901234567890123456789");
+        let mut next = demo_snapshot("draft-normal").unwrap();
+        if let UiSnapshot::ExpandedDraftBar { text, .. } = &mut next {
+            *text = first
+                .text(&first.start_iter(), &first.end_iter(), false)
+                .to_string();
+        }
+        composing.set(true);
+        render(next.clone());
+        assert!(!layout.borrow().as_ref().unwrap().0);
+        composing.set(false);
+        render(next);
+        assert!(layout.borrow().as_ref().unwrap().0);
+        assert_eq!(buffer.borrow().as_ref().unwrap(), &first);
+        assert!(first.can_undo());
+        composing.set(true);
+        render(UiSnapshot::Hidden);
+        assert!(buffer.borrow().is_none());
+        assert!(!composing.get());
+        assert!(!draft.is_visible());
+    }
 
     #[test]
     fn rms_mapping_separates_quiet_usb_mic_speech_levels() {

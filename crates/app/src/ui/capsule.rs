@@ -115,10 +115,12 @@ pub(super) fn build_capsule_recording(
     let cancel_btn = Button::from_icon_name("window-close-symbolic");
     cancel_btn.add_css_class("miao-cancel");
     cancel_btn.set_tooltip_text(Some("取消并丢弃录音"));
+    cancel_btn.update_property(&[gtk4::accessible::Property::Label("取消并丢弃录音")]);
     cancel_btn.set_focusable(false);
     let stop_btn = Button::from_icon_name("object-select-symbolic");
     stop_btn.add_css_class("miao-finish");
     stop_btn.set_tooltip_text(Some("结束录音并开始处理"));
+    stop_btn.update_property(&[gtk4::accessible::Property::Label("结束录音并开始处理")]);
     stop_btn.set_focusable(false);
     let cb_stop = Rc::clone(on_cmd);
     stop_btn.connect_clicked(move |_| cb_stop(UiCommand::StopRecording));
@@ -153,6 +155,7 @@ pub(super) fn build_capsule_processing(on_cmd: &UiCommandHandler) -> GtkBox {
     cancel_btn.add_css_class("miao-btn-icon");
     cancel_btn.set_tooltip_text(Some("取消"));
     cancel_btn.set_valign(Align::Center);
+    cancel_btn.update_property(&[gtk4::accessible::Property::Label("取消并丢弃录音")]);
     cancel_btn.set_focusable(false);
     let cb = Rc::clone(on_cmd);
     cancel_btn.connect_clicked(move |_| cb(UiCommand::Cancel));
