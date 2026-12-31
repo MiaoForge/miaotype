@@ -12,3 +12,4 @@ miaotype-audio = { path = "../audio" }
 miaotype-core = { path = "../core" }
 miaotype-delivery = { path = "../delivery" }
 miaotype-ipc = { path = "../ipc" }
+serde.workspace = true

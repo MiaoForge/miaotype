@@ -18,10 +18,14 @@ MODES=(
   settings-models
   settings-general
   recording
+  recording-voice-edit
   processing
   dispatched
   pending
+  learn-suggestion
+  notice-error
   draft-normal
+  draft-pending-hint
   draft-multiline
   draft-risk
   draft-risk-long
@@ -30,7 +34,9 @@ MODES=(
 DRY_RUN=0
 CONFIRM_ISOLATED_DISPLAY=0
 OUT_DIR=""
-BIN="${MIAOTYPED_BIN:-target/debug/miaotyped}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+BIN="${MIAOTYPED_BIN:-$REPO_ROOT/target/debug/miaotyped}"
 WAIT_SECS="${WAIT_SECS:-1.2}"
 TMP_ROOT=""
 ACTIVE_PID=""
@@ -52,7 +58,7 @@ usage() {
   cat <<'EOF'
 Usage: scripts/capture-gtk-baseline.sh [--list] [--dry-run] [--out <dir>] [--bin <path>] [--confirm-isolated-display]
 
-Captures all 14 synthetic GTK `--demo-ui` states with isolated temporary config
+Captures all 18 synthetic GTK `--demo-ui` states with isolated temporary config
 and XDG directories.
 
 Because `grim` captures the full Wayland compositor output, live capture is

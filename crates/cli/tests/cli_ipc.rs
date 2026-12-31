@@ -270,3 +270,112 @@ fn cli_settings_supports_socket_override_and_reports_offline() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn cli_capabilities_json_reports_four_states_without_opening_mic_or_clipboard() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("miaotype-cli-caps-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, "quick_paste_enabled = false\n").unwrap();
+
+    let out = Command::new(bin_path())
+        .args([
+            "capabilities",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run miaotype capabilities --json");
+    assert_eq!(out.status.code(), Some(EXIT_OK));
+
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid capabilities json");
+    assert_eq!(v["mic_opened"], false);
+    assert_eq!(v["clipboard_touched"], false);
+    assert_eq!(v["auto_paste_safe"], false);
+
+    let caps = v["capabilities"].as_array().expect("capabilities array");
+    for id in [
+        "non_activating_overlay",
+        "audio_capture",
+        "focus_tracking",
+        "primary_selection",
+        "clipboard_safety",
+        "quick_paste_trigger",
+        "global_shortcuts",
+        "session_lock_monitor",
+        "media_pause",
+    ] {
+        assert!(
+            caps.iter().any(|c| c["id"] == id),
+            "missing capability entry `{id}`"
+        );
+    }
+
+    // Static probes MUST NEVER claim verified audio capture or paste delivery.
+    let audio = caps.iter().find(|c| c["id"] == "audio_capture").unwrap();
+    assert_eq!(audio["verified"], false);
+    let paste = caps
+        .iter()
+        .find(|c| c["id"] == "quick_paste_trigger")
+        .unwrap();
+    assert_eq!(paste["verified"], false);
+    let overlay = caps
+        .iter()
+        .find(|c| c["id"] == "non_activating_overlay")
+        .unwrap();
+    assert_eq!(overlay["verified"], false);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capabilities_bounds_stalled_bus_handshake_and_ignores_headless_tools() {
+    let dir = unique_sock_path("stall");
+    std::fs::create_dir(&dir).unwrap();
+    let addr = dir.join("bus");
+    let _listener = UnixListener::bind(&addr).unwrap();
+    let bus = format!("unix:path={}", addr.display());
+    for name in ["wl-paste", "wl-copy", "wtype", "hyprctl"] {
+        std::os::unix::fs::symlink("/bin/false", dir.join(name)).unwrap();
+    }
+    let mut child = Command::new(bin_path())
+        .env_clear()
+        .env("HOME", &dir)
+        .env("PATH", &dir)
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus)
+        .env("DBUS_SYSTEM_BUS_ADDRESS", &bus)
+        .args(["capabilities", "--json"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("capability probe hung on D-Bus authentication");
+        }
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(out.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["auto_paste_safe"], false);
+    for id in ["focus_tracking", "clipboard_safety", "quick_paste_trigger"] {
+        let entry = report["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap();
+        assert_eq!(entry["status"], "unsupported");
+    }
+}

@@ -18,6 +18,10 @@ use miaotype_ipc::{
     EXIT_DAEMON_OFFLINE, EXIT_ERROR, EXIT_OK, EXIT_USAGE, IpcError, IpcRequest, IpcResponse,
     default_socket_path, format_waybar_status, send_request,
 };
+use miaotype_runtime::{
+    FocusScope, LockScreenState, OverlaySupport, PermissionState, PlatformCapabilityInput,
+    PlatformCapabilityReport, SelectionProbe, ShortcutState, evaluate_platform_capabilities,
+};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -291,7 +295,7 @@ fn run_doctor(config_override: Option<PathBuf>) -> DoctorReport {
     let portal_enabled = loaded_config
         .as_ref()
         .is_some_and(|c| c.features.global_shortcuts_portal_enabled);
-    let portal_version = query_global_shortcuts_portal_version();
+    let portal_version = bounded_probe(query_global_shortcuts_portal_version).flatten();
     checks.push(DoctorCheck {
         name: "portal_shortcuts",
         status: if !portal_enabled {
@@ -443,12 +447,188 @@ fn exit_code_from_i32(code: i32) -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: miaotype <start|stop|toggle|command [--socket <path>]|cancel|status [--json|--waybar] [--watch] [--socket <path>]|show|paste|discard|settings [--socket <path>]|doctor [--config <path>] [--json]|glossary <add <term>|alias <from> <to>|list> [--config <path>] [--socket <path>]|models <list|download <id> [--mirror]> [--models-dir <dir>]>"
+        "usage: miaotype <start|stop|toggle|command [--socket <path>]|cancel|status [--json|--waybar] [--watch] [--socket <path>]|show|paste|discard|settings [--socket <path>]|doctor [--config <path>] [--json]|capabilities [--config <path>] [--json]|glossary <add <term>|alias <from> <to>|list> [--config <path>] [--socket <path>]|models <list|download <id> [--mirror]> [--models-dir <dir>]>"
+    );
+}
+
+// A zbus method timeout does not bound the initial transport handshake.
+// These probes run only in short-lived CLI processes and never mutate the session.
+fn bounded_probe<T: Send + 'static>(probe: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(probe());
+    });
+    rx.recv_timeout(std::time::Duration::from_millis(1500)).ok()
+}
+
+fn query_lock_screen_state_readonly() -> LockScreenState {
+    let Ok(conn) = zbus::blocking::connection::Builder::system().and_then(|b| {
+        b.method_timeout(std::time::Duration::from_millis(500))
+            .build()
+    }) else {
+        return LockScreenState::Unavailable;
+    };
+    let pid = std::process::id();
+    let session_path = conn
+        .call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1",
+            Some("org.freedesktop.login1.Manager"),
+            "GetSessionByPID",
+            &(pid,),
+        )
+        .ok()
+        .and_then(|r| {
+            r.body()
+                .deserialize::<zbus::zvariant::OwnedObjectPath>()
+                .ok()
+        })
+        .or_else(|| {
+            conn.call_method(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1",
+                Some("org.freedesktop.login1.Manager"),
+                "GetSession",
+                &("auto",),
+            )
+            .ok()
+            .and_then(|r| {
+                r.body()
+                    .deserialize::<zbus::zvariant::OwnedObjectPath>()
+                    .ok()
+            })
+        });
+    let Some(path) = session_path else {
+        return LockScreenState::Unavailable;
+    };
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.login1"),
+            path.as_str(),
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.freedesktop.login1.Session", "LockedHint"),
+        )
+        .ok();
+    let Some(reply) = reply else {
+        return LockScreenState::Unknown;
+    };
+    match reply
+        .body()
+        .deserialize::<zbus::zvariant::OwnedValue>()
+        .ok()
+        .and_then(|v| v.downcast_ref::<bool>().ok())
+    {
+        Some(true) => LockScreenState::Locked,
+        Some(false) => LockScreenState::Unlocked,
+        None => LockScreenState::Unknown,
+    }
+}
+
+fn collect_linux_capabilities(
+    config_override: Option<PathBuf>,
+) -> Result<PlatformCapabilityReport, String> {
+    let explicit = config_override.is_some();
+    let cfg_path = config_override.or_else(default_config_path);
+    let config = match cfg_path.as_deref() {
+        Some(p) if p.is_file() => Config::from_toml_file(p).map_err(|e| e.to_string())?,
+        Some(p) if explicit => {
+            return Err(format!("explicit config file not found: {}", p.display()));
+        }
+        _ => Config::default(),
+    };
+    let audio_probe = probe_audio_capability();
+    let delivery_caps = WaylandDeliveryBackend::new().probe_capabilities();
+    let (portal_version, lock_state, session_bus_available) = bounded_probe(|| {
+        let portal = query_global_shortcuts_portal_version();
+        let lock = query_lock_screen_state_readonly();
+        let bus = portal.is_some() || zbus::blocking::Connection::session().is_ok();
+        (portal, lock, Some(bus))
+    })
+    .unwrap_or((None, LockScreenState::Unknown, None));
+
+    let input = PlatformCapabilityInput {
+        platform: std::env::consts::OS.to_owned(),
+        display_session_available: delivery_caps.wayland_display,
+        overlay_support: if !delivery_caps.wayland_display {
+            OverlaySupport::Unavailable
+        } else {
+            // Disk presence of `libgtk4-layer-shell` does NOT prove `miaotyped` was
+            // compiled with `--features layer-shell` or behaves non-activating on the
+            // active compositor, so keep this conservatively as StandardPopup.
+            OverlaySupport::StandardPopup
+        },
+        audio_tools_available: audio_probe.backend.is_some(),
+        audio_permission: PermissionState::Unknown,
+        // Never open the microphone in a read-only capability probe.
+        audio_capture_verified: false,
+        focus_scope: if delivery_caps.hyprctl_available {
+            FocusScope::WindowLevelOnly
+        } else {
+            FocusScope::None
+        },
+        window_level_paste_enabled: config.window_level_paste,
+        primary_selection: if !delivery_caps.wayland_display || !delivery_caps.wl_paste_available {
+            SelectionProbe::Unsupported
+        } else {
+            SelectionProbe::Ready
+        },
+        clipboard_tools_available: delivery_caps.wl_copy_available
+            && delivery_caps.wl_paste_available,
+        clipboard_permission: PermissionState::Unknown,
+        paste_trigger_available: delivery_caps.hyprctl_available || delivery_caps.wtype_available,
+        paste_trigger_permission: PermissionState::Unknown,
+        // Never claim target app insertion succeeded without live observation.
+        paste_delivery_verified: false,
+        global_shortcuts_enabled: config.features.global_shortcuts_portal_enabled,
+        global_shortcuts_state: match portal_version {
+            Some(v) if v >= 1 => ShortcutState::AvailableUnbound,
+            Some(_) => ShortcutState::Unsupported,
+            None => ShortcutState::Unknown,
+        },
+        lock_monitor_state: lock_state,
+        // One-shot CLI probe does not hold a continuous lock-signal subscription.
+        lock_monitor_verified: false,
+        media_pause_enabled: config.features.mpris_pause_enabled,
+        media_pause_available: session_bus_available,
+        quick_paste_enabled: config.quick_paste_enabled,
+    };
+
+    Ok(evaluate_platform_capabilities(&input))
+}
+
+fn print_capabilities_table(report: &PlatformCapabilityReport) {
+    println!(
+        "{:<24} {:<13} {:<9} REASON",
+        "CAPABILITY", "STATUS", "VERIFIED"
+    );
+    println!("{}", "-".repeat(88));
+    for cap in &report.capabilities {
+        println!(
+            "{:<24} {:<13} {:<9} {}",
+            cap.id,
+            cap.status.label_en(),
+            if cap.verified { "yes" } else { "no" },
+            cap.reason
+        );
+        if let Some(hint) = &cap.recovery_hint {
+            println!("{:<24} {:<13} {:<9} 恢复: {}", "", "", "", hint);
+        }
+    }
+    println!("{}", "-".repeat(88));
+    println!(
+        "platform={} auto_paste_safe={} mic_opened={} clipboard_touched={}",
+        report.platform, report.auto_paste_safe, report.mic_opened, report.clipboard_touched
     );
 }
 
 fn query_global_shortcuts_portal_version() -> Option<u32> {
-    let conn = zbus::blocking::Connection::session().ok()?;
+    let conn = zbus::blocking::connection::Builder::session()
+        .and_then(|b| {
+            b.method_timeout(std::time::Duration::from_millis(500))
+                .build()
+        })
+        .ok()?;
     let reply = conn
         .call_method(
             Some("org.freedesktop.portal.Desktop"),
@@ -1028,6 +1208,31 @@ fn main() -> ExitCode {
                 }
                 exit_code_from_i32(EXIT_OK)
             }
+            Err(msg) => {
+                eprintln!("{msg}");
+                print_usage();
+                exit_code_from_i32(EXIT_USAGE)
+            }
+        },
+        "capabilities" => match parse_doctor_args(rest) {
+            Ok((config, json)) => match collect_linux_capabilities(config) {
+                Ok(report) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report)
+                                .expect("serialize capability report")
+                        );
+                    } else {
+                        print_capabilities_table(&report);
+                    }
+                    exit_code_from_i32(EXIT_OK)
+                }
+                Err(err) => {
+                    eprintln!("capabilities error: {err}");
+                    exit_code_from_i32(EXIT_ERROR)
+                }
+            },
             Err(msg) => {
                 eprintln!("{msg}");
                 print_usage();

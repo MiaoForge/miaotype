@@ -149,6 +149,34 @@ pub fn demo_snapshot(mode: &str) -> Option<UiSnapshot> {
             delivery_attempts: 0,
             capabilities: DraftCapabilities::default(),
         }),
+        "recording-voice-edit" => Some(UiSnapshot::CapsuleRecording {
+            elapsed_secs: 4,
+            rms: 0.48,
+            mode_label: Some("追说修改".to_owned()),
+        }),
+        "draft-pending-hint" => Some(UiSnapshot::ExpandedDraftBar {
+            text: "好的，明天下午三点同步。".to_owned(),
+            original_text: "嗯好的明天下午三点同步".to_owned(),
+            showing_original: false,
+            risk_summaries: Vec::new(),
+            pending_hint: Some("锁屏监听不可用 · 请手动复制".to_owned()),
+            suggested_alias: None,
+            remaining_ttl_secs: 55,
+            editing: false,
+            delivery_attempts: 0,
+            capabilities: DraftCapabilities {
+                can_paste: false,
+                paste_blocked_reason: Some("锁屏监听不可用 · 请手动复制".to_owned()),
+                ..DraftCapabilities::default()
+            },
+        }),
+        "learn-suggestion" => Some(UiSnapshot::CapsuleLearnSuggestion {
+            from: "昆山".to_owned(),
+            to: "Qwen3".to_owned(),
+        }),
+        "notice-error" => Some(UiSnapshot::CapsuleNotice {
+            text: "无法读取当前选区，未触发离线快问".to_owned(),
+        }),
         _ => None,
     }
 }
@@ -844,5 +872,36 @@ mod tests {
         let newer = select_latest_sequenced(&mut last_seq, [(3, UiSnapshot::Hidden)]);
         assert_eq!(last_seq, 3);
         assert_eq!(newer, Some(UiSnapshot::Hidden));
+    }
+
+    #[test]
+    fn demo_snapshot_covers_all_overlay_and_draft_states() {
+        for mode in [
+            "recording",
+            "recording-voice-edit",
+            "processing",
+            "dispatched",
+            "pending",
+            "learn-suggestion",
+            "notice-error",
+            "draft-normal",
+            "draft-pending-hint",
+            "draft-multiline",
+            "draft-risk",
+            "draft-risk-long",
+        ] {
+            assert!(demo_snapshot(mode).is_some(), "missing demo mode: {mode}");
+        }
+        assert!(matches!(
+            demo_snapshot("recording-voice-edit"),
+            Some(UiSnapshot::CapsuleRecording { mode_label: Some(l), .. }) if l == "追说修改"
+        ));
+        assert!(matches!(
+            demo_snapshot("draft-pending-hint"),
+            Some(UiSnapshot::ExpandedDraftBar {
+                pending_hint: Some(_),
+                ..
+            })
+        ));
     }
 }

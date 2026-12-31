@@ -325,6 +325,7 @@ fn snapshot_seq_increases_and_cancel_discards_late_asr_without_touching_clipboar
     let rt = DaemonRuntime::new(RuntimeDeps {
         config: Config {
             quick_paste_enabled: true,
+            window_level_paste: true,
             ..Config::default()
         },
         config_path: None,
@@ -604,4 +605,104 @@ fn lock_screen_hidden_outranks_delayed_draft_snapshot_allocated_under_lock() {
     }
     assert_eq!(last_seq, hide_seq);
     assert_eq!(visible, UiSnapshot::Hidden);
+}
+
+#[test]
+fn runtime_platform_capabilities_downgrade_on_lock_loss_and_missing_delivery() {
+    use miaotype_runtime::{
+        CapabilityStatus, FocusScope, OverlaySupport, PermissionState, PlatformCapabilityInput,
+        SelectionProbe, ShortcutState,
+    };
+
+    let clock = Arc::new(AtomicU64::new(100));
+    let clock_fn: ClockFn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    let delivery = FakeDeliveryBackend::new();
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: Config {
+            quick_paste_enabled: true,
+            window_level_paste: true,
+            ..Config::default()
+        },
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+        asr: Arc::new(FakeAsrEngine::returning("hello")),
+        polish: None,
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: SequencedCollector::new(),
+        clock: clock_fn,
+    });
+
+    let base = PlatformCapabilityInput {
+        platform: "linux".to_owned(),
+        display_session_available: true,
+        overlay_support: OverlaySupport::StandardPopup,
+        audio_tools_available: true,
+        audio_permission: PermissionState::Unknown,
+        audio_capture_verified: false,
+        focus_scope: FocusScope::WindowLevelOnly,
+        window_level_paste_enabled: true,
+        primary_selection: SelectionProbe::Ready,
+        clipboard_tools_available: true,
+        clipboard_permission: PermissionState::Granted,
+        paste_trigger_available: true,
+        paste_trigger_permission: PermissionState::Granted,
+        paste_delivery_verified: true,
+        global_shortcuts_enabled: false,
+        global_shortcuts_state: ShortcutState::AvailableUnbound,
+        lock_monitor_state: LockScreenState::Unlocked,
+        lock_monitor_verified: true,
+        media_pause_enabled: false,
+        media_pause_available: Some(true),
+        quick_paste_enabled: true,
+    };
+
+    // Baseline: unlocked with verified prerequisites -> auto_paste_safe=true, yet unverified
+    // audio capture and default popup overlay remain strictly verified=false.
+    let rep_ok = rt.platform_capabilities(base.clone());
+    assert!(rep_ok.auto_paste_safe);
+    assert!(!rep_ok.find("audio_capture").unwrap().verified);
+    assert_eq!(
+        rep_ok.find("non_activating_overlay").unwrap().status,
+        CapabilityStatus::Unknown
+    );
+
+    // Runtime lock transitions to Unknown -> conservative fail-closed downgrade.
+    rt.lock_state_flag().store(LockScreenState::Unknown);
+    let rep_unknown = rt.platform_capabilities(base.clone());
+    assert!(!rep_unknown.auto_paste_safe);
+    assert_eq!(
+        rep_unknown.find("session_lock_monitor").unwrap().status,
+        CapabilityStatus::Unknown
+    );
+    assert_eq!(
+        rep_unknown.find("quick_paste_trigger").unwrap().status,
+        CapabilityStatus::Unknown
+    );
+
+    // Runtime lock transitions to Unavailable -> Unsupported.
+    rt.lock_state_flag().store(LockScreenState::Unavailable);
+    let rep_unavail = rt.platform_capabilities(base.clone());
+    assert!(!rep_unavail.auto_paste_safe);
+    assert_eq!(
+        rep_unavail.find("session_lock_monitor").unwrap().status,
+        CapabilityStatus::Unsupported
+    );
+    assert_eq!(
+        rep_unavail.find("quick_paste_trigger").unwrap().status,
+        CapabilityStatus::Unsupported
+    );
+
+    // Recover lock state, then revoke paste trigger capability dynamically.
+    rt.lock_state_flag().store(LockScreenState::Unlocked);
+    delivery.set_wtype_available(false);
+    let rep_no_trigger = rt.platform_capabilities(base);
+    assert!(!rep_no_trigger.auto_paste_safe);
+    assert_eq!(
+        rep_no_trigger.find("quick_paste_trigger").unwrap().status,
+        CapabilityStatus::Unsupported
+    );
 }

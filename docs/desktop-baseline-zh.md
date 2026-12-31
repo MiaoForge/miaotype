@@ -42,14 +42,28 @@
 | 设置页 | `settings-models` | 本地模型 | 已支持 |
 | 设置页 | `settings-general` | 通用 | 已支持 |
 | 悬浮胶囊 | `recording` | 录音中（模拟能量） | 已支持 |
+| 悬浮胶囊 | `recording-voice-edit` | 追说修改录音胶囊 | 已支持 |
 | 悬浮胶囊 | `processing` | 处理中 | 已支持 |
 | 悬浮胶囊 | `dispatched` | 已发出粘贴 | 已支持 |
 | 悬浮胶囊 | `pending` | 待取草稿（隐藏正文） | 已支持 |
+| 悬浮胶囊 | `learn-suggestion` | 记词建议胶囊 | 已支持 |
+| 悬浮胶囊 | `notice-error` | 错误/拦截提示胶囊 | 已支持 |
 | 草稿条 | `draft-normal` | 短稿横排 | 已支持 |
+| 草稿条 | `draft-pending-hint` | 短稿 + `pending_hint` 强制堆叠 | 已支持 |
 | 草稿条 | `draft-multiline` | 多行长稿堆叠 | 已支持 |
 | 草稿条 | `draft-risk` | 短风险稿堆叠 | 已支持 |
 | 草稿条 | `draft-risk-long` | 长风险稿堆叠 | 已支持 |
-| 缺口 | （暂无） | 追说修改录音胶囊、`pending_hint` 短稿堆叠、记词建议胶囊、错误提示胶囊 | 待补合成演示模式 |
+
+默认脚本共覆盖 **18 个合成模式**（默认 `BIN` 锚定仓库根目录 `target/debug/miaotyped`）。
+
+## 平台能力报告与已知问题
+
+- 只读能力报告入口：`miaotype capabilities [--config <path>] [--json]`（内部调用 [`miaotype_runtime::evaluate_platform_capabilities`](../crates/runtime/src/capabilities.rs)）。
+- 能力按四态输出：`available`（可用）/ `unauthorized`（未授权）/ `unsupported`（不支持）/ `unknown`（未知），附 `verified`、`reason` 与 `recovery_hint`。
+- 静态探测绝不将“工具存在”或“磁盘存在 `libgtk4-layer-shell`”等同于已验证或编译启用；`mic_opened` 与 `clipboard_touched` 固定为 `false`。
+- **已知既有问题与独立隔离实验（Sway headless）**：
+  - 默认 GTK 构建（未启用编译期 `layer-shell`）：先聚焦合成 GTK 编辑窗再分别启动 `recording` / `processing` / `pending` / `dispatched` 四种胶囊，焦点四次均转移至 `MiaoType Capsule`。因此默认普通浮窗**不能保证不抢焦**，能力报告中保持 `non_activating_overlay = unknown (verified = false)`。
+  - 启用 `layer-shell` 构建的隔离 Sway 复测：上述 4/4 胶囊均可见且合成编辑窗保留焦点（仅覆盖窗口级，同窗控件级及其他合成器仍待独立验证）。
 
 ## 证据区分与待测项
 

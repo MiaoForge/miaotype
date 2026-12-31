@@ -83,7 +83,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "-h" | "--help" => {
                 return Err(
-                    "usage: miaotyped [--config <path>] [--socket <path>] [--headless] [--demo-ui <recording|processing|dispatched|pending|draft-normal|draft-multiline|draft-risk|draft-risk-long|settings|settings-style|settings-shortcuts|settings-glossary|settings-models|settings-general>]"
+                    "usage: miaotyped [--config <path>] [--socket <path>] [--headless] [--demo-ui <recording|recording-voice-edit|processing|dispatched|pending|learn-suggestion|notice-error|draft-normal|draft-pending-hint|draft-multiline|draft-risk|draft-risk-long|settings|settings-style|settings-shortcuts|settings-glossary|settings-models|settings-general>]"
                         .to_owned(),
                 );
             }

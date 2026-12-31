@@ -1066,6 +1066,7 @@ dependencies = [
  "miaotype-core",
  "miaotype-delivery",
  "miaotype-ipc",
+ "miaotype-runtime",
  "serde",
  "serde_json",
  "zbus",
@@ -1121,6 +1122,7 @@ dependencies = [
  "miaotype-core",
  "miaotype-delivery",
  "miaotype-ipc",
+ "serde",
 ]
 
 [[package]]

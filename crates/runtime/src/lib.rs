@@ -4,12 +4,18 @@
 //! Contains zero GUI (`gtk4` / `tauri`) and zero Linux-desktop (`zbus` / `ksni` /
 //! `signal-hook` / Unix socket) dependencies.
 
+mod capabilities;
 mod delivery;
 mod platform;
 mod session;
 mod snapshot;
 mod types;
 
+pub use capabilities::{
+    CapabilityEntry, CapabilityStatus, FocusScope, OverlaySupport, PermissionState,
+    PlatformCapabilityInput, PlatformCapabilityReport, SelectionProbe, ShortcutState,
+    evaluate_platform_capabilities,
+};
 pub use platform::{
     LockScreenState, LockStateFlag, MprisController, NoopMprisController, PausedPlayer,
 };
@@ -206,6 +212,44 @@ impl DaemonRuntime {
     /// Return a clone of the privacy-safe aggregated [`UsageStats`].
     pub fn current_stats(&self) -> UsageStats {
         self.inner.lock().unwrap().stats.clone()
+    }
+
+    /// Evaluate a conservative live capability report by combining host probe facts
+    /// with the runtime's authoritative lock state, config switches, and delivery probe.
+    pub fn platform_capabilities(
+        &self,
+        mut input: PlatformCapabilityInput,
+    ) -> PlatformCapabilityReport {
+        let caps = self.delivery.probe_capabilities();
+        let (
+            quick_paste_enabled,
+            window_level_paste,
+            global_shortcuts_enabled,
+            media_pause_enabled,
+        ) = {
+            let inner = self.inner.lock().unwrap();
+            (
+                inner.config.quick_paste_enabled,
+                inner.config.window_level_paste,
+                inner.config.features.global_shortcuts_portal_enabled,
+                inner.config.features.mpris_pause_enabled,
+            )
+        };
+        input.lock_monitor_state = self.lock_state.load();
+        input.quick_paste_enabled = quick_paste_enabled;
+        input.window_level_paste_enabled = window_level_paste;
+        input.global_shortcuts_enabled = global_shortcuts_enabled;
+        input.media_pause_enabled = media_pause_enabled;
+        if !caps.wayland_display {
+            input.display_session_available = false;
+        }
+        if !caps.quick_paste_ready {
+            input.paste_trigger_available = false;
+        }
+        if !caps.wl_copy_available || !caps.wl_paste_available {
+            input.clipboard_tools_available = false;
+        }
+        evaluate_platform_capabilities(&input)
     }
 
     /// Reload full configuration from `config_path` and hot-rebuild the polish provider.
