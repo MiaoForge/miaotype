@@ -346,10 +346,12 @@ impl PolishConfig {
         Ok(())
     }
 
+    pub fn is_loopback_endpoint(&self) -> bool {
+        extract_http_host(self.endpoint.trim()).is_some_and(is_loopback_host)
+    }
+
     pub fn is_remote(&self) -> bool {
-        extract_http_host(self.endpoint.trim())
-            .map(|h| !is_loopback_host(h))
-            .unwrap_or(true)
+        !self.is_loopback_endpoint()
     }
 }
 
@@ -850,8 +852,34 @@ fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
         .unwrap_or(0);
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
 
+    let target_mode = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(path)
+                .map(|m| m.permissions().mode() & 0o600)
+                .unwrap_or(0o600)
+        }
+        #[cfg(not(unix))]
+        {
+            0u32
+        }
+    };
+
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp_path)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(target_mode);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(target_mode));
+        }
         f.write_all(bytes)?;
         f.sync_all()?;
         Ok(())
@@ -1092,6 +1120,13 @@ terms = [
 
         let cfg = Config::from_toml_file(&path).expect("created config validates");
         assert_eq!(cfg.glossary, g);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "config file must be written with 0600 mode");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

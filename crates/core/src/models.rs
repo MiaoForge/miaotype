@@ -5,9 +5,9 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CHUNK_BYTES: usize = 64 * 1024;
 const PROGRESS_STEP_BYTES: u64 = 256 * 1024;
@@ -136,13 +136,21 @@ pub fn is_model_installed(models_dir: &Path, spec: &ModelSpec) -> bool {
     let target = model_local_path(models_dir, spec);
     match spec.kind {
         ModelKind::LlmGguf => target.is_file() && fs::metadata(&target).is_ok_and(|m| m.len() > 0),
-        ModelKind::AsrArchive => {
-            target.is_dir()
-                && target.join("conv_frontend.onnx").is_file()
-                && (target.join("encoder.int8.onnx").is_file()
-                    || target.join("encoder.onnx").is_file())
-        }
+        ModelKind::AsrArchive => is_asr_model_dir_complete(&target),
     }
+}
+
+fn is_asr_model_dir_complete(dir: &Path) -> bool {
+    dir.is_dir()
+        && dir.join("conv_frontend.onnx").is_file()
+        && (dir.join("encoder.int8.onnx").is_file() || dir.join("encoder.onnx").is_file())
+        && (dir.join("decoder.int8.onnx").is_file() || dir.join("decoder.onnx").is_file())
+        && dir.join("tokenizer").join("vocab.json").is_file()
+        && dir.join("tokenizer").join("merges.txt").is_file()
+        && dir
+            .join("tokenizer")
+            .join("tokenizer_config.json")
+            .is_file()
 }
 
 /// Format a byte count into a compact binary-unit string (e.g. `838 MiB`, `2.33 GiB`).
@@ -243,10 +251,10 @@ fn download_model_from_urls(
                 total_bytes: spec.size_bytes,
                 stage: "解压中".to_owned(),
             });
-            extract_tar_bz2(&part_path, models_dir)?;
+            extract_tar_bz2_safely(&part_path, models_dir, spec)?;
             if !is_model_installed(models_dir, spec) {
                 return Err(format!(
-                    "解压完成但未在 {} 找到有效的 ASR 模型文件",
+                    "解压完成但未在 {} 找到有效的完整 ASR 模型文件",
                     final_path.display()
                 ));
             }
@@ -292,14 +300,18 @@ fn fetch_url_with_resume(
     };
 
     let status = resp.status();
-    let (mut file, mut downloaded, total) = if status == 206 && existing > 0 {
-        let total = parse_content_range_total(resp.header("Content-Range"))
-            .or_else(|| {
-                resp.header("Content-Length")
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .map(|len| existing.saturating_add(len))
-            })
-            .unwrap_or(expected_total);
+    let (mut file, mut downloaded, expected_bytes) = if status == 206 && existing > 0 {
+        let range_hdr = resp.header("Content-Range");
+        let expected_prefix = format!("bytes {existing}-");
+        if !range_hdr.is_some_and(|h| h.trim().starts_with(&expected_prefix)) {
+            let _ = fs::remove_file(part_path);
+            return Err("服务端返回了不匹配的 Content-Range，已重置临时文件".to_owned());
+        }
+        let total = parse_content_range_total(range_hdr).or_else(|| {
+            resp.header("Content-Length")
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|len| existing.saturating_add(len))
+        });
         let f = OpenOptions::new()
             .create(true)
             .append(true)
@@ -309,8 +321,7 @@ fn fetch_url_with_resume(
     } else if status == 200 {
         let total = resp
             .header("Content-Length")
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(expected_total);
+            .and_then(|v| v.parse::<u64>().ok());
         let f = OpenOptions::new()
             .create(true)
             .write(true)
@@ -321,10 +332,11 @@ fn fetch_url_with_resume(
     } else {
         return Err(format!("意外 HTTP 状态码 {status} ({url})"));
     };
+    let total_display = expected_bytes.unwrap_or(expected_total);
 
     on_progress(DownloadProgress {
         downloaded_bytes: downloaded,
-        total_bytes: total.max(downloaded),
+        total_bytes: total_display.max(downloaded),
         stage: if status == 206 && existing > 0 {
             "续传中".to_owned()
         } else {
@@ -349,7 +361,7 @@ fn fetch_url_with_resume(
             last_report = downloaded;
             on_progress(DownloadProgress {
                 downloaded_bytes: downloaded,
-                total_bytes: total.max(downloaded),
+                total_bytes: total_display.max(downloaded),
                 stage: "下载中".to_owned(),
             });
         }
@@ -357,9 +369,17 @@ fn fetch_url_with_resume(
     file.flush()
         .map_err(|err| format!("刷新临时文件失败：{err}"))?;
 
+    if let Some(exact) = expected_bytes
+        && downloaded != exact
+    {
+        return Err(format!(
+            "下载不完整：已收 {downloaded} 字节，预期 {exact} 字节"
+        ));
+    }
+
     on_progress(DownloadProgress {
         downloaded_bytes: downloaded,
-        total_bytes: total.max(downloaded),
+        total_bytes: total_display.max(downloaded),
         stage: "下载完成".to_owned(),
     });
     Ok(())
@@ -393,24 +413,91 @@ fn verify_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn extract_tar_bz2(archive: &Path, dest_dir: &Path) -> Result<(), String> {
+fn validate_tar_entry_path(entry: &str) -> Result<(), String> {
+    if entry.starts_with('/') {
+        return Err(format!("归档包含不安全的绝对路径：{entry}"));
+    }
+    let p = Path::new(entry);
+    for comp in p.components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(format!("归档包含不安全的路径穿越条目：{entry}"));
+        }
+    }
+    Ok(())
+}
+
+fn extract_tar_bz2_safely(archive: &Path, dest_dir: &Path, spec: &ModelSpec) -> Result<(), String> {
+    let list_out = Command::new("tar")
+        .args(["-tjf"])
+        .arg(archive)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("扫描归档条目失败：{err}"))?;
+    if !list_out.status.success() {
+        let stderr = String::from_utf8_lossy(&list_out.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!("归档校验失败（退出码：{}）", list_out.status)
+        } else {
+            format!("归档校验失败：{stderr}")
+        });
+    }
+    let listing = String::from_utf8_lossy(&list_out.stdout);
+    for line in listing.lines() {
+        let entry = line.trim();
+        if !entry.is_empty() {
+            validate_tar_entry_path(entry)?;
+        }
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staging = dest_dir.join(format!(".extract-tmp-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&staging).map_err(|err| format!("创建临时解压目录失败：{err}"))?;
+
     let out = Command::new("tar")
         .args(["-xjf"])
         .arg(archive)
         .arg("-C")
-        .arg(dest_dir)
+        .arg(&staging)
         .stdin(Stdio::null())
         .output()
-        .map_err(|err| format!("执行 tar 解压失败：{err}"))?;
-    if out.status.success() {
-        return Ok(());
+        .map_err(|err| {
+            let _ = fs::remove_dir_all(&staging);
+            format!("执行 tar 解压失败：{err}")
+        })?;
+    if !out.status.success() {
+        let _ = fs::remove_dir_all(&staging);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!("tar 解压失败（退出码：{}）", out.status)
+        } else {
+            format!("tar 解压失败：{stderr}")
+        });
     }
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-    if stderr.is_empty() {
-        Err(format!("tar 解压失败（退出码：{}）", out.status))
-    } else {
-        Err(format!("tar 解压失败：{stderr}"))
+
+    let extracted_name = spec.extracted_dir_name.unwrap_or(spec.id);
+    let staged_model = staging.join(extracted_name);
+    if !is_asr_model_dir_complete(&staged_model) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err("归档解压后缺少必需的 ASR 模型或 tokenizer 文件".to_owned());
     }
+
+    let final_dir = model_local_path(dest_dir, spec);
+    if final_dir.exists() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!("目标目录已存在：{}", final_dir.display()));
+    }
+    fs::rename(&staged_model, &final_dir).map_err(|err| {
+        let _ = fs::remove_dir_all(&staging);
+        format!("移动解压模型目录失败：{err}")
+    })?;
+    let _ = fs::remove_dir_all(&staging);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -504,10 +591,21 @@ mod tests {
         assert!(!is_model_installed(&dir, &catalog[1]));
 
         let asr_dir = model_local_path(&dir, &catalog[0]);
-        fs::create_dir_all(&asr_dir).unwrap();
+        fs::create_dir_all(asr_dir.join("tokenizer")).unwrap();
         fs::write(asr_dir.join("conv_frontend.onnx"), b"ok").unwrap();
         fs::write(asr_dir.join("encoder.int8.onnx"), b"ok").unwrap();
+        // Incomplete until decoder + tokenizer files are all present.
+        assert!(!is_model_installed(&dir, &catalog[0]));
+        fs::write(asr_dir.join("decoder.int8.onnx"), b"ok").unwrap();
+        fs::write(asr_dir.join("tokenizer/vocab.json"), b"{}").unwrap();
+        fs::write(asr_dir.join("tokenizer/merges.txt"), b"").unwrap();
+        fs::write(asr_dir.join("tokenizer/tokenizer_config.json"), b"{}").unwrap();
         assert!(is_model_installed(&dir, &catalog[0]));
+
+        // TarSlip guard rejects absolute paths and `..` traversal.
+        assert!(validate_tar_entry_path("/etc/passwd").is_err());
+        assert!(validate_tar_entry_path("model/../../evil").is_err());
+        assert!(validate_tar_entry_path("model/tokenizer/vocab.json").is_ok());
 
         fs::write(model_local_path(&dir, &catalog[1]), b"gguf").unwrap();
         assert!(is_model_installed(&dir, &catalog[1]));
@@ -613,5 +711,53 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_bad);
+    }
+
+    #[test]
+    fn rejects_mismatched_content_range_on_206_resume() {
+        let dir = unique_temp_dir("badrange");
+        fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("bad.gguf.part");
+        fs::write(&part, b"0123456789").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/bad.gguf");
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            let body = b"wrong-offset";
+            let resp = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-11/20\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+        });
+
+        let spec = ModelSpec {
+            id: "bad-range",
+            display_name: "BadRange",
+            description: "BadRange",
+            kind: ModelKind::LlmGguf,
+            filename: "bad.gguf",
+            extracted_dir_name: None,
+            size_bytes: 20,
+            sha256: None,
+            urls: &[],
+        };
+        let err = download_model_from_urls(&spec, &[url.as_str()], &dir, |_| {})
+            .expect_err("mismatched Content-Range must fail");
+        srv.join().unwrap();
+        assert!(err.contains("Content-Range"));
+        assert!(!part.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -20,7 +20,7 @@ use miaotype_core::{
     Action, BlockedReason, Config, DeliveryPlan, Event, Notice, OpenAiCompatibleProvider,
     PolishProvider, RiskAssessment, SessionError, SessionId, SessionPhase, SessionStateMachine,
     StateMachineConfig, UsageStats, build_quick_ask_prompt, build_selection_command_prompt,
-    extract_learned_alias, run_pipeline_with_style, sanitize_polish_output,
+    extract_learned_alias, run_pipeline_with_options, sanitize_polish_output,
     save_config_to_toml_file, today_local_date_string, upsert_glossary_in_toml_file,
 };
 use miaotype_delivery::{DeliveryBackend, WindowRef};
@@ -30,6 +30,7 @@ const NOTICE_DURATION_MS: u64 = 2_200;
 const DISPATCHED_CAPSULE_DURATION_MS: u64 = 4_000;
 const POST_PASTE_WATCH_MS: u64 = 10_000;
 const LEARN_SUGGESTION_DURATION_MS: u64 = 6_000;
+const PREPARING_TIMEOUT_MS: u64 = 5_000;
 const DELAYED_PASTE_FOCUS_MS: u64 = 90;
 const ACCEPT_POLL_MS: u64 = 50;
 
@@ -223,7 +224,8 @@ struct RuntimeInner {
     polish: Option<Arc<dyn PolishProvider>>,
     state_machine: SessionStateMachine,
     active_capture: Option<(SessionId, CaptureHandle)>,
-    active_command: Option<CommandContext>,
+    active_command: Option<(SessionId, CommandContext)>,
+    preparing_started_at: Option<(SessionId, u64)>,
     start_window: Option<WindowRef>,
     expanded: bool,
     draft_initial_candidate: Option<String>,
@@ -270,6 +272,7 @@ impl DaemonRuntime {
                 state_machine: SessionStateMachine::new(sm_cfg),
                 active_capture: None,
                 active_command: None,
+                preparing_started_at: None,
                 start_window: None,
                 expanded: false,
                 draft_initial_candidate: None,
@@ -384,9 +387,10 @@ impl DaemonRuntime {
                 IpcResponse::ok_status(inner.state_machine.snapshot(now))
             }
             IpcRequest::Status => {
+                // Run the unified tick path first so 60s limit/TTL side effects are never swallowed.
+                self.tick();
                 let now = self.now_ms();
-                let mut inner = self.inner.lock().unwrap();
-                let _ = inner.state_machine.handle(Event::Tick { now_ms: now });
+                let inner = self.inner.lock().unwrap();
                 let snap = inner.state_machine.snapshot(now);
                 IpcResponse::ok_status(snap)
             }
@@ -557,11 +561,39 @@ impl DaemonRuntime {
         }
     }
 
-    /// Advance timers (60s recording limit, 60s draft TTL, 10s post-paste watch, transient notices).
+    /// Advance timers (60s recording limit, preparing timeout, 60s draft TTL, 10s post-paste watch, transient notices).
     pub fn tick(&self) {
         let now = self.now_ms();
-        let (stop_capture, watch_probe, mut snap) = {
+        let (stop_capture, expired_preparing_handle, watch_probe, mut snap) = {
             let mut inner = self.inner.lock().unwrap();
+            let mut expired_preparing_handle = None;
+            if let Some((prep_sid, started_at)) = inner.preparing_started_at
+                && now.saturating_sub(started_at) >= PREPARING_TIMEOUT_MS
+            {
+                let status = inner.state_machine.snapshot(now);
+                if status.phase == SessionPhase::Preparing
+                    && status.active_session_id == Some(prep_sid)
+                {
+                    let err_actions = inner.state_machine.handle(Event::RecordingError {
+                        session_id: prep_sid,
+                        now_ms: now,
+                        error: SessionError::AudioDeviceError,
+                    });
+                    if let Some((cap_id, handle)) = inner.active_capture.take()
+                        && cap_id == prep_sid
+                    {
+                        expired_preparing_handle = Some(handle);
+                    }
+                    inner.preparing_started_at = None;
+                    inner.start_window = None;
+                    if matches!(&inner.active_command, Some((sid, _)) if *sid == prep_sid) {
+                        inner.active_command = None;
+                    }
+                    apply_notice_actions(&mut inner, &err_actions, now);
+                } else {
+                    inner.preparing_started_at = None;
+                }
+            }
             let actions = inner.state_machine.handle(Event::Tick { now_ms: now });
             let mut stop_capture = None;
             let mut start_proc = None;
@@ -580,6 +612,7 @@ impl DaemonRuntime {
                     Action::ClearMemory => {
                         inner.expanded = false;
                         inner.start_window = None;
+                        inner.preparing_started_at = None;
                         inner.draft_initial_candidate = None;
                         inner.draft_custom_hint = None;
                         inner.draft_is_quick_ask = false;
@@ -624,8 +657,14 @@ impl DaemonRuntime {
             };
             apply_notice_actions(&mut inner, &actions, now);
             let snap = build_ui_snapshot(&inner, now, self.current_rms());
-            ((stop_capture, start_proc), watch_probe, snap)
+            (
+                (stop_capture, start_proc),
+                expired_preparing_handle,
+                watch_probe,
+                snap,
+            )
         };
+        drop(expired_preparing_handle);
 
         // Probe plain clipboard outside the lock only every 3rd tick during the 10s watch window.
         if let Some((pasted_text, baseline_clipboard)) = watch_probe
@@ -668,6 +707,7 @@ impl DaemonRuntime {
             inner.expanded = false;
             inner.start_window = None;
             inner.active_command = None;
+            inner.preparing_started_at = None;
             inner.draft_initial_candidate = None;
             inner.draft_custom_hint = None;
             inner.draft_is_quick_ask = false;
@@ -752,13 +792,19 @@ impl DaemonRuntime {
 
     fn trigger_command_toggle(&self) -> IpcResponse {
         let now = self.now_ms();
-        let (phase, sel_enabled, ask_enabled, has_polish, status) = {
+        let (phase, sel_enabled, ask_enabled, has_polish, polish_is_remote, status) = {
             let inner = self.inner.lock().unwrap();
+            let remote = inner
+                .config
+                .polish
+                .as_ref()
+                .is_some_and(|p| p.enabled && !p.is_loopback_endpoint());
             (
                 inner.state_machine.phase(),
                 inner.config.features.selection_command_enabled,
                 inner.config.features.offline_quick_ask_enabled,
                 inner.polish.is_some(),
+                remote,
                 inner.state_machine.snapshot(now),
             )
         };
@@ -779,6 +825,13 @@ impl DaemonRuntime {
             return self.emit_notice_blocked(
                 Notice::Blocked(BlockedReason::SensitiveOrLocked),
                 "划词指令未开启（可在设置中启用）",
+                status,
+            );
+        }
+        if polish_is_remote {
+            return self.emit_notice_blocked(
+                Notice::Blocked(BlockedReason::SensitiveOrLocked),
+                "划词指令与本地快问仅支持本地回环模型（不允许发往远端）",
                 status,
             );
         }
@@ -863,12 +916,13 @@ impl DaemonRuntime {
                 inner.expanded = true;
                 inner.transient_notice = None;
             } else {
-                if actions
+                if let Some(Action::StartAudioCapture { session_id }) = actions
                     .iter()
-                    .any(|a| matches!(a, Action::StartAudioCapture { .. }))
+                    .find(|a| matches!(a, Action::StartAudioCapture { .. }))
                 {
                     inner.start_window = win_ref;
-                    inner.active_command = command_ctx;
+                    inner.active_command = command_ctx.map(|ctx| (*session_id, ctx));
+                    inner.preparing_started_at = Some((*session_id, now));
                     inner.expanded = false;
                     inner.draft_initial_candidate = None;
                     inner.draft_custom_hint = None;
@@ -931,6 +985,10 @@ impl DaemonRuntime {
                     let frame_now = rt_cb.now_ms();
                     let snap = {
                         let mut inner = rt_cb.inner.lock().unwrap();
+                        if matches!(inner.preparing_started_at, Some((sid, _)) if sid == session_id)
+                        {
+                            inner.preparing_started_at = None;
+                        }
                         let _ = inner.state_machine.handle(Event::FirstAudioFrame {
                             session_id,
                             now_ms: frame_now,
@@ -979,6 +1037,8 @@ impl DaemonRuntime {
                             error: SessionError::AudioDeviceError,
                         });
                         inner.start_window = None;
+                        inner.preparing_started_at = None;
+                        inner.active_command = None;
                         apply_notice_actions(&mut inner, &err_actions, err_now);
                         (
                             build_ui_snapshot(&inner, err_now, 0.0),
@@ -1012,6 +1072,9 @@ impl DaemonRuntime {
             {
                 handle_opt = Some((*session_id, handle));
             }
+            if handle_opt.is_some() {
+                inner.preparing_started_at = None;
+            }
             apply_notice_actions(&mut inner, &actions, now);
             (
                 handle_opt,
@@ -1038,6 +1101,7 @@ impl DaemonRuntime {
             inner.expanded = false;
             inner.start_window = None;
             inner.active_command = None;
+            inner.preparing_started_at = None;
             inner.draft_initial_candidate = None;
             inner.draft_custom_hint = None;
             inner.draft_is_quick_ask = false;
@@ -1063,6 +1127,7 @@ impl DaemonRuntime {
             inner.expanded = false;
             inner.start_window = None;
             inner.active_command = None;
+            inner.preparing_started_at = None;
             inner.draft_initial_candidate = None;
             inner.draft_custom_hint = None;
             inner.draft_is_quick_ask = false;
@@ -1080,10 +1145,11 @@ impl DaemonRuntime {
     }
 
     fn trigger_show(&self) -> IpcResponse {
+        // Run unified tick path first so 60s limit/TTL actions are never swallowed.
+        self.tick();
         let now = self.now_ms();
         let (resp, snap) = {
             let mut inner = self.inner.lock().unwrap();
-            let _ = inner.state_machine.handle(Event::Tick { now_ms: now });
             if let Some(draft) = inner.state_machine.pending_draft() {
                 if inner.draft_initial_candidate.is_none() {
                     inner.draft_initial_candidate = Some(draft.candidate_text.clone());
@@ -1470,21 +1536,42 @@ impl DaemonRuntime {
             }
 
             let audio_ms = (trimmed.samples.len() as u64).saturating_mul(1_000) / 16_000;
+            let now_chk = rt.now_ms();
             let (
                 active_command,
                 glossary,
                 style,
                 polish,
+                polish_is_loopback,
                 quick_paste_enabled,
                 clipboard_learn_enabled,
                 start_window,
             ) = {
                 let mut inner = rt.inner.lock().unwrap();
+                let snap = inner.state_machine.snapshot(now_chk);
+                // Atomically verify session identity and take matching command context under one lock.
+                if snap.phase != SessionPhase::Processing
+                    || snap.active_session_id != Some(session_id)
+                {
+                    return;
+                }
+                let cmd_ctx = if matches!(&inner.active_command, Some((sid, _)) if *sid == session_id)
+                {
+                    inner.active_command.take().map(|(_, ctx)| ctx)
+                } else {
+                    None
+                };
+                let is_loopback = inner
+                    .config
+                    .polish
+                    .as_ref()
+                    .is_none_or(|p| p.is_loopback_endpoint());
                 (
-                    inner.active_command.take(),
+                    cmd_ctx,
                     inner.config.glossary.clone(),
                     inner.config.style.clone(),
                     inner.polish.clone(),
+                    is_loopback,
                     inner.config.quick_paste_enabled,
                     inner.config.features.clipboard_learn_enabled,
                     inner.start_window,
@@ -1492,8 +1579,27 @@ impl DaemonRuntime {
             };
 
             // Separate track for selection voice commands and offline quick-ask:
-            // NEVER auto-pastes or overwrites user selections blindly.
+            // strictly loopback-only and NEVER auto-pastes or overwrites user selections blindly.
             if let Some(cmd_ctx) = active_command {
+                if !polish_is_loopback {
+                    let now = rt.now_ms();
+                    let snap = {
+                        let mut inner = rt.inner.lock().unwrap();
+                        let actions = inner.state_machine.handle(Event::ProcessingFailed {
+                            session_id,
+                            now_ms: now,
+                            error: SessionError::ModelError,
+                        });
+                        inner.transient_notice = Some((
+                            "划词指令与本地快问仅支持本地回环模型（不允许发往远端）".to_owned(),
+                            now.saturating_add(NOTICE_DURATION_MS),
+                        ));
+                        apply_notice_actions(&mut inner, &actions, now);
+                        build_ui_snapshot(&inner, now, 0.0)
+                    };
+                    rt.ui_sink.send(snap);
+                    return;
+                }
                 let Some(provider) = polish else {
                     let now = rt.now_ms();
                     let snap = {
@@ -1568,7 +1674,10 @@ impl DaemonRuntime {
                         degrade_reason: None,
                         delivery_plan: DeliveryPlan::manual_only(),
                     });
-                    if inner.state_machine.phase() == SessionPhase::PendingDraft {
+                    let accepted = actions
+                        .iter()
+                        .any(|a| matches!(a, Action::Notify(Notice::DraftReady { .. })));
+                    if accepted && inner.state_machine.phase() == SessionPhase::PendingDraft {
                         inner.expanded = true;
                         inner.draft_initial_candidate = None;
                         inner.draft_custom_hint = Some(hint);
@@ -1581,7 +1690,13 @@ impl DaemonRuntime {
                 return;
             }
 
-            let pipeline = run_pipeline_with_style(&asr_text, &glossary, polish.as_deref(), &style);
+            let pipeline = run_pipeline_with_options(
+                &asr_text,
+                &glossary,
+                polish.as_deref(),
+                &style,
+                polish_is_loopback,
+            );
             let delivery_plan = rt
                 .delivery
                 .evaluate_preconditions(quick_paste_enabled, start_window.as_ref());
@@ -1606,8 +1721,13 @@ impl DaemonRuntime {
                     }
                     _ => None,
                 });
-                let completed_valid = paste_cmd.is_some()
-                    || inner.state_machine.phase() == SessionPhase::PendingDraft;
+                let completed_valid = actions.iter().any(|a| {
+                    matches!(
+                        a,
+                        Action::AttemptSinglePaste { .. }
+                            | Action::Notify(Notice::DraftReady { .. })
+                    )
+                });
                 let stats_to_save = if completed_valid && has_candidate {
                     let today = today_local_date_string();
                     inner
@@ -1620,7 +1740,7 @@ impl DaemonRuntime {
                 } else {
                     None
                 };
-                if let Some(draft) = inner.state_machine.pending_draft() {
+                if completed_valid && let Some(draft) = inner.state_machine.pending_draft() {
                     inner.draft_initial_candidate = Some(draft.candidate_text.clone());
                     inner.draft_custom_hint = None;
                     inner.draft_is_quick_ask = false;
@@ -1641,6 +1761,15 @@ impl DaemonRuntime {
             }
 
             if let Some((sid, text)) = paste_cmd {
+                // Re-verify the session is still active in Delivering state before touching clipboard or sending Ctrl+v.
+                let still_delivering = {
+                    let inner = rt.inner.lock().unwrap();
+                    let snap = inner.state_machine.snapshot(rt.now_ms());
+                    snap.active_session_id == Some(sid) && snap.phase == SessionPhase::Delivering
+                };
+                if !still_delivering {
+                    return;
+                }
                 let baseline_clipboard = if clipboard_learn_enabled {
                     rt.delivery.read_plain_clipboard_text()
                 } else {
@@ -1655,7 +1784,11 @@ impl DaemonRuntime {
                         now_ms: fin_now,
                         outcome,
                     });
-                    if matches!(outcome, miaotype_core::DeliveryOutcome::Dispatched) {
+                    let accepted = !actions.is_empty()
+                        && !actions.iter().any(|a| {
+                            matches!(a, Action::Notify(Notice::StaleResultDiscarded { .. }))
+                        });
+                    if accepted && matches!(outcome, miaotype_core::DeliveryOutcome::Dispatched) {
                         inner.dispatched_capsule_until_ms =
                             Some(fin_now.saturating_add(DISPATCHED_CAPSULE_DURATION_MS));
                         if clipboard_learn_enabled {
@@ -1667,7 +1800,7 @@ impl DaemonRuntime {
                             });
                         }
                     }
-                    if inner.state_machine.phase() == SessionPhase::Idle {
+                    if accepted && inner.state_machine.phase() == SessionPhase::Idle {
                         inner.start_window = None;
                         inner.draft_initial_candidate = None;
                         inner.draft_custom_hint = None;
@@ -1796,7 +1929,8 @@ fn build_ui_snapshot(inner: &RuntimeInner, now_ms: u64, live_rms: f32) -> UiSnap
             mode_label: inner
                 .active_command
                 .as_ref()
-                .map(|c| c.mode_label().to_owned()),
+                .filter(|(sid, _)| Some(*sid) == status.active_session_id)
+                .map(|(_, c)| c.mode_label().to_owned()),
         },
         SessionPhase::Processing | SessionPhase::Delivering => UiSnapshot::CapsuleProcessing,
         SessionPhase::PendingDraft => {

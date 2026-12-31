@@ -132,15 +132,21 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
         }
         run_systemctl(&["--user", "daemon-reload"])?;
         run_systemctl(&["--user", "enable", MIAOTYPED_UNIT])?;
-        if llm_unit_path.is_file() {
-            run_systemctl(&["--user", "enable", MIAOTYPE_LLM_UNIT])?;
+        if llm_unit_path.is_file()
+            && let Err(err) = run_systemctl(&["--user", "enable", MIAOTYPE_LLM_UNIT])
+        {
+            let _ = run_systemctl(&["--user", "disable", MIAOTYPED_UNIT]);
+            return Err(err);
         }
         Ok(())
     } else {
         // Strictly `disable` only — never stop or kill the currently running session.
         run_systemctl(&["--user", "disable", MIAOTYPED_UNIT])?;
-        if llm_unit_path.is_file() {
-            run_systemctl(&["--user", "disable", MIAOTYPE_LLM_UNIT])?;
+        if llm_unit_path.is_file()
+            && let Err(err) = run_systemctl(&["--user", "disable", MIAOTYPE_LLM_UNIT])
+        {
+            let _ = run_systemctl(&["--user", "enable", MIAOTYPED_UNIT]);
+            return Err(err);
         }
         Ok(())
     }

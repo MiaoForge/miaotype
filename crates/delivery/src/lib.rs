@@ -243,6 +243,25 @@ pub fn classify_clipboard_mime_types(output: &str) -> ClipboardState {
     }
 }
 
+/// Return `true` only when all MIME entries are strictly plain text (no `text/html`,
+/// custom editor metadata, images, or files).
+pub fn is_strictly_plain_text_mime_types(output: &str) -> bool {
+    let types: Vec<String> = output
+        .lines()
+        .map(|l| l.trim().to_ascii_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if types.is_empty() {
+        return false;
+    }
+    types.iter().all(|lower| {
+        matches!(
+            lower.as_str(),
+            "text/plain" | "text/plain;charset=utf-8" | "utf8_string" | "string" | "text"
+        ) || lower.starts_with("text/plain;")
+    })
+}
+
 fn is_wl_paste_empty_stderr(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("nothing is copied") || lower.contains("no selection")
@@ -276,8 +295,10 @@ fn execute_single_paste<O: WaylandOps>(
         }
     };
     let clip_state = classify_clipboard_mime_types(&types);
+    let was_empty_or_strictly_plain =
+        types.trim().is_empty() || is_strictly_plain_text_mime_types(&types);
     let can_restore_plain = match clip_state {
-        ClipboardState::SafePlainText => true,
+        ClipboardState::SafePlainText => was_empty_or_strictly_plain,
         ClipboardState::NonText if allow_overwrite_non_text => false,
         ClipboardState::Uncertain if allow_overwrite_non_text => false,
         ClipboardState::NonText => {
@@ -331,9 +352,15 @@ fn execute_single_paste<O: WaylandOps>(
     }
 }
 
-/// Restore previous plain-text clipboard ONLY when the clipboard still equals `written_text`.
-/// Never overwrites newer content copied by the user while processing/pasting.
+/// Restore previous plain-text clipboard ONLY when the clipboard still holds strictly
+/// plain text equal to `written_text`. Never overwrites multi-MIME or newer user copies.
 fn restore_if_unchanged<O: WaylandOps>(ops: &O, written_text: &str, previous: Option<&str>) {
+    let Ok(cur_types) = ops.list_clipboard_types() else {
+        return;
+    };
+    if !cur_types.trim().is_empty() && !is_strictly_plain_text_mime_types(&cur_types) {
+        return;
+    }
     let Ok(Some(current)) = ops.read_plain_clipboard() else {
         return;
     };
@@ -1090,6 +1117,26 @@ mod tests {
             true,
             "",
             "warning: shortcut ignored"
+        ));
+    }
+
+    #[test]
+    fn restore_skips_when_original_clipboard_is_multi_mime() {
+        let backend = FakeDeliveryBackend::new();
+        backend.set_mime_types(Ok("text/plain;charset=utf-8\ntext/html\n".to_owned()));
+        backend.set_clipboard_text(Some("rich-origin".to_owned()));
+        assert_eq!(
+            backend.attempt_single_paste("dictated"),
+            DeliveryOutcome::Dispatched
+        );
+        // Because the original clipboard carried multi-MIME (`text/html`), we do NOT
+        // overwrite it with plain text after pasting.
+        assert_eq!(backend.clipboard_text().as_deref(), Some("dictated"));
+        assert!(!is_strictly_plain_text_mime_types(
+            "text/plain;charset=utf-8\ntext/html\n"
+        ));
+        assert!(is_strictly_plain_text_mime_types(
+            "text/plain;charset=utf-8\nutf8_string\n"
         ));
     }
 }

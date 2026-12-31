@@ -50,8 +50,27 @@ pub fn run_pipeline_with_style(
     provider: Option<&dyn PolishProvider>,
     style: &StyleConfig,
 ) -> PipelineResult {
+    run_pipeline_with_options(raw_asr, glossary, provider, style, true)
+}
+
+/// Run Layer 1 -> Layer 2 -> Layer 3 with explicit control over whether unmatched
+/// glossary terms may be forwarded to the polish provider.
+///
+/// Only loopback endpoints should set `allow_full_glossary_hints = true`; remote
+/// endpoints must pass `false` so only `layer1.matched_terms` leave the device.
+pub fn run_pipeline_with_options(
+    raw_asr: &str,
+    glossary: &GlossaryConfig,
+    provider: Option<&dyn PolishProvider>,
+    style: &StyleConfig,
+    allow_full_glossary_hints: bool,
+) -> PipelineResult {
     let layer1 = apply_layer1(raw_asr, glossary);
-    let polish_terms = build_polish_terms(&layer1.matched_terms, &glossary.terms);
+    let polish_terms = if allow_full_glossary_hints {
+        build_polish_terms(&layer1.matched_terms, &glossary.terms)
+    } else {
+        layer1.matched_terms.clone()
+    };
     let polish = polish_with_fallback_styled(&layer1.text, &polish_terms, provider, style);
     let degrade_reason = polish.degrade_reason();
     let candidate_text = polish.text().to_owned();
@@ -124,6 +143,17 @@ mod tests {
         let _ = run_pipeline("试一下 Typelise", &small, Some(&provider));
         let sent_small = captured.lock().unwrap().clone();
         assert_eq!(sent_small, vec!["Typeless".to_owned(), "Qwen3".to_owned()]);
+
+        // Remote mode (`allow_full_glossary_hints = false`) MUST only send matched terms.
+        let _ = run_pipeline_with_options(
+            "检查一下 Qwen3",
+            &small,
+            Some(&provider),
+            &StyleConfig::default(),
+            false,
+        );
+        let sent_remote = captured.lock().unwrap().clone();
+        assert_eq!(sent_remote, vec!["Qwen3".to_owned()]);
     }
 
     #[test]

@@ -1147,3 +1147,151 @@ fn post_paste_10s_copy_watch_suggests_alias_and_stops_after_expiry() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn status_after_60s_recording_limit_stops_capture_and_runs_asr_once() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let clock_fn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    let audio = FakeAudioCapture::with_chunks(speech_pcm());
+    let asr_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&asr_calls);
+    let asr = FakeAsrEngine::from_fn(move |_| {
+        calls_ref.fetch_add(1, Ordering::AcqRel);
+        Ok("到达六十秒上限".to_owned())
+    });
+    let delivery = FakeDeliveryBackend::new();
+    let sink = CollectingUiSink::new();
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: Config {
+            quick_paste_enabled: true,
+            ..Config::default()
+        },
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(audio.clone()),
+        asr: Arc::new(asr),
+        polish: None,
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: sink.clone(),
+        clock: clock_fn,
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(audio.active_streams(), 1);
+
+    // Advance past 60s recording limit and call Status WITHOUT calling tick() manually.
+    clock.store(65_000, Ordering::Release);
+    let status = rt.handle_ipc(IpcRequest::Status);
+    assert_eq!(status.exit_code, EXIT_OK);
+    assert_eq!(status.status.unwrap().phase, SessionPhase::Processing);
+
+    sink.wait_for(
+        Duration::from_secs(2),
+        |s| matches!(s, UiSnapshot::ExpandedDraftBar { text, .. } if text == "到达六十秒上限"),
+    );
+    assert_eq!(audio.active_streams(), 0);
+    assert_eq!(asr_calls.load(Ordering::Acquire), 1);
+    assert_eq!(delivery.paste_count(), 0);
+    assert_eq!(
+        rt.handle_ipc(IpcRequest::Status).status.unwrap().phase,
+        SessionPhase::PendingDraft
+    );
+}
+
+#[test]
+fn command_toggle_blocks_remote_polish_endpoint() {
+    use miaotype_core::PolishConfig;
+
+    let sink = CollectingUiSink::new();
+    let delivery = FakeDeliveryBackend::new();
+    delivery.set_primary_selection(Some("Some text"));
+    let polish_called = Arc::new(AtomicBool::new(false));
+    let called_ref = Arc::clone(&polish_called);
+    let polish = FakePolishProvider::from_fn(move |req| {
+        called_ref.store(true, Ordering::Release);
+        Ok(miaotype_core::PolishResponse {
+            text: req.text.clone(),
+        })
+    });
+
+    let cfg = Config {
+        polish: Some(PolishConfig {
+            enabled: true,
+            endpoint: "https://api.example.com/v1".to_owned(),
+            model: "remote-model".to_owned(),
+            api_key_env: None,
+            api_key: None,
+            timeout_ms: 5_000,
+            allow_remote: true,
+        }),
+        ..Config::default()
+    };
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+        asr: Arc::new(FakeAsrEngine::returning("翻译成中文")),
+        polish: Some(Arc::new(polish)),
+        delivery: Arc::new(delivery),
+        ui_sink: sink.clone(),
+        clock: Arc::new(|| 1_000),
+    });
+
+    let resp = rt.handle_ipc(IpcRequest::CommandToggle);
+    assert_eq!(resp.exit_code, EXIT_BLOCKED);
+    assert!(
+        resp.message
+            .as_deref()
+            .is_some_and(|m| m.contains("仅支持本地回环模型"))
+    );
+    assert!(!polish_called.load(Ordering::Acquire));
+    assert_eq!(
+        rt.handle_ipc(IpcRequest::Status).status.unwrap().phase,
+        SessionPhase::Idle
+    );
+}
+
+#[test]
+fn preparing_timeout_releases_capture_without_hanging() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let clock_fn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    // Empty chunks: never emits AudioEvent::FirstFrame, staying in Preparing.
+    let audio = FakeAudioCapture::with_chunks(vec![]);
+    let sink = CollectingUiSink::new();
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: Config::default(),
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(audio.clone()),
+        asr: Arc::new(FakeAsrEngine::returning("unused")),
+        polish: None,
+        delivery: Arc::new(FakeDeliveryBackend::new()),
+        ui_sink: sink,
+        clock: clock_fn,
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(audio.active_streams(), 1);
+    assert_eq!(
+        rt.handle_ipc(IpcRequest::Status).status.unwrap().phase,
+        SessionPhase::Preparing
+    );
+
+    clock.store(7_000, Ordering::Release);
+    rt.tick();
+    assert_eq!(audio.active_streams(), 0);
+    assert_eq!(
+        rt.handle_ipc(IpcRequest::Status).status.unwrap().phase,
+        SessionPhase::Idle
+    );
+}

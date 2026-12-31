@@ -284,7 +284,10 @@ impl AudioCapture for SystemAudioCapture {
 
         let child_arc = Arc::new(Mutex::new(child));
         let stop_child = Arc::clone(&child_arc);
+        let graceful_stop = Arc::new(AtomicBool::new(false));
+        let cb_graceful = Arc::clone(&graceful_stop);
         let stop_cb: StopCallback = Box::new(move || {
+            cb_graceful.store(true, Ordering::Release);
             if let Ok(mut proc_guard) = stop_child.lock() {
                 let _ = proc_guard.kill();
                 let _ = proc_guard.wait();
@@ -293,6 +296,7 @@ impl AudioCapture for SystemAudioCapture {
 
         let stopped = Arc::new(AtomicBool::new(false));
         let worker_stopped = Arc::clone(&stopped);
+        let worker_graceful = Arc::clone(&graceful_stop);
         let samples = Arc::new(Mutex::new(Vec::<f32>::new()));
         let worker_samples = Arc::clone(&samples);
         let last_rms_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
@@ -304,11 +308,21 @@ impl AudioCapture for SystemAudioCapture {
             let mut saw_first_frame = false;
 
             loop {
-                if worker_stopped.load(Ordering::Acquire) {
+                if worker_stopped.load(Ordering::Acquire) || worker_graceful.load(Ordering::Acquire)
+                {
                     break;
                 }
                 match stdout.read(&mut buf) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        if !worker_graceful.load(Ordering::Acquire)
+                            && !worker_stopped.load(Ordering::Acquire)
+                        {
+                            return Err(AudioError::CaptureFailed {
+                                reason: "audio capture stream ended unexpectedly".to_owned(),
+                            });
+                        }
+                        break;
+                    }
                     Ok(n) => {
                         let mut frame_bytes =
                             Vec::with_capacity(n + usize::from(leftover.is_some()));
@@ -335,7 +349,9 @@ impl AudioCapture for SystemAudioCapture {
                         }
                     }
                     Err(e) => {
-                        if worker_stopped.load(Ordering::Acquire) {
+                        if worker_stopped.load(Ordering::Acquire)
+                            || worker_graceful.load(Ordering::Acquire)
+                        {
                             break;
                         }
                         return Err(AudioError::CaptureFailed {

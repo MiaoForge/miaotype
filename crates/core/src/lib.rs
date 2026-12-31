@@ -19,7 +19,9 @@ pub use models::{
     DownloadProgress, ModelKind, ModelSpec, builtin_model_catalog, default_models_dir,
     download_model, find_model_spec, format_bytes_human, is_model_installed, model_local_path,
 };
-pub use pipeline::{PipelineResult, run_pipeline, run_pipeline_with_style};
+pub use pipeline::{
+    PipelineResult, run_pipeline, run_pipeline_with_options, run_pipeline_with_style,
+};
 pub use polish::{
     FakePolishProvider, OpenAiCompatibleProvider, PolishDegradeReason, PolishOutcome,
     PolishProvider, PolishRequest, PolishResponse, SYSTEM_PROMPT, build_quick_ask_prompt,

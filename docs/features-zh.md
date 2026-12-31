@@ -34,7 +34,7 @@
 | 静音与空录识别（不断句） | 已实测 | 自动生效（低灵敏度 USB 麦适配阈值） | 纯静音明确提示「未检测到人声」，不写入剪贴板、不弹出空草稿 | 对应 PRD R03，1.5s 句中停顿不断句 |
 | 60 秒录音上限与释放事件丢失兜底 | 已实现 | 自动生效 | 到达上限自动关麦提示，结果统一落入待取草稿，绝不盲目快投 | 对应 PRD R04（离线单测已覆盖） |
 | 待取草稿期间阻止覆盖新录音 | 已实现 | 当前内存中已有未处理待取草稿 | 再次触发录音返回 `EXIT_BLOCKED (4)` 并提示先处理/丢弃；`toggle` 收起态自动展开草稿条 | 对应 PRD §4 待取生命周期 |
-| 锁屏 / 注销 / 明确敏感场景强制清空 | 已实现 | 收到锁屏/注销/敏感信号或进程退出（`SIGINT`/`SIGTERM`） | 立即终止采集并清空内存音频、草稿、watcher，不弹正文 | 对应 PRD R01（离线单测已覆盖编辑态仍清空） |
+| 锁屏 / 注销 / 明确敏感场景强制清空 | 部分实现（桌面监听待 v0.2） | 状态机 `SensitiveOrLock` 接口与 `SIGINT`/`SIGTERM` 退出清零已就绪；`systemd-logind` / Wayland 锁屏事件监听待 v0.2 接入 | 触发信号后立即终止采集并清空内存音频、草稿、watcher，不弹正文 | 对应 PRD R01（离线单测已覆盖编辑态仍清空；桌面自动锁屏待接入验证） |
 | `systemd --user` 开机自动启动与 `.desktop` 启动器 | 已实现 | 设置页开关或手动安装 `packaging/systemd/*.example`、`packaging/desktop/miaotype.desktop` | 无 `systemctl` 时开关置灰禁用；关闭自启仅 `disable`，不杀掉当前会话 | 单元模板单测通过；待注销重登实机验证 |
 | XDG `GlobalShortcuts` Portal | v0.2+ | 目标桌面 Portal 实测支持 | 仅实测释放可靠才开放按住模式，否则降级切换模式 | 尚未实现 |
 | 指定麦克风设备选择与热插拔恢复 | v0.2+ | 配置指定设备 | 指定设备缺失时明确报错或按配置回退默认设备 | 尚未实现 |
@@ -78,7 +78,7 @@
 | 通用基线：内存暂存 + 显式复制 | 已实测 | 所有桌面环境默认可用 | 终端、切窗、风险态或未开快投时统一走此路径 | 对应 PRD R05–R07 |
 | 投递前能力探测与明确状态回报（`Dispatched` / `Confirmed` / `NotSent` / `Unknown`） | 已实测 | 每次投递强制执行 | `Dispatched` 与 `Unknown` 均禁止自动重试或静默切换后端 | 对应 PRD R09 |
 | 快速粘贴执行路径（Hyprland 原生 `send_shortcut` / `wtype`） | 已实测（仅 Hyprland 0.57.2） | 用户显式开启 `quick_paste_enabled = true` | 优先 `hyprctl eval 'hl.dispatch(hl.dsp.send_shortcut({ mods = "CTRL", key = "v" }))'`（小写 `"v"`），非 Hyprland 回退 `wtype`；绝不发回车；GNOME/Sway/KDE 尚未实机验证 | 实机已打通直出聊天框与草稿条 `粘贴 ↵`（隐藏后 90ms 复检） |
-| 剪贴板 MIME 分类与纯文本尽力恢复 | 已实测 | 开启快速粘贴时生效 | 仅将 `image/*`、`audio/*`、`video/*`、`text/uri-list`、`x-special/gnome-copied-files` 判为 `NonText`；兼容 Chrome / VS Code / Electron 附带 `text/html` 的纯文本剪贴板；粘贴前等待 30ms、恢复前等待 250ms 且仅在所有权未变时恢复 | 离线单测与浏览器/编辑器场景实测通过 |
+| 剪贴板 MIME 分类与纯文本尽力恢复 | 已实测 | 开启快速粘贴时生效 | 仅将 `image/*`、`audio/*`、`video/*`、`text/uri-list`、`x-special/gnome-copied-files` 判为 `NonText`；兼容 Chrome / VS Code / Electron 附带 `text/html` 的纯文本剪贴板；通过内容与 MIME 比对尽力避免覆盖新复制内容（Wayland 下无所有权回执；原为多 MIME 或粘贴后变为多 MIME 时不强行用纯文本覆盖） | 离线单测与浏览器/编辑器场景实测通过 |
 | 终端默认手动降级（Kitty 及已知终端） | 已实测 | 识别为终端窗口或无法可靠区分时 | 统一落入待取草稿，0 次自动粘贴或执行换行 | 对应 PRD R06 |
 | 隐私与零落盘边界 | 已实现 | 默认生效 | 默认不保存录音、正文与窗口标题；本地统计仅存 `YYYY-MM-DD` 聚合字数/次数/时长；`Debug`/日志/IPC 脱敏 | 单测校验无正文、无 API key、无窗口标题泄漏 |
 

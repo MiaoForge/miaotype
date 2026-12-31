@@ -1197,21 +1197,44 @@ fn build_shortcuts_page(
             if syncing.get() || is_demo {
                 return glib::Propagation::Proceed;
             }
-            match set_autostart_enabled(active) {
-                Ok(()) => {
-                    err_lbl.set_visible(false);
-                    err_lbl.set_text("");
-                    glib::Propagation::Proceed
+            sw.set_sensitive(false);
+            err_lbl.set_visible(false);
+            err_lbl.set_text("");
+
+            let (tx, rx) = mpsc::channel::<Result<(), String>>();
+            thread::spawn(move || {
+                let _ = tx.send(set_autostart_enabled(active));
+            });
+
+            let sw_poll = sw.clone();
+            let syncing_poll = Rc::clone(&syncing);
+            let err_poll = err_lbl.clone();
+            glib::timeout_add_local(Duration::from_millis(50), move || match rx.try_recv() {
+                Ok(Ok(())) => {
+                    sw_poll.set_sensitive(true);
+                    glib::ControlFlow::Break
                 }
-                Err(msg) => {
-                    syncing.set(true);
-                    sw.set_active(!active);
-                    syncing.set(false);
-                    err_lbl.set_text(&format!("设置开机自启失败：{msg}"));
-                    err_lbl.set_visible(true);
-                    glib::Propagation::Stop
+                Ok(Err(msg)) => {
+                    syncing_poll.set(true);
+                    sw_poll.set_active(!active);
+                    syncing_poll.set(false);
+                    sw_poll.set_sensitive(true);
+                    err_poll.set_text(&format!("设置开机自启失败：{msg}"));
+                    err_poll.set_visible(true);
+                    glib::ControlFlow::Break
                 }
-            }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    syncing_poll.set(true);
+                    sw_poll.set_active(!active);
+                    syncing_poll.set(false);
+                    sw_poll.set_sensitive(true);
+                    err_poll.set_text("设置开机自启失败：后台任务异常中断");
+                    err_poll.set_visible(true);
+                    glib::ControlFlow::Break
+                }
+            });
+            glib::Propagation::Proceed
         });
     }
 
