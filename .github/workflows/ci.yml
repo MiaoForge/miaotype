@@ -60,7 +60,7 @@ jobs:
           import sys
 
           root = pathlib.Path(".")
-          files = [root / "README.md", root / "AGENTS.md"] + sorted((root / "docs").glob("*.md"))
+          files = [root / "README.md", root / "AGENTS.md"] + sorted((root / "docs").rglob("*.md"))
           link_re = re.compile(r'!?\[[^\]]*\]\(([^)#]+)(?:#[^)]*)?\)')
           src_re = re.compile(r'\bsrc="([^"]+)"')
           home_re = re.compile(r'/home/(?!runner\b|<)[A-Za-z0-9._-]+(?:/|\b)')

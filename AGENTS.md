@@ -54,5 +54,12 @@ decides when to send it. Keep dictation independent of the installed input metho
   only when requested. Inspect staged changes for private data and build outputs.
 - Use focused English Conventional Commits, for example
   `fix(delivery): preserve text copied during transcription`.
+- Before releasing `v<version>`, match `[workspace.package].version` in
+  `Cargo.toml` and write user-facing release notes in
+  `docs/release/releasenote-<version>.md` (for example,
+  `docs/release/releasenote-0.1.0.md` for tag `v0.1.0`). The release workflow
+  verifies this file exists and uses it as the GitHub Release body; keep
+  private paths, transcripts, credentials and unverified desktop claims out of
+  it.
 - Summarize the change, checks run and remaining gaps. State which claims still
   need recordings, a live desktop or a specific provider to confirm.
