@@ -7,7 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -17,10 +17,69 @@ use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider,
     EventControllerFocus, EventControllerKey, Image, Label, Orientation, PolicyType,
-    PropagationPhase, ScrolledWindow, TextBuffer, TextView, WrapMode,
+    PropagationPhase, ScrolledWindow, Spinner, TextBuffer, TextView, WrapMode,
 };
 
 use crate::runtime::{UiCommand, UiSink, UiSnapshot};
+
+const WAVE_MIN_DB: f32 = -56.0;
+const WAVE_MAX_DB: f32 = -18.0;
+const WAVE_BAR_MIN_PX: i32 = 4;
+const WAVE_BAR_MAX_PX: i32 = 20;
+const WAVE_ENVELOPE: [f32; 5] = [0.62, 0.88, 1.0, 0.84, 0.58];
+
+/// Map linear RMS energy (`0.0..=1.0`) onto a perceptual `[0.0, 1.0]` level using dB scaling.
+///
+/// Maps quiet noise floors (`~-56 dB`, `rms ≈ 0.0016`) to `0.0` and loud speech (`~-18 dB`,
+/// `rms ≈ 0.126`) to `1.0` so low-sensitivity USB microphones show clear waveform dynamics.
+pub fn rms_to_normalized_level(rms: f32) -> f32 {
+    if !rms.is_finite() || rms <= 0.0 {
+        return 0.0;
+    }
+    let db = 20.0 * rms.log10();
+    ((db - WAVE_MIN_DB) / (WAVE_MAX_DB - WAVE_MIN_DB)).clamp(0.0, 1.0)
+}
+
+/// Compute 5 waveform bar heights in `[4, 20]` px from smoothed energy history and wave phase.
+pub fn compute_wave_bar_heights(history: &[f32; 5], phase: f32) -> [i32; 5] {
+    let mut heights = [WAVE_BAR_MIN_PX; 5];
+    for (i, slot) in heights.iter_mut().enumerate() {
+        let level = if history[i].is_finite() {
+            history[i].clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let env = WAVE_ENVELOPE[i];
+        let wave_amp = 0.04 + level * 0.14;
+        let ripple = ((phase + i as f32 * 0.85).sin() * 0.5 + 0.5) * wave_amp;
+        let combined = (level * env + ripple * env).clamp(0.0, 1.0);
+        let h = WAVE_BAR_MIN_PX as f32 + combined * (WAVE_BAR_MAX_PX - WAVE_BAR_MIN_PX) as f32;
+        *slot = (h.round() as i32).clamp(WAVE_BAR_MIN_PX, WAVE_BAR_MAX_PX);
+    }
+    heights
+}
+
+struct RecordingWidgets {
+    dot: GtkBox,
+    bars: [GtkBox; 5],
+    timer: Label,
+}
+
+struct WaveAnimState {
+    history: [f32; 5],
+    smoothed: f32,
+    phase: f32,
+}
+
+impl Default for WaveAnimState {
+    fn default() -> Self {
+        Self {
+            history: [0.0; 5],
+            smoothed: 0.0,
+            phase: 0.0,
+        }
+    }
+}
 
 const SYMBOLIC_ICON_SVG: &str = include_str!("../../../assets/icons/miaotype-symbolic.svg");
 
@@ -68,11 +127,10 @@ window.miaotype-window {
     min-width: 3px;
 }
 
-.miao-dot-processing {
-    background-color: #818CF8;
-    border-radius: 999px;
-    min-width: 11px;
-    min-height: 11px;
+.miao-spinner-processing {
+    color: #818CF8;
+    min-width: 14px;
+    min-height: 14px;
 }
 
 .miao-check-dispatched {
@@ -309,6 +367,7 @@ pub fn run_gtk_loop<F, T>(
     rx: mpsc::Receiver<UiSnapshot>,
     initial_snapshot: Option<UiSnapshot>,
     stop_flag: Arc<AtomicBool>,
+    live_rms: Arc<AtomicU32>,
     on_command: F,
     on_tick: T,
 ) where
@@ -319,6 +378,7 @@ pub fn run_gtk_loop<F, T>(
         .application_id("io.github.miaoforge.miaotype")
         .build();
 
+    let demo_recording = matches!(initial_snapshot, Some(UiSnapshot::CapsuleRecording { .. }));
     let rx_cell = Rc::new(RefCell::new(Some(rx)));
     let on_cmd: UiCommandHandler = Rc::new(on_command);
     let on_tick = Rc::new(on_tick);
@@ -414,6 +474,8 @@ pub fn run_gtk_loop<F, T>(
 
         let updating_buffer = Rc::new(Cell::new(false));
         let last_kind = Rc::new(RefCell::new(String::new()));
+        let rec_widgets: Rc<RefCell<Option<RecordingWidgets>>> = Rc::new(RefCell::new(None));
+        let wave_state = Rc::new(RefCell::new(WaveAnimState::default()));
 
         let apply_snapshot = {
             let capsule_window = capsule_window.clone();
@@ -425,6 +487,8 @@ pub fn run_gtk_loop<F, T>(
             let on_cmd = Rc::clone(&on_cmd);
             let updating_buffer = Rc::clone(&updating_buffer);
             let last_kind = Rc::clone(&last_kind);
+            let rec_widgets = Rc::clone(&rec_widgets);
+            let wave_state = Rc::clone(&wave_state);
             Rc::new(move |snap: UiSnapshot| {
                 render_snapshot(
                     &capsule_window,
@@ -437,6 +501,8 @@ pub fn run_gtk_loop<F, T>(
                     &last_kind,
                     &active_buffer,
                     &active_delivery_attempts,
+                    &rec_widgets,
+                    &wave_state,
                 );
             })
         };
@@ -450,6 +516,10 @@ pub fn run_gtk_loop<F, T>(
 
         if let Some(rx) = rx_cell.borrow_mut().take() {
             let apply_poll = Rc::clone(&apply_snapshot);
+            let anim_kind = Rc::clone(&last_kind);
+            let anim_widgets = Rc::clone(&rec_widgets);
+            let anim_state = Rc::clone(&wave_state);
+            let rms_atomic = Arc::clone(&live_rms);
             glib::timeout_add_local(Duration::from_millis(50), move || {
                 let mut latest = None;
                 while let Ok(snap) = rx.try_recv() {
@@ -458,6 +528,34 @@ pub fn run_gtk_loop<F, T>(
                 if let Some(snap) = latest {
                     apply_poll(snap);
                 }
+
+                // In-place 20 FPS waveform + breathing dot update without rebuilding GTK widgets.
+                if anim_kind.borrow().as_str() == "recording"
+                    && let Some(widgets) = anim_widgets.borrow().as_ref()
+                {
+                    let mut st = anim_state.borrow_mut();
+                    let raw_rms = if demo_recording {
+                        let synth = (st.phase * 1.3).sin().abs() * 0.035
+                            + (st.phase * 2.9).cos().abs() * 0.015;
+                        0.004 + synth
+                    } else {
+                        f32::from_bits(rms_atomic.load(Ordering::Acquire))
+                    };
+                    let target = rms_to_normalized_level(raw_rms);
+                    let alpha = if target > st.smoothed { 0.55 } else { 0.25 };
+                    st.smoothed += (target - st.smoothed) * alpha;
+                    st.history.rotate_left(1);
+                    st.history[4] = st.smoothed;
+                    st.phase = (st.phase + 0.34) % std::f32::consts::TAU;
+
+                    let heights = compute_wave_bar_heights(&st.history, st.phase);
+                    for (bar, h) in widgets.bars.iter().zip(heights) {
+                        bar.set_size_request(3, h);
+                    }
+                    let opacity = 0.55 + (st.phase.sin() * 0.5 + 0.5) * 0.45;
+                    widgets.dot.set_opacity(opacity as f64);
+                }
+
                 glib::ControlFlow::Continue
             });
         }
@@ -538,11 +636,14 @@ fn render_snapshot(
     last_kind: &Rc<RefCell<String>>,
     active_buffer: &Rc<RefCell<Option<TextBuffer>>>,
     active_delivery_attempts: &Rc<Cell<u8>>,
+    rec_widgets: &Rc<RefCell<Option<RecordingWidgets>>>,
+    wave_state: &Rc<RefCell<WaveAnimState>>,
 ) {
     match snapshot {
         UiSnapshot::Hidden => {
             *last_kind.borrow_mut() = "hidden".to_owned();
             *active_buffer.borrow_mut() = None;
+            *rec_widgets.borrow_mut() = None;
             active_delivery_attempts.set(0);
             clear_box(capsule_root);
             clear_box(draft_root);
@@ -550,19 +651,39 @@ fn render_snapshot(
             draft_window.set_visible(false);
         }
         UiSnapshot::CapsuleRecording { elapsed_secs, rms } => {
+            let timer_text = format!("{:02}:{:02}", elapsed_secs / 60, elapsed_secs % 60);
+            if last_kind.borrow().as_str() == "recording"
+                && let Some(widgets) = rec_widgets.borrow().as_ref()
+            {
+                // Keep the capsule widget tree alive so 20 FPS waveform updates stay smooth.
+                widgets.timer.set_text(&timer_text);
+                return;
+            }
             *last_kind.borrow_mut() = "recording".to_owned();
             *active_buffer.borrow_mut() = None;
             active_delivery_attempts.set(0);
             draft_window.set_visible(false);
             clear_box(draft_root);
             clear_box(capsule_root);
-            let pill = build_capsule_recording(elapsed_secs, rms, on_cmd);
+            let level = rms_to_normalized_level(rms);
+            *wave_state.borrow_mut() = WaveAnimState {
+                history: [level; 5],
+                smoothed: level,
+                phase: 0.0,
+            };
+            let (pill, widgets) = build_capsule_recording(&timer_text, level, on_cmd);
+            *rec_widgets.borrow_mut() = Some(widgets);
             capsule_root.append(&pill);
             capsule_window.present();
         }
         UiSnapshot::CapsuleProcessing => {
+            if last_kind.borrow().as_str() == "processing" {
+                // Do not rebuild processing capsule on 200ms ticks (preserves Spinner phase).
+                return;
+            }
             *last_kind.borrow_mut() = "processing".to_owned();
             *active_buffer.borrow_mut() = None;
+            *rec_widgets.borrow_mut() = None;
             active_delivery_attempts.set(0);
             draft_window.set_visible(false);
             clear_box(draft_root);
@@ -573,6 +694,7 @@ fn render_snapshot(
         UiSnapshot::CapsuleDispatched { remaining_ttl_secs } => {
             *last_kind.borrow_mut() = "dispatched".to_owned();
             *active_buffer.borrow_mut() = None;
+            *rec_widgets.borrow_mut() = None;
             active_delivery_attempts.set(0);
             draft_window.set_visible(false);
             clear_box(draft_root);
@@ -586,6 +708,7 @@ fn render_snapshot(
         } => {
             *last_kind.borrow_mut() = "pending".to_owned();
             *active_buffer.borrow_mut() = None;
+            *rec_widgets.borrow_mut() = None;
             active_delivery_attempts.set(0);
             draft_window.set_visible(false);
             clear_box(draft_root);
@@ -600,6 +723,7 @@ fn render_snapshot(
         UiSnapshot::CapsuleNotice { text } => {
             *last_kind.borrow_mut() = "notice".to_owned();
             *active_buffer.borrow_mut() = None;
+            *rec_widgets.borrow_mut() = None;
             active_delivery_attempts.set(0);
             draft_window.set_visible(false);
             clear_box(draft_root);
@@ -617,6 +741,7 @@ fn render_snapshot(
             editing: _,
             delivery_attempts,
         } => {
+            *rec_widgets.borrow_mut() = None;
             active_delivery_attempts.set(delivery_attempts);
             // Avoid rebuilding the TextView if already expanded so caret/selection stay intact.
             let already_expanded = last_kind.borrow().as_str() == "expanded";
@@ -654,7 +779,11 @@ fn render_snapshot(
     }
 }
 
-fn build_capsule_recording(elapsed_secs: u64, rms: f32, on_cmd: &UiCommandHandler) -> GtkBox {
+fn build_capsule_recording(
+    timer_text: &str,
+    initial_level: f32,
+    on_cmd: &UiCommandHandler,
+) -> (GtkBox, RecordingWidgets) {
     let pill = GtkBox::new(Orientation::Horizontal, 10);
     pill.add_css_class("miao-capsule");
     pill.set_valign(Align::Center);
@@ -664,40 +793,40 @@ fn build_capsule_recording(elapsed_secs: u64, rms: f32, on_cmd: &UiCommandHandle
     dot.set_valign(Align::Center);
     pill.append(&dot);
 
-    // 5 dynamic RMS waveform bars mirroring `capsule-recording.svg`.
+    // Fixed-height wave container prevents capsule vertical jitter as bars animate.
     let wave = GtkBox::new(Orientation::Horizontal, 3);
     wave.set_valign(Align::Center);
-    let weights = [0.45f32, 0.85, 0.38, 1.0, 0.62];
-    for w in weights {
+    wave.set_size_request(-1, 22);
+    let heights = compute_wave_bar_heights(&[initial_level; 5], 0.0);
+    let bars: [GtkBox; 5] = std::array::from_fn(|i| {
         let bar = GtkBox::new(Orientation::Vertical, 0);
         bar.add_css_class("miao-wave-bar");
         bar.set_valign(Align::Center);
-        let h = (6.0 + (rms.clamp(0.08, 1.0) * w * 14.0)).round() as i32;
-        bar.set_size_request(3, h);
+        bar.set_size_request(3, heights[i]);
         wave.append(&bar);
-    }
+        bar
+    });
     pill.append(&wave);
 
     let title = Label::new(Some("录音中"));
     title.add_css_class("miao-label-primary");
+    title.set_valign(Align::Center);
     pill.append(&title);
 
-    let timer = Label::new(Some(&format!(
-        "{:02}:{:02}",
-        elapsed_secs / 60,
-        elapsed_secs % 60
-    )));
+    let timer = Label::new(Some(timer_text));
     timer.add_css_class("miao-label-mono");
+    timer.set_valign(Align::Center);
     pill.append(&timer);
 
     let cancel_btn = Button::with_label("×");
     cancel_btn.add_css_class("miao-btn-icon");
+    cancel_btn.set_valign(Align::Center);
     cancel_btn.set_focusable(false);
     let cb = Rc::clone(on_cmd);
     cancel_btn.connect_clicked(move |_| cb(UiCommand::Cancel));
     pill.append(&cancel_btn);
 
-    pill
+    (pill, RecordingWidgets { dot, bars, timer })
 }
 
 fn build_capsule_processing(on_cmd: &UiCommandHandler) -> GtkBox {
@@ -705,21 +834,26 @@ fn build_capsule_processing(on_cmd: &UiCommandHandler) -> GtkBox {
     pill.add_css_class("miao-capsule");
     pill.set_valign(Align::Center);
 
-    let dot = GtkBox::new(Orientation::Horizontal, 0);
-    dot.add_css_class("miao-dot-processing");
-    dot.set_valign(Align::Center);
-    pill.append(&dot);
+    let spinner = Spinner::new();
+    spinner.add_css_class("miao-spinner-processing");
+    spinner.set_size_request(14, 14);
+    spinner.set_valign(Align::Center);
+    spinner.set_spinning(true);
+    pill.append(&spinner);
 
     let title = Label::new(Some("处理中"));
     title.add_css_class("miao-label-primary");
+    title.set_valign(Align::Center);
     pill.append(&title);
 
     let sub = Label::new(Some("· 可取消"));
     sub.add_css_class("miao-label-muted");
+    sub.set_valign(Align::Center);
     pill.append(&sub);
 
     let cancel_btn = Button::with_label("×");
     cancel_btn.add_css_class("miao-btn-icon");
+    cancel_btn.set_valign(Align::Center);
     cancel_btn.set_focusable(false);
     let cb = Rc::clone(on_cmd);
     cancel_btn.connect_clicked(move |_| cb(UiCommand::Cancel));
@@ -1034,4 +1168,60 @@ fn find_widget_by_name(widget: &gtk4::Widget, target: &str) -> Option<gtk4::Widg
         child = c.next_sibling();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rms_mapping_separates_quiet_usb_mic_speech_levels() {
+        assert_eq!(rms_to_normalized_level(0.0), 0.0);
+        assert_eq!(rms_to_normalized_level(0.001), 0.0);
+        assert_eq!(rms_to_normalized_level(-0.5), 0.0);
+        assert_eq!(rms_to_normalized_level(f32::NAN), 0.0);
+        assert_eq!(rms_to_normalized_level(1.0), 1.0);
+
+        let l_quiet = rms_to_normalized_level(0.006);
+        let l_normal = rms_to_normalized_level(0.02);
+        let l_loud = rms_to_normalized_level(0.05);
+        assert!(
+            l_quiet > 0.2,
+            "quiet speech should lift above floor: {l_quiet}"
+        );
+        assert!(
+            l_normal > l_quiet + 0.15,
+            "normal > quiet: {l_normal} vs {l_quiet}"
+        );
+        assert!(
+            l_loud > l_normal + 0.15,
+            "loud > normal: {l_loud} vs {l_normal}"
+        );
+    }
+
+    #[test]
+    fn wave_bar_heights_are_monotonic_and_clamped_to_4_20_px() {
+        let silent = compute_wave_bar_heights(&[0.0; 5], 0.0);
+        assert!(silent.iter().all(|&h| (4..=6).contains(&h)));
+
+        let h_quiet = compute_wave_bar_heights(&[rms_to_normalized_level(0.006); 5], 0.0);
+        let h_normal = compute_wave_bar_heights(&[rms_to_normalized_level(0.02); 5], 0.0);
+        let h_loud = compute_wave_bar_heights(&[rms_to_normalized_level(0.05); 5], 0.0);
+        assert!(
+            h_normal[2] > h_quiet[2],
+            "center bar must rise: {h_quiet:?} -> {h_normal:?}"
+        );
+        assert!(
+            h_loud[2] > h_normal[2],
+            "center bar must rise: {h_normal:?} -> {h_loud:?}"
+        );
+
+        for extreme in [0.0, 1.0, 2.5, -1.0, f32::NAN] {
+            let heights = compute_wave_bar_heights(&[extreme; 5], 1.2);
+            assert!(
+                heights.iter().all(|&h| (4..=20).contains(&h)),
+                "heights out of [4, 20] for {extreme}: {heights:?}"
+            );
+        }
+    }
 }

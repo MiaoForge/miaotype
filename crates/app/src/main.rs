@@ -5,7 +5,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -164,7 +164,8 @@ fn main() -> ExitCode {
         let _ = flag::register(SIGINT, Arc::clone(&stop_flag));
         let _ = flag::register(SIGTERM, Arc::clone(&stop_flag));
         let (_sink, rx) = ChannelUiSink::pair();
-        run_gtk_loop(rx, Some(snap), stop_flag, |_| {}, || {});
+        let demo_rms = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        run_gtk_loop(rx, Some(snap), stop_flag, demo_rms, |_| {}, || {});
         return ExitCode::SUCCESS;
     }
 
@@ -217,10 +218,12 @@ fn main() -> ExitCode {
 
     let cmd_rt = runtime.clone();
     let tick_rt = runtime.clone();
+    let live_rms = runtime.live_rms_atomic();
     run_gtk_loop(
         rx,
         None,
         Arc::clone(&stop_flag),
+        live_rms,
         move |cmd| cmd_rt.handle_ui_command(cmd),
         move || tick_rt.tick(),
     );

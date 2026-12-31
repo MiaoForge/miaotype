@@ -222,6 +222,11 @@ impl DaemonRuntime {
         f32::from_bits(self.live_rms_bits.load(Ordering::Acquire)).clamp(0.0, 1.0)
     }
 
+    /// Share the lock-free atomic storing the latest captured PCM RMS bits (`f32::to_bits`).
+    pub fn live_rms_atomic(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.live_rms_bits)
+    }
+
     /// Handle one IPC request and return a non-sensitive [`IpcResponse`].
     pub fn handle_ipc(&self, request: IpcRequest) -> IpcResponse {
         match request {
