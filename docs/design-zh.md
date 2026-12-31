@@ -64,7 +64,7 @@
 
 ### 2.1 早期 UI 交互与视觉规格
 
-三端迁移以[当前 GTK 界面与桌面设计](desktop-design-zh.md)为准。下列矢量稿保留作设计参考。
+三端共用[同一套界面与交互](desktop-design-zh.md#共享界面与平台适配)，系统差异由平台适配层和窗口宿主处理。下列矢量稿保留作设计参考。
 
 完整纯矢量设计总览见 [miaotype-design-spec.svg](assets/miaotype-design-spec.svg)，拆分后的独立矢量组件统一存放在 `assets/`：
 

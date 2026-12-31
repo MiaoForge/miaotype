@@ -125,7 +125,7 @@ miaotype settings
 | --- | --- |
 | [产品需求文档（PRD）](docs/prd-zh.md) | 产品目标、核心规则（R01–R09）与目标应用矩阵 |
 | [技术架构设计](docs/design-zh.md) | 状态机、三层文字管线、诚实投递模型与安全边界 |
-| [三端功能需求](docs/desktop-features-zh.md) · [桌面设计](docs/desktop-design-zh.md) · [任务与验收](docs/desktop-goals-zh.md) | Linux、Windows、macOS 的统一体验、平台差异与迁移计划。另见 [Linux 共享客户端试用与验收](docs/desktop-linux-zh.md) |
+| [三端功能需求](docs/desktop-features-zh.md) · [桌面设计](docs/desktop-design-zh.md) · [任务与验收](docs/desktop-goals-zh.md) | 目标是 Linux、Windows、macOS 共用一套 UI，底层分别适配系统能力。另见 [Linux 共享客户端试用与验收](docs/desktop-linux-zh.md) |
 | [功能支持清单](docs/features-zh.md) | 逐项功能状态、启用条件与实测范围 |
 | [示例配置](config.example.toml) | 无私有路径的标准 TOML 配置模板 |
 | [开发协作规范](AGENTS.md) | 代码约定、验证清单与行为红线 |
