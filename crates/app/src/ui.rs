@@ -183,7 +183,7 @@ window.miaotype-window {
     background-color: #181B26;
     border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 15px;
-    min-width: 680px;
+    min-width: 560px;
 }
 
 .miao-draft-card-risk {
@@ -808,11 +808,6 @@ fn build_capsule_recording(
     });
     pill.append(&wave);
 
-    let title = Label::new(Some("录音中"));
-    title.add_css_class("miao-label-primary");
-    title.set_valign(Align::Center);
-    pill.append(&title);
-
     let timer = Label::new(Some(timer_text));
     timer.add_css_class("miao-label-mono");
     timer.set_valign(Align::Center);
@@ -820,6 +815,7 @@ fn build_capsule_recording(
 
     let cancel_btn = Button::with_label("×");
     cancel_btn.add_css_class("miao-btn-icon");
+    cancel_btn.set_tooltip_text(Some("取消"));
     cancel_btn.set_valign(Align::Center);
     cancel_btn.set_focusable(false);
     let cb = Rc::clone(on_cmd);
@@ -841,18 +837,14 @@ fn build_capsule_processing(on_cmd: &UiCommandHandler) -> GtkBox {
     spinner.set_spinning(true);
     pill.append(&spinner);
 
-    let title = Label::new(Some("处理中"));
+    let title = Label::new(Some("整理中"));
     title.add_css_class("miao-label-primary");
     title.set_valign(Align::Center);
     pill.append(&title);
 
-    let sub = Label::new(Some("· 可取消"));
-    sub.add_css_class("miao-label-muted");
-    sub.set_valign(Align::Center);
-    pill.append(&sub);
-
     let cancel_btn = Button::with_label("×");
     cancel_btn.add_css_class("miao-btn-icon");
+    cancel_btn.set_tooltip_text(Some("取消"));
     cancel_btn.set_valign(Align::Center);
     cancel_btn.set_focusable(false);
     let cb = Rc::clone(on_cmd);
@@ -984,13 +976,6 @@ fn build_expanded_draft_bar(
         risk_label.set_wrap(true);
         drawer.append(&risk_label);
 
-        let use_orig_btn = Button::with_label("改用原文 Tab");
-        use_orig_btn.add_css_class("miao-btn-amber");
-        use_orig_btn.set_valign(Align::Center);
-        let cb = Rc::clone(on_cmd);
-        use_orig_btn.connect_clicked(move |_| cb(UiCommand::ToggleView));
-        drawer.append(&use_orig_btn);
-
         card.append(&drawer);
     }
 
@@ -1072,20 +1057,18 @@ fn build_expanded_draft_bar(
         row.append(&hint_label);
     }
 
-    let toggle_btn = Button::with_label(if showing_original {
-        "整理版 Tab"
-    } else {
-        "原文 Tab"
-    });
+    let toggle_btn = Button::with_label(if showing_original { "整理" } else { "原文" });
     toggle_btn.set_widget_name("miao-toggle-btn");
     toggle_btn.add_css_class("miao-btn-ghost");
+    toggle_btn.set_tooltip_text(Some("切换原文 / 整理版 (Tab)"));
     toggle_btn.set_valign(Align::Center);
     let cb_tab = Rc::clone(on_cmd);
     toggle_btn.connect_clicked(move |_| cb_tab(UiCommand::ToggleView));
     row.append(&toggle_btn);
 
-    let copy_btn = Button::with_label("复制 ^C");
+    let copy_btn = Button::with_label("复制");
     copy_btn.add_css_class("miao-btn-ghost");
+    copy_btn.set_tooltip_text(Some("复制全文或选区 (Ctrl+C)"));
     copy_btn.set_valign(Align::Center);
     let cb_copy = Rc::clone(on_cmd);
     copy_btn.connect_clicked(move |_| cb_copy(UiCommand::CopyFull));
@@ -1097,6 +1080,7 @@ fn build_expanded_draft_bar(
     if delivery_attempts == 0 {
         let paste_btn = Button::with_label("粘贴 ↵");
         paste_btn.add_css_class("miao-btn-primary");
+        paste_btn.set_tooltip_text(Some("粘贴到目标窗口 (Enter)"));
         paste_btn.set_valign(Align::Center);
         let cb_paste = Rc::clone(on_cmd);
         paste_btn.connect_clicked(move |_| cb_paste(UiCommand::RequestDelayedPaste));
@@ -1107,10 +1091,12 @@ fn build_expanded_draft_bar(
     ttl_label.set_widget_name("miao-ttl-label");
     ttl_label.add_css_class("miao-label-mono");
     ttl_label.set_valign(Align::Center);
+    ttl_label.set_visible(remaining_ttl_secs <= 15);
     row.append(&ttl_label);
 
     let close_btn = Button::with_label("×");
     close_btn.add_css_class("miao-btn-icon");
+    close_btn.set_tooltip_text(Some("丢弃草稿 (Esc)"));
     close_btn.set_valign(Align::Center);
     let cb_close = Rc::clone(on_cmd);
     close_btn.connect_clicked(move |_| cb_close(UiCommand::Discard));
@@ -1131,15 +1117,12 @@ fn update_expanded_draft_bar(
         && let Ok(label) = ttl.downcast::<Label>()
     {
         label.set_text(&format!("{remaining_ttl_secs}s"));
+        label.set_visible(remaining_ttl_secs <= 15);
     }
     if let Some(btn) = find_widget_by_name(root.upcast_ref(), "miao-toggle-btn")
         && let Ok(button) = btn.downcast::<Button>()
     {
-        button.set_label(if showing_original {
-            "整理版 Tab"
-        } else {
-            "原文 Tab"
-        });
+        button.set_label(if showing_original { "整理" } else { "原文" });
     }
     if let Some(tv) = find_widget_by_name(root.upcast_ref(), "miao-draft-textview")
         && let Ok(view) = tv.downcast::<TextView>()

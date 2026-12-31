@@ -526,17 +526,30 @@ impl DaemonRuntime {
                 }
             };
             let actions = inner.state_machine.handle(ev);
-            if actions
-                .iter()
-                .any(|a| matches!(a, Action::StartAudioCapture { .. }))
-            {
-                inner.start_window = win_ref;
-                inner.expanded = false;
+            let expanded_existing_draft = is_toggle
+                && !inner.expanded
+                && actions.iter().any(|a| {
+                    matches!(
+                        a,
+                        Action::Notify(Notice::Blocked(BlockedReason::PendingDraftExists))
+                    )
+                });
+            if expanded_existing_draft {
+                inner.expanded = true;
                 inner.transient_notice = None;
-                self.live_rms_bits
-                    .store(0.0f32.to_bits(), Ordering::Release);
+            } else {
+                if actions
+                    .iter()
+                    .any(|a| matches!(a, Action::StartAudioCapture { .. }))
+                {
+                    inner.start_window = win_ref;
+                    inner.expanded = false;
+                    inner.transient_notice = None;
+                    self.live_rms_bits
+                        .store(0.0f32.to_bits(), Ordering::Release);
+                }
+                apply_notice_actions(&mut inner, &actions, now);
             }
-            apply_notice_actions(&mut inner, &actions, now);
             let snap = build_ui_snapshot(&inner, now, self.current_rms());
             (actions, inner.state_machine.snapshot(now), snap)
         };

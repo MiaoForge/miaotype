@@ -566,3 +566,54 @@ fn auto_expand_draft_opens_draft_bar_directly_with_pending_hint() {
         Some("图片剪贴板时的草稿")
     );
 }
+
+#[test]
+fn toggle_expands_collapsed_pending_draft_without_overwriting() {
+    let sink = CollectingUiSink::new();
+    let delivery = FakeDeliveryBackend::new();
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: Config {
+            quick_paste_enabled: false,
+            auto_expand_draft: false,
+            ..Config::default()
+        },
+        audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+        asr: Arc::new(FakeAsrEngine::returning("保留这条待取草稿")),
+        polish: None,
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: sink.clone(),
+        clock: Arc::new(|| 1_000),
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::CapsulePending { .. })
+    });
+
+    // Pressing the main Toggle key while a collapsed pending draft exists must expand
+    // the draft bar directly without overwriting the draft, while still returning BLOCKED.
+    let resp = rt.handle_ipc(IpcRequest::Toggle);
+    assert_eq!(resp.exit_code, EXIT_BLOCKED);
+
+    let expanded = sink.wait_for(Duration::from_secs(1), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { .. })
+    });
+    match expanded {
+        UiSnapshot::ExpandedDraftBar {
+            text,
+            original_text,
+            ..
+        } => {
+            assert_eq!(text, "保留这条待取草稿");
+            assert_eq!(original_text, "保留这条待取草稿");
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(
+        rt.handle_ipc(IpcRequest::Status).status.unwrap().phase,
+        SessionPhase::PendingDraft
+    );
+    assert_eq!(delivery.paste_count(), 0);
+}
