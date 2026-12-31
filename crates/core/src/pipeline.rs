@@ -32,6 +32,8 @@ impl fmt::Debug for PipelineResult {
     }
 }
 
+const MAX_POLISH_TERMS: usize = 32;
+
 /// Run Layer 1 -> Layer 2 (with fallback) -> Layer 3 (ordered-span risk check).
 pub fn run_pipeline(
     raw_asr: &str,
@@ -39,7 +41,8 @@ pub fn run_pipeline(
     provider: Option<&dyn PolishProvider>,
 ) -> PipelineResult {
     let layer1 = apply_layer1(raw_asr, glossary);
-    let polish = polish_with_fallback(&layer1.text, &layer1.matched_terms, provider);
+    let polish_terms = build_polish_terms(&layer1.matched_terms, &glossary.terms);
+    let polish = polish_with_fallback(&layer1.text, &polish_terms, provider);
     let degrade_reason = polish.degrade_reason();
     let candidate_text = polish.text().to_owned();
     // Compare Layer 2 output against Layer 1 output so explicit user-configured
@@ -57,9 +60,61 @@ pub fn run_pipeline(
     }
 }
 
+fn build_polish_terms(matched_terms: &[String], all_terms: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(MAX_POLISH_TERMS.min(matched_terms.len() + all_terms.len()));
+    for term in matched_terms.iter().chain(all_terms.iter()) {
+        if out.len() >= MAX_POLISH_TERMS {
+            break;
+        }
+        let trimmed = term.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::polish::{FakePolishProvider, PolishResponse};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn polish_terms_includes_unmatched_glossary_entries_and_caps_at_32() {
+        let mut terms: Vec<String> = (0..40).map(|i| format!("Term{i}")).collect();
+        terms.push("Typeless".to_owned());
+        let glossary = GlossaryConfig {
+            terms,
+            aliases: Default::default(),
+        };
+
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cap_clone = Arc::clone(&captured);
+        let provider = FakePolishProvider::from_fn(move |req| {
+            *cap_clone.lock().unwrap() = req.terms.clone();
+            Ok(PolishResponse {
+                text: req.text.clone(),
+            })
+        });
+
+        let _ = run_pipeline("试一下 Typelise 和 Term39", &glossary, Some(&provider));
+        let sent = captured.lock().unwrap().clone();
+        assert_eq!(sent.len(), MAX_POLISH_TERMS);
+        // Matched term must appear first so high-relevance hints are never evicted by the cap.
+        assert_eq!(sent[0], "Term39");
+        assert!(sent.contains(&"Term0".to_owned()));
+        assert!(!sent.contains(&"Term38".to_owned()));
+
+        // Small glossary forwards unmatched homophone targets like `Typeless`.
+        let small = GlossaryConfig {
+            terms: vec!["Typeless".to_owned(), "Qwen3".to_owned()],
+            aliases: Default::default(),
+        };
+        let _ = run_pipeline("试一下 Typelise", &small, Some(&provider));
+        let sent_small = captured.lock().unwrap().clone();
+        assert_eq!(sent_small, vec!["Typeless".to_owned(), "Qwen3".to_owned()]);
+    }
 
     #[test]
     fn layer1_filler_and_list_formatting_preserve_original_and_pass_risk_clear() {

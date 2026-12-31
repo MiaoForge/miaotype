@@ -898,6 +898,9 @@ fn match_negation_or_constraint(text: &str, start: usize) -> Option<(usize, &'st
         if marker == "或" && after.starts_with('许') {
             continue;
         }
+        if marker == "不" && after.starts_with('过') {
+            continue;
+        }
         if marker == "别"
             && (after.starts_with('人')
                 || matches!(
@@ -1201,6 +1204,16 @@ mod tests {
         // Dropping non-negation words should not raise a negation finding.
         let res = assess_risk("这个特别好的工具", "这个好的工具");
         assert_eq!(res, RiskAssessment::Clear);
+
+        // `不过` (however/but) must not trigger a negation false positive,
+        // while real negations (`不要` / `不能` / `不改`) remain protected.
+        assert_eq!(
+            assess_risk("不过我觉得还是要改", "我觉得还是要改"),
+            RiskAssessment::Clear
+        );
+        assert!(assess_risk("不要改", "改").is_flagged());
+        assert!(assess_risk("不能改", "改").is_flagged());
+        assert!(assess_risk("不改", "改").is_flagged());
     }
 
     #[test]
