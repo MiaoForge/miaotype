@@ -15,6 +15,12 @@ quick_paste_enabled = false
 # 落入待取草稿时是否直接展开方案 B 底部条（设为 false 则保留隐藏正文的折叠胶囊）
 auto_expand_draft = true
 
+# 可选：指定麦克风输入源 ID（留空 = 系统默认麦克风）
+# audio_input_device = "alsa_input.usb-example"
+
+# 指定麦克风不可用时是否自动回退到系统默认麦克风
+audio_fallback_to_default = true
+
 # 本地 Qwen3-ASR 0.6B INT8 模型目录（只读使用，不自动联网下载）
 # model_dir = "/path/to/models/qwen3-asr-0.6b-int8"
 
@@ -46,6 +52,8 @@ asr_num_threads = 6
 # selection_command_enabled = true
 # clipboard_learn_enabled = true
 # offline_quick_ask_enabled = false
+# mpris_pause_enabled = false
+# global_shortcuts_portal_enabled = false
 
 # 个人词典：区分规范术语表（用于大小写与热词提示）与显式纠错别名（单次扫描防级联）
 [glossary]

@@ -1295,3 +1295,226 @@ fn preparing_timeout_releases_capture_without_hanging() {
         SessionPhase::Idle
     );
 }
+
+#[derive(Default)]
+struct FakeMpris {
+    playing: Mutex<Vec<String>>,
+    paused_calls: Mutex<Vec<Vec<String>>>,
+    resumed_calls: Mutex<Vec<Vec<String>>>,
+}
+
+impl FakeMpris {
+    fn with_playing(players: &[&str]) -> Arc<Self> {
+        Arc::new(Self {
+            playing: Mutex::new(players.iter().map(|s| (*s).to_owned()).collect()),
+            paused_calls: Mutex::new(Vec::new()),
+            resumed_calls: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl miaotype_app::mpris::MprisController for FakeMpris {
+    fn pause_playing(&self) -> Vec<String> {
+        let list = self.playing.lock().unwrap().clone();
+        self.paused_calls.lock().unwrap().push(list.clone());
+        list
+    }
+
+    fn resume_paused(&self, players: &[String]) {
+        self.resumed_calls.lock().unwrap().push(players.to_vec());
+    }
+}
+
+#[test]
+fn locked_session_blocks_start_toggle_command_and_clears_active_state() {
+    let clock = Arc::new(AtomicU64::new(100));
+    let clock_fn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    let audio = FakeAudioCapture::with_chunks(speech_pcm());
+    let sink = CollectingUiSink::new();
+    let cfg = Config {
+        polish: Some(miaotype_core::PolishConfig {
+            enabled: true,
+            endpoint: "http://127.0.0.1:18080/v1".to_owned(),
+            model: "local".to_owned(),
+            api_key_env: None,
+            api_key: None,
+            timeout_ms: 5000,
+            allow_remote: false,
+        }),
+        ..Config::default()
+    };
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(audio.clone()),
+        asr: Arc::new(FakeAsrEngine::returning("hello")),
+        polish: Some(Arc::new(FakePolishProvider::returning("hello"))),
+        delivery: Arc::new(FakeDeliveryBackend::new()),
+        ui_sink: Arc::clone(&sink) as Arc<dyn UiSink>,
+        clock: clock_fn,
+    });
+    let locked = rt.session_locked_flag();
+
+    // Start recording, then lock session -> stops capture and clears memory immediately.
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(audio.active_streams(), 1);
+    locked.store(true, Ordering::Release);
+    rt.handle_ui_command(UiCommand::SensitiveOrLock);
+    assert_eq!(audio.active_streams(), 0);
+    assert_eq!(
+        rt.handle_ipc(IpcRequest::Status).status.unwrap().phase,
+        SessionPhase::Idle
+    );
+
+    // While locked, Start / Toggle / CommandToggle are all blocked.
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_BLOCKED);
+    assert_eq!(rt.handle_ipc(IpcRequest::Toggle).exit_code, EXIT_BLOCKED);
+    assert_eq!(
+        rt.handle_ipc(IpcRequest::CommandToggle).exit_code,
+        EXIT_BLOCKED
+    );
+    assert_eq!(audio.active_streams(), 0);
+
+    // Unlock restores normal recording.
+    locked.store(false, Ordering::Release);
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(audio.active_streams(), 1);
+    rt.handle_ui_command(UiCommand::Cancel);
+    assert_eq!(audio.active_streams(), 0);
+}
+
+#[test]
+fn mpris_pauses_on_record_and_resumes_on_stop_or_cancel_when_enabled() {
+    let clock = Arc::new(AtomicU64::new(100));
+    let clock_fn: miaotype_app::runtime::ClockFn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    let audio = FakeAudioCapture::with_chunks(speech_pcm());
+    let mpris = FakeMpris::with_playing(&["org.mpris.MediaPlayer2.spotify"]);
+    let sink = CollectingUiSink::new();
+
+    // Disabled by default -> never touches MPRIS.
+    let rt_off = DaemonRuntime::new(RuntimeDeps {
+        config: Config::default(),
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(audio.clone()),
+        asr: Arc::new(FakeAsrEngine::returning("hi")),
+        polish: None,
+        delivery: Arc::new(FakeDeliveryBackend::new()),
+        ui_sink: Arc::clone(&sink) as Arc<dyn UiSink>,
+        clock: Arc::clone(&clock_fn),
+    })
+    .with_mpris(Arc::clone(&mpris) as Arc<dyn miaotype_app::mpris::MprisController>);
+    assert_eq!(rt_off.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    rt_off.handle_ui_command(UiCommand::Cancel);
+    assert!(mpris.paused_calls.lock().unwrap().is_empty());
+    assert!(mpris.resumed_calls.lock().unwrap().is_empty());
+
+    // Enabled -> pauses on start, resumes exact players on stop AND on cancel.
+    let mut cfg = Config::default();
+    cfg.features.mpris_pause_enabled = true;
+    let rt_on = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(audio),
+        asr: Arc::new(FakeAsrEngine::returning("hi")),
+        polish: None,
+        delivery: Arc::new(FakeDeliveryBackend::new()),
+        ui_sink: Arc::clone(&sink) as Arc<dyn UiSink>,
+        clock: clock_fn,
+    })
+    .with_mpris(Arc::clone(&mpris) as Arc<dyn miaotype_app::mpris::MprisController>);
+
+    assert_eq!(rt_on.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(mpris.paused_calls.lock().unwrap().len(), 1);
+    assert_eq!(rt_on.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { .. })
+    });
+    assert_eq!(
+        mpris.resumed_calls.lock().unwrap().as_slice(),
+        &[vec!["org.mpris.MediaPlayer2.spotify".to_owned()]]
+    );
+    rt_on.handle_ui_command(UiCommand::Discard);
+
+    // Cancel path also resumes.
+    assert_eq!(rt_on.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(mpris.paused_calls.lock().unwrap().len(), 2);
+    rt_on.handle_ui_command(UiCommand::Cancel);
+    assert_eq!(mpris.resumed_calls.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn missing_configured_audio_device_falls_back_or_rejects_cleanly() {
+    let clock = Arc::new(AtomicU64::new(100));
+    let clock_fn: miaotype_app::runtime::ClockFn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    let audio = FakeAudioCapture::with_devices(
+        speech_pcm(),
+        vec![miaotype_audio::AudioInputDevice {
+            id: "alsa_input.builtin".to_owned(),
+            description: "Built-in Mic".to_owned(),
+            is_default: true,
+        }],
+    );
+    let sink_fb = CollectingUiSink::new();
+    let cfg_fb = Config {
+        audio_input_device: Some("alsa_input.unplugged".to_owned()),
+        audio_fallback_to_default: true,
+        ..Config::default()
+    };
+    let rt_fb = DaemonRuntime::new(RuntimeDeps {
+        config: cfg_fb,
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(audio.clone()),
+        asr: Arc::new(FakeAsrEngine::returning("ok")),
+        polish: None,
+        delivery: Arc::new(FakeDeliveryBackend::new()),
+        ui_sink: Arc::clone(&sink_fb) as Arc<dyn UiSink>,
+        clock: Arc::clone(&clock_fn),
+    });
+    assert_eq!(rt_fb.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(audio.active_streams(), 1);
+    rt_fb.handle_ui_command(UiCommand::Cancel);
+    assert_eq!(audio.active_streams(), 0);
+
+    let sink_strict = CollectingUiSink::new();
+    let cfg_strict = Config {
+        audio_input_device: Some("alsa_input.unplugged".to_owned()),
+        audio_fallback_to_default: false,
+        ..Config::default()
+    };
+    let rt_strict = DaemonRuntime::new(RuntimeDeps {
+        config: cfg_strict,
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(audio.clone()),
+        asr: Arc::new(FakeAsrEngine::returning("ok")),
+        polish: None,
+        delivery: Arc::new(FakeDeliveryBackend::new()),
+        ui_sink: sink_strict,
+        clock: clock_fn,
+    });
+    let resp = rt_strict.handle_ipc(IpcRequest::Start);
+    assert_eq!(resp.exit_code, EXIT_BLOCKED);
+    assert_eq!(audio.active_streams(), 0);
+    assert_eq!(
+        rt_strict
+            .handle_ipc(IpcRequest::Status)
+            .status
+            .unwrap()
+            .phase,
+        SessionPhase::Idle
+    );
+}

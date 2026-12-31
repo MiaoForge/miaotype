@@ -11,8 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use miaotype_app::lock_screen::spawn_lock_screen_watcher;
+use miaotype_app::mpris::DbusMprisController;
 use miaotype_app::runtime::{
-    DaemonRuntime, NoopUiSink, RuntimeDeps, UiSink, default_monotonic_clock,
+    DaemonRuntime, NoopUiSink, RuntimeDeps, UiCommand, UiSink, default_monotonic_clock,
 };
 use miaotype_app::settings_ui::SettingsBackend;
 use miaotype_app::ui::{ChannelUiSink, demo_snapshot, run_gtk_loop, run_settings_demo};
@@ -160,6 +162,7 @@ fn build_runtime(
         ui_sink,
         clock: default_monotonic_clock(),
     })
+    .with_mpris(Arc::new(DbusMprisController::new()))
 }
 
 fn main() -> ExitCode {
@@ -255,6 +258,12 @@ fn main() -> ExitCode {
 
     if args.headless {
         let runtime = build_runtime(config, config_path, Arc::new(NoopUiSink));
+        let lock_rt = runtime.clone();
+        let _lock_watcher = spawn_lock_screen_watcher(
+            runtime.session_locked_flag(),
+            move || lock_rt.handle_ui_command(UiCommand::SensitiveOrLock),
+            Arc::clone(&stop_flag),
+        );
         let tick_rt = runtime.clone();
         let tick_stop = Arc::clone(&stop_flag);
         let ticker = thread::spawn(move || {
@@ -278,6 +287,13 @@ fn main() -> ExitCode {
 
     let (sink, rx) = ChannelUiSink::pair();
     let runtime = build_runtime(config, config_path, Arc::new(sink));
+
+    let lock_rt = runtime.clone();
+    let _lock_watcher = spawn_lock_screen_watcher(
+        runtime.session_locked_flag(),
+        move || lock_rt.handle_ui_command(UiCommand::SensitiveOrLock),
+        Arc::clone(&stop_flag),
+    );
 
     let ipc_rt = runtime.clone();
     let ipc_stop = Arc::clone(&stop_flag);

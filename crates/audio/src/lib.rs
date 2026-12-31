@@ -20,6 +20,8 @@ const READ_CHUNK_BYTES: usize = 1280; // 40ms of 16kHz mono s16le
 pub enum AudioError {
     #[error("no supported audio capture backend found (expected `pw-record` or `parecord`)")]
     BackendUnavailable,
+    #[error("audio capture backend unavailable or device missing: {device}")]
+    DeviceUnavailable { device: String },
     #[error("failed to spawn audio capture process: {reason}")]
     SpawnFailed { reason: String },
     #[error("audio capture failed: {reason}")]
@@ -212,10 +214,169 @@ impl Drop for CaptureHandle {
 /// Callback invoked for first-frame arrival and RMS level updates.
 pub type AudioEventCallback = Box<dyn Fn(AudioEvent) + Send + Sync>;
 
+/// Describes an available audio input source (excluding `.monitor` loopback sinks).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioInputDevice {
+    pub id: String,
+    pub description: String,
+    pub is_default: bool,
+}
+
+/// Parse `pactl list sources` or `pactl list short sources` output into input devices,
+/// strictly filtering out `.monitor` loopback sources.
+pub fn parse_pactl_sources(output: &str, default_name: Option<&str>) -> Vec<AudioInputDevice> {
+    let default_clean = default_name.map(str::trim).filter(|s| !s.is_empty());
+    let looks_verbose = output
+        .lines()
+        .any(|l| l.trim_start().starts_with("Source #"))
+        || output.lines().any(|l| l.trim_start().starts_with("Name:"));
+
+    let mut devices = Vec::new();
+    if looks_verbose {
+        let mut current_name: Option<String> = None;
+        let mut current_desc: Option<String> = None;
+        let flush = |name: &mut Option<String>,
+                     desc: &mut Option<String>,
+                     out: &mut Vec<AudioInputDevice>| {
+            if let Some(id) = name.take() {
+                let d = desc
+                    .take()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| id.clone());
+                if !id.ends_with(".monitor") {
+                    out.push(AudioInputDevice {
+                        is_default: default_clean == Some(id.as_str()),
+                        id,
+                        description: d,
+                    });
+                }
+            } else {
+                desc.take();
+            }
+        };
+
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("Source #") {
+                flush(&mut current_name, &mut current_desc, &mut devices);
+            } else if let Some(rest) = trimmed.strip_prefix("Name:") {
+                current_name = Some(rest.trim().to_owned());
+            } else if let Some(rest) = trimmed.strip_prefix("Description:") {
+                current_desc = Some(rest.trim().to_owned());
+            }
+        }
+        flush(&mut current_name, &mut current_desc, &mut devices);
+    } else {
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut cols = trimmed.split('\t');
+            let _idx = cols.next();
+            let Some(name) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if name.ends_with(".monitor") {
+                continue;
+            }
+            devices.push(AudioInputDevice {
+                id: name.to_owned(),
+                description: name.to_owned(),
+                is_default: default_clean == Some(name),
+            });
+        }
+    }
+
+    devices
+}
+
+/// Enumerate real microphone input sources via `pactl` (returns empty vec if unavailable).
+pub fn list_input_devices() -> Vec<AudioInputDevice> {
+    if !command_in_path("pactl") {
+        return Vec::new();
+    }
+    let default_name = Command::new("pactl")
+        .args(["get-default-source"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let verbose = Command::new("pactl")
+        .args(["list", "sources"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+    if let Some(out) = verbose {
+        return parse_pactl_sources(&out, default_name.as_deref());
+    }
+
+    let short = Command::new("pactl")
+        .args(["list", "short", "sources"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+    short
+        .map(|out| parse_pactl_sources(&out, default_name.as_deref()))
+        .unwrap_or_default()
+}
+
+/// Resolve a requested device against the currently enumerated input devices.
+///
+/// Returns `(target_device_arg, fell_back_to_default)`.
+pub fn resolve_capture_device(
+    requested: Option<&str>,
+    fallback_to_default: bool,
+    available: &[AudioInputDevice],
+) -> Result<(Option<String>, bool), AudioError> {
+    let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((None, false));
+    };
+    if available.iter().any(|d| d.id == req) {
+        return Ok((Some(req.to_owned()), false));
+    }
+    if fallback_to_default {
+        Ok((None, true))
+    } else {
+        Err(AudioError::DeviceUnavailable {
+            device: req.to_owned(),
+        })
+    }
+}
+
+/// Result returned when starting audio capture (carries fallback info for UX notice).
+#[derive(Debug)]
+pub struct CaptureStartResult {
+    pub handle: CaptureHandle,
+    pub fell_back_to_default: bool,
+    pub used_device: Option<String>,
+}
+
 /// Abstract audio capture source (16kHz mono `f32` PCM).
 pub trait AudioCapture: Send + Sync {
     fn backend_kind(&self) -> AudioBackendKind;
     fn start(&self, on_event: AudioEventCallback) -> Result<CaptureHandle, AudioError>;
+    fn start_with_device(
+        &self,
+        device: Option<&str>,
+        fallback_to_default: bool,
+        on_event: AudioEventCallback,
+    ) -> Result<CaptureStartResult, AudioError> {
+        let _ = (device, fallback_to_default);
+        let handle = self.start(on_event)?;
+        Ok(CaptureStartResult {
+            handle,
+            fell_back_to_default: false,
+            used_device: None,
+        })
+    }
 }
 
 /// System backend preferring `pw-record`, falling back to `parecord`.
@@ -227,19 +388,26 @@ impl SystemAudioCapture {
         Self
     }
 
-    fn spawn_backend(&self) -> Result<(AudioBackendKind, Child), AudioError> {
+    fn spawn_backend(
+        &self,
+        target_device: Option<&str>,
+    ) -> Result<(AudioBackendKind, Child), AudioError> {
         if command_in_path("pw-record") {
-            let child = Command::new("pw-record")
-                .args([
-                    "--raw",
-                    "--rate",
-                    "16000",
-                    "--channels",
-                    "1",
-                    "--format",
-                    "s16",
-                    "-",
-                ])
+            let mut cmd = Command::new("pw-record");
+            cmd.args([
+                "--raw",
+                "--rate",
+                "16000",
+                "--channels",
+                "1",
+                "--format",
+                "s16",
+            ]);
+            if let Some(dev) = target_device {
+                cmd.args(["--target", dev]);
+            }
+            let child = cmd
+                .arg("-")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -251,8 +419,12 @@ impl SystemAudioCapture {
         }
 
         if command_in_path("parecord") {
-            let child = Command::new("parecord")
-                .args(["--rate=16000", "--channels=1", "--format=s16le", "--raw"])
+            let mut cmd = Command::new("parecord");
+            cmd.args(["--rate=16000", "--channels=1", "--format=s16le", "--raw"]);
+            if let Some(dev) = target_device {
+                cmd.args(["--device", dev]);
+            }
+            let child = cmd
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -265,19 +437,13 @@ impl SystemAudioCapture {
 
         Err(AudioError::BackendUnavailable)
     }
-}
 
-impl AudioCapture for SystemAudioCapture {
-    fn backend_kind(&self) -> AudioBackendKind {
-        if command_in_path("pw-record") {
-            AudioBackendKind::PipeWireRecord
-        } else {
-            AudioBackendKind::PulseRecord
-        }
-    }
-
-    fn start(&self, on_event: AudioEventCallback) -> Result<CaptureHandle, AudioError> {
-        let (_kind, mut child) = self.spawn_backend()?;
+    fn start_resolved(
+        &self,
+        target_device: Option<&str>,
+        on_event: AudioEventCallback,
+    ) -> Result<CaptureHandle, AudioError> {
+        let (_kind, mut child) = self.spawn_backend(target_device)?;
         let mut stdout = child.stdout.take().ok_or_else(|| AudioError::SpawnFailed {
             reason: "missing stdout pipe on capture child".to_owned(),
         })?;
@@ -374,6 +540,43 @@ impl AudioCapture for SystemAudioCapture {
             Some(stop_cb),
             Some(worker),
         ))
+    }
+}
+
+impl AudioCapture for SystemAudioCapture {
+    fn backend_kind(&self) -> AudioBackendKind {
+        if command_in_path("pw-record") {
+            AudioBackendKind::PipeWireRecord
+        } else {
+            AudioBackendKind::PulseRecord
+        }
+    }
+
+    fn start(&self, on_event: AudioEventCallback) -> Result<CaptureHandle, AudioError> {
+        self.start_resolved(None, on_event)
+    }
+
+    fn start_with_device(
+        &self,
+        device: Option<&str>,
+        fallback_to_default: bool,
+        on_event: AudioEventCallback,
+    ) -> Result<CaptureStartResult, AudioError> {
+        let cleaned = device.map(str::trim).filter(|s| !s.is_empty());
+        let (target_device, fell_back_to_default) = match cleaned {
+            None => (None, false),
+            Some(req) if command_in_path("pactl") => {
+                let devices = list_input_devices();
+                resolve_capture_device(Some(req), fallback_to_default, &devices)?
+            }
+            Some(req) => (Some(req.to_owned()), false),
+        };
+        let handle = self.start_resolved(target_device.as_deref(), on_event)?;
+        Ok(CaptureStartResult {
+            handle,
+            fell_back_to_default,
+            used_device: target_device,
+        })
     }
 }
 
@@ -526,6 +729,7 @@ fn normalize_quiet_audio(samples: &mut [f32]) {
 pub struct FakeAudioCapture {
     chunks: Arc<Vec<Vec<f32>>>,
     fail_with: Option<AudioError>,
+    available_devices: Option<Arc<Vec<AudioInputDevice>>>,
     active_streams: Arc<AtomicUsize>,
 }
 
@@ -534,6 +738,16 @@ impl FakeAudioCapture {
         Self {
             chunks: Arc::new(chunks),
             fail_with: None,
+            available_devices: None,
+            active_streams: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn with_devices(chunks: Vec<Vec<f32>>, devices: Vec<AudioInputDevice>) -> Self {
+        Self {
+            chunks: Arc::new(chunks),
+            fail_with: None,
+            available_devices: Some(Arc::new(devices)),
             active_streams: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -542,6 +756,7 @@ impl FakeAudioCapture {
         Self {
             chunks: Arc::new(Vec::new()),
             fail_with: Some(error),
+            available_devices: None,
             active_streams: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -595,6 +810,24 @@ impl AudioCapture for FakeAudioCapture {
             Some(stop_cb),
             None,
         ))
+    }
+
+    fn start_with_device(
+        &self,
+        device: Option<&str>,
+        fallback_to_default: bool,
+        on_event: AudioEventCallback,
+    ) -> Result<CaptureStartResult, AudioError> {
+        let (used_device, fell_back_to_default) = match &self.available_devices {
+            Some(list) => resolve_capture_device(device, fallback_to_default, list)?,
+            None => (device.map(str::to_owned), false),
+        };
+        let handle = self.start(on_event)?;
+        Ok(CaptureStartResult {
+            handle,
+            fell_back_to_default,
+            used_device,
+        })
     }
 }
 
@@ -711,5 +944,78 @@ mod tests {
     fn probe_never_reports_capture_path_as_tested() {
         let probe = probe_audio_capability();
         assert_ne!(probe.capture_path_status, AudioProbeStatus::Ready);
+    }
+
+    #[test]
+    fn parse_pactl_sources_filters_monitors_for_verbose_and_short_formats() {
+        let verbose = "\
+Source #1
+\tState: RUNNING
+\tName: alsa_output.pci-0000_00_1f.3.analog-stereo.monitor
+\tDescription: Monitor of Built-in Audio Analog Stereo
+
+Source #2
+\tState: RUNNING
+\tName: alsa_input.usb-mic.mono-fallback
+\tDescription: USB Condenser Microphone
+
+Source #3
+\tState: SUSPENDED
+\tName: alsa_input.pci-0000_00_1f.3.analog-stereo
+\tDescription: Built-in Audio Analog Stereo
+";
+        let devs = parse_pactl_sources(verbose, Some("alsa_input.usb-mic.mono-fallback"));
+        assert_eq!(devs.len(), 2);
+        assert_eq!(devs[0].id, "alsa_input.usb-mic.mono-fallback");
+        assert_eq!(devs[0].description, "USB Condenser Microphone");
+        assert!(devs[0].is_default);
+        assert_eq!(devs[1].id, "alsa_input.pci-0000_00_1f.3.analog-stereo");
+        assert!(!devs[1].is_default);
+
+        let short = "\
+1\talsa_output.sink.monitor\tPipeWire\ts32le\tIDLE
+2\talsa_input.headset\tPipeWire\ts16le\tRUNNING
+";
+        let short_devs = parse_pactl_sources(short, Some("alsa_input.headset"));
+        assert_eq!(short_devs.len(), 1);
+        assert_eq!(short_devs[0].id, "alsa_input.headset");
+        assert!(short_devs[0].is_default);
+    }
+
+    #[test]
+    fn missing_device_falls_back_or_errors_according_to_flag() {
+        let capture = FakeAudioCapture::with_devices(
+            vec![vec![0.2; 320]],
+            vec![AudioInputDevice {
+                id: "alsa_input.builtin".to_owned(),
+                description: "Built-in Mic".to_owned(),
+                is_default: true,
+            }],
+        );
+
+        let found = capture
+            .start_with_device(Some("alsa_input.builtin"), false, Box::new(|_| {}))
+            .expect("existing device should start");
+        assert!(!found.fell_back_to_default);
+        assert_eq!(found.used_device.as_deref(), Some("alsa_input.builtin"));
+        drop(found.handle);
+
+        let fallback = capture
+            .start_with_device(Some("alsa_input.unplugged-usb"), true, Box::new(|_| {}))
+            .expect("missing device with fallback should succeed");
+        assert!(fallback.fell_back_to_default);
+        assert_eq!(fallback.used_device, None);
+        drop(fallback.handle);
+
+        let rejected = capture
+            .start_with_device(Some("alsa_input.unplugged-usb"), false, Box::new(|_| {}))
+            .expect_err("missing device without fallback must error");
+        assert_eq!(
+            rejected,
+            AudioError::DeviceUnavailable {
+                device: "alsa_input.unplugged-usb".to_owned()
+            }
+        );
+        assert_eq!(capture.active_streams(), 0);
     }
 }

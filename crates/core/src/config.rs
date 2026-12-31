@@ -96,6 +96,8 @@ pub struct FeaturesConfig {
     pub selection_command_enabled: bool,
     pub clipboard_learn_enabled: bool,
     pub offline_quick_ask_enabled: bool,
+    pub mpris_pause_enabled: bool,
+    pub global_shortcuts_portal_enabled: bool,
 }
 
 impl Default for FeaturesConfig {
@@ -104,6 +106,8 @@ impl Default for FeaturesConfig {
             selection_command_enabled: true,
             clipboard_learn_enabled: true,
             offline_quick_ask_enabled: false,
+            mpris_pause_enabled: false,
+            global_shortcuts_portal_enabled: false,
         }
     }
 }
@@ -117,6 +121,10 @@ pub struct Config {
     /// When true, drafts landing in `PendingDraft` open the Scheme B bar directly
     /// instead of requiring an extra click on the collapsed capsule.
     pub auto_expand_draft: bool,
+    /// Optional explicit PulseAudio/PipeWire input source ID (`None` = system default).
+    pub audio_input_device: Option<String>,
+    /// Fall back to the system default microphone when `audio_input_device` is missing.
+    pub audio_fallback_to_default: bool,
     pub model_dir: Option<PathBuf>,
     /// Optional path to `libsherpa-onnx-c-api.so` loaded dynamically at runtime.
     pub asr_runtime_lib: Option<PathBuf>,
@@ -135,6 +143,8 @@ impl Default for Config {
             draft_ttl_secs: DEFAULT_DRAFT_TTL_SECS,
             quick_paste_enabled: false,
             auto_expand_draft: DEFAULT_AUTO_EXPAND_DRAFT,
+            audio_input_device: None,
+            audio_fallback_to_default: true,
             model_dir: None,
             asr_runtime_lib: None,
             asr_num_threads: DEFAULT_ASR_NUM_THREADS,
@@ -254,6 +264,14 @@ impl Config {
             return Err(ConfigError::Validation {
                 field: "draft_ttl_secs",
                 reason: "must be greater than 0".to_owned(),
+            });
+        }
+        if let Some(dev) = &self.audio_input_device
+            && dev.trim().is_empty()
+        {
+            return Err(ConfigError::Validation {
+                field: "audio_input_device",
+                reason: "must not be empty when set".to_owned(),
             });
         }
         if let Some(lib_path) = &self.asr_runtime_lib
@@ -1146,6 +1164,8 @@ terms = [
             draft_ttl_secs: 90,
             quick_paste_enabled: true,
             auto_expand_draft: false,
+            audio_input_device: Some("alsa_input.usb-mic".to_owned()),
+            audio_fallback_to_default: false,
             model_dir: Some(PathBuf::from("/opt/models/qwen3-asr")),
             asr_runtime_lib: None,
             asr_num_threads: 4,
@@ -1167,6 +1187,8 @@ terms = [
                 selection_command_enabled: false,
                 clipboard_learn_enabled: true,
                 offline_quick_ask_enabled: true,
+                mpris_pause_enabled: true,
+                global_shortcuts_portal_enabled: true,
             },
             glossary: GlossaryConfig {
                 terms: vec!["Vivado".to_owned()],
@@ -1177,6 +1199,12 @@ terms = [
         save_config_to_toml_file(&path, &cfg).expect("save succeeds");
         let loaded = Config::from_toml_file(&path).expect("reload succeeds");
         assert_eq!(loaded, cfg);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "config file must stay 0600 after save");
+        }
 
         // Old polish table without `enabled` defaults to `enabled = true`.
         let legacy = r#"
@@ -1186,8 +1214,14 @@ model = "legacy"
 "#;
         let legacy_cfg = Config::from_toml_str(legacy).expect("legacy config parses");
         assert!(legacy_cfg.polish.unwrap().enabled);
+        assert_eq!(legacy_cfg.audio_input_device, None);
+        assert!(legacy_cfg.audio_fallback_to_default);
         assert_eq!(legacy_cfg.style, StyleConfig::default());
         assert_eq!(legacy_cfg.features, FeaturesConfig::default());
+
+        let mut bad_dev = cfg.clone();
+        bad_dev.audio_input_device = Some("   ".to_owned());
+        assert!(save_config_to_toml_file(&path, &bad_dev).is_err());
 
         cfg.recording_max_secs = 0;
         assert!(save_config_to_toml_file(&path, &cfg).is_err());

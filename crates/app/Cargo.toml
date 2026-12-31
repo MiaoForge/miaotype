@@ -25,3 +25,4 @@ miaotype-ipc = { path = "../ipc" }
 serde.workspace = true
 serde_json.workspace = true
 signal-hook.workspace = true
+zbus.workspace = true

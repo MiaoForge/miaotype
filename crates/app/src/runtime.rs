@@ -12,9 +12,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::mpris::{MprisController, NoopMprisController};
 use miaotype_asr::AsrEngine;
 use miaotype_audio::{
-    AudioCapture, AudioEvent, CaptureHandle, SilenceConfig, analyze_and_trim_audio,
+    AudioCapture, AudioError, AudioEvent, CaptureHandle, SilenceConfig, analyze_and_trim_audio,
 };
 use miaotype_core::{
     Action, BlockedReason, Config, DeliveryPlan, Event, Notice, OpenAiCompatibleProvider,
@@ -225,6 +226,7 @@ struct RuntimeInner {
     state_machine: SessionStateMachine,
     active_capture: Option<(SessionId, CaptureHandle)>,
     active_command: Option<(SessionId, CommandContext)>,
+    mpris_paused_players: Vec<String>,
     preparing_started_at: Option<(SessionId, u64)>,
     start_window: Option<WindowRef>,
     expanded: bool,
@@ -245,10 +247,12 @@ pub struct DaemonRuntime {
     audio: Arc<dyn AudioCapture>,
     asr: Arc<dyn AsrEngine>,
     delivery: Arc<dyn DeliveryBackend>,
+    mpris: Arc<dyn MprisController>,
     ui_sink: Arc<dyn UiSink>,
     clock: ClockFn,
     live_rms_bits: Arc<AtomicU32>,
     open_settings_requested: Arc<AtomicBool>,
+    session_locked: Arc<AtomicBool>,
 }
 
 impl DaemonRuntime {
@@ -272,6 +276,7 @@ impl DaemonRuntime {
                 state_machine: SessionStateMachine::new(sm_cfg),
                 active_capture: None,
                 active_command: None,
+                mpris_paused_players: Vec::new(),
                 preparing_started_at: None,
                 start_window: None,
                 expanded: false,
@@ -286,10 +291,33 @@ impl DaemonRuntime {
             audio: deps.audio,
             asr: deps.asr,
             delivery: deps.delivery,
+            mpris: Arc::new(NoopMprisController),
             ui_sink: deps.ui_sink,
             clock: deps.clock,
             live_rms_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
             open_settings_requested: Arc::new(AtomicBool::new(false)),
+            session_locked: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Attach a custom [`MprisController`] (defaults to [`NoopMprisController`]).
+    pub fn with_mpris(mut self, mpris: Arc<dyn MprisController>) -> Self {
+        self.mpris = mpris;
+        self
+    }
+
+    /// Share the lock-free session-locked flag updated by the logind watcher.
+    pub fn session_locked_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.session_locked)
+    }
+
+    fn resume_mpris_if_any(&self) {
+        let players = {
+            let mut inner = self.inner.lock().unwrap();
+            std::mem::take(&mut inner.mpris_paused_players)
+        };
+        if !players.is_empty() {
+            self.mpris.resume_paused(&players);
         }
     }
 
@@ -664,7 +692,11 @@ impl DaemonRuntime {
                 snap,
             )
         };
+        let expired_preparing_handle_stopped = expired_preparing_handle.is_some();
         drop(expired_preparing_handle);
+        if stop_capture.0.is_some() || expired_preparing_handle_stopped {
+            self.resume_mpris_if_any();
+        }
 
         // Probe plain clipboard outside the lock only every 3rd tick during the 10s watch window.
         if let Some((pasted_text, baseline_clipboard)) = watch_probe
@@ -718,6 +750,7 @@ impl DaemonRuntime {
             inner.active_capture.take().map(|(_, h)| h)
         };
         drop(handle);
+        self.resume_mpris_if_any();
         self.live_rms_bits
             .store(0.0f32.to_bits(), Ordering::Release);
         self.ui_sink.send(UiSnapshot::Hidden);
@@ -812,6 +845,13 @@ impl DaemonRuntime {
         if matches!(phase, SessionPhase::Recording | SessionPhase::Preparing) {
             return self.trigger_stop();
         }
+        if self.session_locked.load(Ordering::Acquire) {
+            return self.emit_notice_blocked(
+                Notice::Blocked(BlockedReason::SensitiveOrLocked),
+                "会话已锁定，已拒绝录音",
+                status,
+            );
+        }
         if phase != SessionPhase::Idle {
             let notice = if phase == SessionPhase::PendingDraft {
                 Notice::Blocked(BlockedReason::PendingDraftExists)
@@ -888,18 +928,23 @@ impl DaemonRuntime {
         // Capture starting window reference outside the lock.
         let win_ref = self.delivery.capture_window_ref();
         let now = self.now_ms();
+        let preflight = if self.session_locked.load(Ordering::Acquire) {
+            Err(BlockedReason::SensitiveOrLocked)
+        } else {
+            Ok(())
+        };
 
         let (actions, status_after, snap) = {
             let mut inner = self.inner.lock().unwrap();
             let ev = if is_toggle {
                 Event::Toggle {
                     now_ms: now,
-                    preflight: Ok(()),
+                    preflight,
                 }
             } else {
                 Event::Start {
                     now_ms: now,
-                    preflight: Ok(()),
+                    preflight,
                 }
             };
             let actions = inner.state_machine.handle(ev);
@@ -950,6 +995,7 @@ impl DaemonRuntime {
                 inner.active_capture.take()
             };
             if let Some((sid, handle)) = stopped {
+                self.resume_mpris_if_any();
                 self.finish_capture_and_spawn_processing(sid, handle);
             }
             return IpcResponse::ok_notice(Notice::Processing, Some(status_after));
@@ -978,33 +1024,49 @@ impl DaemonRuntime {
             .find(|a| matches!(a, Action::StartAudioCapture { .. }))
         {
             let session_id = *session_id;
+            let (audio_device, audio_fallback, mpris_enabled) = {
+                let inner = self.inner.lock().unwrap();
+                (
+                    inner.config.audio_input_device.clone(),
+                    inner.config.audio_fallback_to_default,
+                    inner.config.features.mpris_pause_enabled,
+                )
+            };
             let rt_cb = self.clone();
             let rms_bits = Arc::clone(&self.live_rms_bits);
-            let start_res = self.audio.start(Box::new(move |event| match event {
-                AudioEvent::FirstFrame => {
-                    let frame_now = rt_cb.now_ms();
-                    let snap = {
-                        let mut inner = rt_cb.inner.lock().unwrap();
-                        if matches!(inner.preparing_started_at, Some((sid, _)) if sid == session_id)
-                        {
-                            inner.preparing_started_at = None;
-                        }
-                        let _ = inner.state_machine.handle(Event::FirstAudioFrame {
-                            session_id,
-                            now_ms: frame_now,
-                        });
-                        build_ui_snapshot(&inner, frame_now, rt_cb.current_rms())
-                    };
-                    rt_cb.ui_sink.send(snap);
-                }
-                AudioEvent::Level { rms } => {
-                    rms_bits.store(rms.clamp(0.0, 1.0).to_bits(), Ordering::Release);
-                }
-            }));
+            let start_res = self.audio.start_with_device(
+                audio_device.as_deref(),
+                audio_fallback,
+                Box::new(move |event| match event {
+                    AudioEvent::FirstFrame => {
+                        let frame_now = rt_cb.now_ms();
+                        let snap = {
+                            let mut inner = rt_cb.inner.lock().unwrap();
+                            if matches!(inner.preparing_started_at, Some((sid, _)) if sid == session_id)
+                            {
+                                inner.preparing_started_at = None;
+                            }
+                            let _ = inner.state_machine.handle(Event::FirstAudioFrame {
+                                session_id,
+                                now_ms: frame_now,
+                            });
+                            build_ui_snapshot(&inner, frame_now, rt_cb.current_rms())
+                        };
+                        rt_cb.ui_sink.send(snap);
+                    }
+                    AudioEvent::Level { rms } => {
+                        rms_bits.store(rms.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+                    }
+                }),
+            );
 
             match start_res {
-                Ok(handle) => {
+                Ok(started) => {
+                    let handle = started.handle;
+                    let fell_back = started.fell_back_to_default;
                     let mut stale_handle = None;
+                    let mut fallback_snap = None;
+                    let mut should_pause_mpris = false;
                     {
                         let mut inner = self.inner.lock().unwrap();
                         let snap = inner.state_machine.snapshot(self.now_ms());
@@ -1015,11 +1077,47 @@ impl DaemonRuntime {
                             )
                         {
                             inner.active_capture = Some((session_id, handle));
+                            should_pause_mpris = mpris_enabled;
+                            if fell_back {
+                                let fb_now = self.now_ms();
+                                inner.transient_notice = Some((
+                                    "指定麦克风不可用，已切换默认麦克风".to_owned(),
+                                    fb_now.saturating_add(NOTICE_DURATION_MS),
+                                ));
+                                fallback_snap =
+                                    Some(build_ui_snapshot(&inner, fb_now, self.current_rms()));
+                            }
                         } else {
                             stale_handle = Some(handle);
                         }
                     }
                     drop(stale_handle);
+                    if let Some(s) = fallback_snap {
+                        self.ui_sink.send(s);
+                    }
+                    if should_pause_mpris {
+                        let paused = self.mpris.pause_playing();
+                        if !paused.is_empty() {
+                            let still_active = {
+                                let mut inner = self.inner.lock().unwrap();
+                                let snap = inner.state_machine.snapshot(self.now_ms());
+                                if snap.active_session_id == Some(session_id)
+                                    && matches!(
+                                        snap.phase,
+                                        SessionPhase::Preparing | SessionPhase::Recording
+                                    )
+                                {
+                                    inner.mpris_paused_players = paused.clone();
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if !still_active {
+                                self.mpris.resume_paused(&paused);
+                            }
+                        }
+                    }
                     let now2 = self.now_ms();
                     let inner = self.inner.lock().unwrap();
                     return IpcResponse::ok_notice(
@@ -1027,7 +1125,8 @@ impl DaemonRuntime {
                         Some(inner.state_machine.snapshot(now2)),
                     );
                 }
-                Err(_) => {
+                Err(err) => {
+                    let is_device_missing = matches!(err, AudioError::DeviceUnavailable { .. });
                     let err_now = self.now_ms();
                     let (snap, status) = {
                         let mut inner = self.inner.lock().unwrap();
@@ -1040,6 +1139,12 @@ impl DaemonRuntime {
                         inner.preparing_started_at = None;
                         inner.active_command = None;
                         apply_notice_actions(&mut inner, &err_actions, err_now);
+                        if is_device_missing {
+                            inner.transient_notice = Some((
+                                "指定麦克风不可用".to_owned(),
+                                err_now.saturating_add(NOTICE_DURATION_MS),
+                            ));
+                        }
                         (
                             build_ui_snapshot(&inner, err_now, 0.0),
                             inner.state_machine.snapshot(err_now),
@@ -1048,7 +1153,11 @@ impl DaemonRuntime {
                     self.ui_sink.send(snap);
                     return IpcResponse::blocked(
                         Notice::SessionError(SessionError::AudioDeviceError),
-                        "audio capture failed to start",
+                        if is_device_missing {
+                            "configured audio input device unavailable"
+                        } else {
+                            "audio capture failed to start"
+                        },
                         Some(status),
                     );
                 }
@@ -1085,6 +1194,7 @@ impl DaemonRuntime {
         self.ui_sink.send(snap);
 
         if let Some((sid, handle)) = handle_opt {
+            self.resume_mpris_if_any();
             self.finish_capture_and_spawn_processing(sid, handle);
             return IpcResponse::ok_notice(Notice::Processing, Some(status));
         }
@@ -1111,6 +1221,7 @@ impl DaemonRuntime {
             (handle, build_ui_snapshot(&inner, now, 0.0))
         };
         drop(handle);
+        self.resume_mpris_if_any();
         self.live_rms_bits
             .store(0.0f32.to_bits(), Ordering::Release);
         self.ui_sink.send(snap);
@@ -1139,6 +1250,7 @@ impl DaemonRuntime {
             (handle, UiSnapshot::Hidden)
         };
         drop(handle);
+        self.resume_mpris_if_any();
         self.live_rms_bits
             .store(0.0f32.to_bits(), Ordering::Release);
         self.ui_sink.send(snap);
@@ -1475,6 +1587,7 @@ impl DaemonRuntime {
             let raw_pcm = match handle.stop() {
                 Ok(samples) => samples,
                 Err(_) => {
+                    rt.resume_mpris_if_any();
                     let now = rt.now_ms();
                     let snap = {
                         let mut inner = rt.inner.lock().unwrap();
