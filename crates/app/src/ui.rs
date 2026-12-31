@@ -4,7 +4,7 @@
 //!   comparison drawer, and keyboard-first bindings (`Ctrl+C`, `Tab`, `Esc`).
 //! - Optional `layer-shell` feature (off by default on systems without `gtk4-layer-shell`).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +17,7 @@ use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider,
     EventControllerFocus, EventControllerKey, Image, Label, Orientation, PolicyType,
-    PropagationPhase, ScrolledWindow, TextView, WrapMode,
+    PropagationPhase, ScrolledWindow, TextBuffer, TextView, WrapMode,
 };
 
 use crate::runtime::{UiCommand, UiSink, UiSnapshot};
@@ -319,47 +319,133 @@ pub fn run_gtk_loop<F, T>(
         .application_id("io.github.miaoforge.miaotype")
         .build();
 
-    let rx_cell = Rc::new(std::cell::RefCell::new(Some(rx)));
+    let rx_cell = Rc::new(RefCell::new(Some(rx)));
     let on_cmd: UiCommandHandler = Rc::new(on_command);
     let on_tick = Rc::new(on_tick);
-    let initial = Rc::new(std::cell::RefCell::new(initial_snapshot));
+    let initial = Rc::new(RefCell::new(initial_snapshot));
 
     app.connect_activate(move |app| {
         load_css();
 
-        let window = ApplicationWindow::builder()
+        // Separate windows so Hyprland can apply `no_initial_focus = true` strictly to
+        // `MiaoType Capsule` while allowing `MiaoType Draft` to accept keyboard input.
+        let capsule_window = ApplicationWindow::builder()
             .application(app)
-            .title("MiaoType")
+            .title("MiaoType Capsule")
             .decorated(false)
             .resizable(false)
             .focusable(false)
             .build();
-        window.add_css_class("miaotype-window");
-        configure_layer_shell(&window, false);
+        capsule_window.add_css_class("miaotype-window");
+        configure_layer_shell(&capsule_window, false);
 
-        let root = GtkBox::new(Orientation::Vertical, 0);
-        root.set_halign(Align::Center);
-        root.set_valign(Align::End);
-        window.set_child(Some(&root));
+        let capsule_root = GtkBox::new(Orientation::Vertical, 0);
+        capsule_root.set_halign(Align::Center);
+        capsule_root.set_valign(Align::End);
+        capsule_window.set_child(Some(&capsule_root));
+
+        let draft_window = ApplicationWindow::builder()
+            .application(app)
+            .title("MiaoType Draft")
+            .decorated(false)
+            .resizable(false)
+            .focusable(true)
+            .build();
+        draft_window.add_css_class("miaotype-window");
+        configure_layer_shell(&draft_window, true);
+
+        let draft_root = GtkBox::new(Orientation::Vertical, 0);
+        draft_root.set_halign(Align::Center);
+        draft_root.set_valign(Align::End);
+        draft_window.set_child(Some(&draft_root));
+
+        let active_buffer: Rc<RefCell<Option<TextBuffer>>> = Rc::new(RefCell::new(None));
+        let active_delivery_attempts = Rc::new(Cell::new(0u8));
+
+        // Window-level Capture key controller so shortcuts work whether focus is in the
+        // TextView or on any button inside `MiaoType Draft`.
+        let key_ctrl = EventControllerKey::new();
+        key_ctrl.set_propagation_phase(PropagationPhase::Capture);
+        {
+            let cb = Rc::clone(&on_cmd);
+            let buf_ref = Rc::clone(&active_buffer);
+            let attempts_ref = Rc::clone(&active_delivery_attempts);
+            key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+                if mods.contains(ModifierType::CONTROL_MASK) && matches!(key, Key::c | Key::C) {
+                    let selected = buf_ref.borrow().as_ref().and_then(|buf| {
+                        let (start, end) = buf.selection_bounds()?;
+                        Some(buf.text(&start, &end, false))
+                    });
+                    if let Some(text) = selected {
+                        if let Some(display) = gtk4::gdk::Display::default() {
+                            display.clipboard().set_text(&text);
+                        }
+                        // Selection copy MUST NOT clear the full draft.
+                        cb(UiCommand::CopySelection);
+                    } else {
+                        cb(UiCommand::CopyFull);
+                    }
+                    return glib::Propagation::Stop;
+                }
+                if matches!(key, Key::Return | Key::KP_Enter) {
+                    if mods.contains(ModifierType::SHIFT_MASK) {
+                        // Allow Shift+Enter to insert a newline in the TextView.
+                        return glib::Propagation::Proceed;
+                    }
+                    if attempts_ref.get() == 0 {
+                        cb(UiCommand::RequestDelayedPaste);
+                    } else {
+                        cb(UiCommand::CopyFull);
+                    }
+                    return glib::Propagation::Stop;
+                }
+                if matches!(key, Key::Tab | Key::ISO_Left_Tab) {
+                    cb(UiCommand::ToggleView);
+                    return glib::Propagation::Stop;
+                }
+                if key == Key::Escape {
+                    cb(UiCommand::Discard);
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        draft_window.add_controller(key_ctrl);
 
         let updating_buffer = Rc::new(Cell::new(false));
-        let last_kind = Rc::new(std::cell::RefCell::new(String::new()));
+        let last_kind = Rc::new(RefCell::new(String::new()));
 
         let apply_snapshot = {
-            let window = window.clone();
-            let root = root.clone();
+            let capsule_window = capsule_window.clone();
+            let capsule_root = capsule_root.clone();
+            let draft_window = draft_window.clone();
+            let draft_root = draft_root.clone();
+            let active_buffer = Rc::clone(&active_buffer);
+            let active_delivery_attempts = Rc::clone(&active_delivery_attempts);
             let on_cmd = Rc::clone(&on_cmd);
             let updating_buffer = Rc::clone(&updating_buffer);
             let last_kind = Rc::clone(&last_kind);
             Rc::new(move |snap: UiSnapshot| {
-                render_snapshot(&window, &root, snap, &on_cmd, &updating_buffer, &last_kind);
+                render_snapshot(
+                    &capsule_window,
+                    &capsule_root,
+                    &draft_window,
+                    &draft_root,
+                    snap,
+                    &on_cmd,
+                    &updating_buffer,
+                    &last_kind,
+                    &active_buffer,
+                    &active_delivery_attempts,
+                );
             })
         };
 
         if let Some(snap) = initial.borrow_mut().take() {
             apply_snapshot(snap);
         } else {
-            window.set_visible(false);
+            capsule_window.set_visible(false);
+            draft_window.set_visible(false);
         }
 
         if let Some(rx) = rx_cell.borrow_mut().take() {
@@ -440,69 +526,86 @@ fn clear_box(container: &GtkBox) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_snapshot(
-    window: &ApplicationWindow,
-    root: &GtkBox,
+    capsule_window: &ApplicationWindow,
+    capsule_root: &GtkBox,
+    draft_window: &ApplicationWindow,
+    draft_root: &GtkBox,
     snapshot: UiSnapshot,
     on_cmd: &UiCommandHandler,
     updating_buffer: &Rc<Cell<bool>>,
-    last_kind: &Rc<std::cell::RefCell<String>>,
+    last_kind: &Rc<RefCell<String>>,
+    active_buffer: &Rc<RefCell<Option<TextBuffer>>>,
+    active_delivery_attempts: &Rc<Cell<u8>>,
 ) {
     match snapshot {
         UiSnapshot::Hidden => {
             *last_kind.borrow_mut() = "hidden".to_owned();
-            clear_box(root);
-            configure_layer_shell(window, false);
-            window.set_focusable(false);
-            window.set_visible(false);
+            *active_buffer.borrow_mut() = None;
+            active_delivery_attempts.set(0);
+            clear_box(capsule_root);
+            clear_box(draft_root);
+            capsule_window.set_visible(false);
+            draft_window.set_visible(false);
         }
         UiSnapshot::CapsuleRecording { elapsed_secs, rms } => {
             *last_kind.borrow_mut() = "recording".to_owned();
-            clear_box(root);
+            *active_buffer.borrow_mut() = None;
+            active_delivery_attempts.set(0);
+            draft_window.set_visible(false);
+            clear_box(draft_root);
+            clear_box(capsule_root);
             let pill = build_capsule_recording(elapsed_secs, rms, on_cmd);
-            root.append(&pill);
-            configure_layer_shell(window, false);
-            window.set_focusable(false);
-            window.present();
+            capsule_root.append(&pill);
+            capsule_window.present();
         }
         UiSnapshot::CapsuleProcessing => {
             *last_kind.borrow_mut() = "processing".to_owned();
-            clear_box(root);
-            root.append(&build_capsule_processing(on_cmd));
-            configure_layer_shell(window, false);
-            window.set_focusable(false);
-            window.present();
+            *active_buffer.borrow_mut() = None;
+            active_delivery_attempts.set(0);
+            draft_window.set_visible(false);
+            clear_box(draft_root);
+            clear_box(capsule_root);
+            capsule_root.append(&build_capsule_processing(on_cmd));
+            capsule_window.present();
         }
         UiSnapshot::CapsuleDispatched { remaining_ttl_secs } => {
             *last_kind.borrow_mut() = "dispatched".to_owned();
-            clear_box(root);
-            root.append(&build_capsule_dispatched(remaining_ttl_secs, on_cmd));
-            configure_layer_shell(window, false);
-            window.set_focusable(false);
-            window.present();
+            *active_buffer.borrow_mut() = None;
+            active_delivery_attempts.set(0);
+            draft_window.set_visible(false);
+            clear_box(draft_root);
+            clear_box(capsule_root);
+            capsule_root.append(&build_capsule_dispatched(remaining_ttl_secs, on_cmd));
+            capsule_window.present();
         }
         UiSnapshot::CapsulePending {
             remaining_ttl_secs,
             risk_flagged,
         } => {
             *last_kind.borrow_mut() = "pending".to_owned();
-            clear_box(root);
-            root.append(&build_capsule_pending(
+            *active_buffer.borrow_mut() = None;
+            active_delivery_attempts.set(0);
+            draft_window.set_visible(false);
+            clear_box(draft_root);
+            clear_box(capsule_root);
+            capsule_root.append(&build_capsule_pending(
                 remaining_ttl_secs,
                 risk_flagged,
                 on_cmd,
             ));
-            configure_layer_shell(window, false);
-            window.set_focusable(false);
-            window.present();
+            capsule_window.present();
         }
         UiSnapshot::CapsuleNotice { text } => {
             *last_kind.borrow_mut() = "notice".to_owned();
-            clear_box(root);
-            root.append(&build_capsule_notice(&text));
-            configure_layer_shell(window, false);
-            window.set_focusable(false);
-            window.present();
+            *active_buffer.borrow_mut() = None;
+            active_delivery_attempts.set(0);
+            draft_window.set_visible(false);
+            clear_box(draft_root);
+            clear_box(capsule_root);
+            capsule_root.append(&build_capsule_notice(&text));
+            capsule_window.present();
         }
         UiSnapshot::ExpandedDraftBar {
             text,
@@ -514,12 +617,15 @@ fn render_snapshot(
             editing: _,
             delivery_attempts,
         } => {
+            active_delivery_attempts.set(delivery_attempts);
             // Avoid rebuilding the TextView if already expanded so caret/selection stay intact.
             let already_expanded = last_kind.borrow().as_str() == "expanded";
             if !already_expanded {
                 *last_kind.borrow_mut() = "expanded".to_owned();
-                clear_box(root);
-                let card = build_expanded_draft_bar(
+                capsule_window.set_visible(false);
+                clear_box(capsule_root);
+                clear_box(draft_root);
+                let (card, text_view) = build_expanded_draft_bar(
                     &text,
                     &original_text,
                     showing_original,
@@ -530,14 +636,14 @@ fn render_snapshot(
                     on_cmd,
                     updating_buffer,
                 );
-                root.append(&card);
-                configure_layer_shell(window, true);
-                window.set_focusable(true);
-                window.present();
+                *active_buffer.borrow_mut() = Some(text_view.buffer());
+                draft_root.append(&card);
+                draft_window.present();
+                text_view.grab_focus();
             } else {
                 // Keep live text edits intact; only refresh TTL/text when toggled or externally changed.
                 update_expanded_draft_bar(
-                    root,
+                    draft_root,
                     &text,
                     showing_original,
                     remaining_ttl_secs,
@@ -717,7 +823,7 @@ fn build_expanded_draft_bar(
     delivery_attempts: u8,
     on_cmd: &UiCommandHandler,
     updating_buffer: &Rc<Cell<bool>>,
-) -> GtkBox {
+) -> (GtkBox, TextView) {
     let card = GtkBox::new(Orientation::Vertical, 0);
     card.add_css_class("miao-draft-card");
     if !risk_summaries.is_empty() {
@@ -813,45 +919,6 @@ fn build_expanded_draft_bar(
     }
     text_view.add_controller(focus_ctrl);
 
-    // Keyboard-first bindings (`Ctrl+C`, `Tab`, `Esc`).
-    let key_ctrl = EventControllerKey::new();
-    key_ctrl.set_propagation_phase(PropagationPhase::Capture);
-    {
-        let cb = Rc::clone(on_cmd);
-        let buf = buffer.clone();
-        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
-            if mods.contains(ModifierType::CONTROL_MASK) && matches!(key, Key::c | Key::C) {
-                if let Some((start, end)) = buf.selection_bounds() {
-                    let selected = buf.text(&start, &end, false);
-                    if let Some(display) = gtk4::gdk::Display::default() {
-                        display.clipboard().set_text(&selected);
-                    }
-                    // Selection copy MUST NOT clear the full draft.
-                    cb(UiCommand::CopySelection);
-                } else {
-                    cb(UiCommand::CopyFull);
-                }
-                return glib::Propagation::Stop;
-            }
-            if mods.contains(ModifierType::CONTROL_MASK)
-                && matches!(key, Key::Return | Key::KP_Enter)
-            {
-                cb(UiCommand::RequestDelayedPaste);
-                return glib::Propagation::Stop;
-            }
-            if matches!(key, Key::Tab | Key::ISO_Left_Tab) {
-                cb(UiCommand::ToggleView);
-                return glib::Propagation::Stop;
-            }
-            if key == Key::Escape {
-                cb(UiCommand::Discard);
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        });
-    }
-    text_view.add_controller(key_ctrl);
-
     let scroller = ScrolledWindow::builder()
         .hscrollbar_policy(PolicyType::Never)
         .vscrollbar_policy(PolicyType::Automatic)
@@ -916,7 +983,7 @@ fn build_expanded_draft_bar(
     row.append(&close_btn);
 
     card.append(&row);
-    card
+    (card, text_view)
 }
 
 fn update_expanded_draft_bar(
