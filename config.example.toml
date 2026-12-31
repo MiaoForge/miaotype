@@ -12,6 +12,9 @@ draft_ttl_secs = 60
 # 是否启用快速粘贴（默认关闭，仅建议在已实测验证的桌面与编辑区组合中显式开启）
 quick_paste_enabled = false
 
+# 浏览器与编辑器仅按窗口和标题核对焦点，无法判断同窗换框。需同时开启快速粘贴。
+window_level_paste = false
+
 # 落入待取草稿时是否直接展开方案 B 底部条（设为 false 则保留隐藏正文的折叠胶囊）
 auto_expand_draft = true
 

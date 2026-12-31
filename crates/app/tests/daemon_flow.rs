@@ -567,7 +567,7 @@ fn auto_expand_draft_opens_draft_bar_directly_with_pending_hint() {
     assert_eq!(delivery.paste_count(), 0);
     match expanded {
         UiSnapshot::ExpandedDraftBar { pending_hint, .. } => {
-            assert_eq!(pending_hint.as_deref(), Some("剪贴板含图片/文件"));
+            assert_eq!(pending_hint.as_deref(), Some("剪贴板含图片、文件或富文本"));
         }
         _ => unreachable!(),
     }
@@ -2880,5 +2880,59 @@ fn ambiguous_focus_and_missing_lock_monitor_keep_text_for_manual_copy() {
         assert_eq!(rt.handle_ipc(IpcRequest::Paste).exit_code, EXIT_BLOCKED);
         rt.handle_ui_command(UiCommand::CopyFull);
         assert_eq!(delivery.clipboard_text().as_deref(), Some("手动取稿"));
+    }
+}
+
+#[test]
+fn window_level_paste_requires_opt_in_stable_context_and_safe_clipboard() {
+    for (enabled, title, rich, dispatch) in [
+        (false, "Draft A", false, false),
+        (true, "Draft A", false, true),
+        (true, "Draft B", false, false),
+        (true, "Terminal - zsh", false, false),
+        (true, "", false, false),
+        (true, "Draft A", true, false),
+    ] {
+        let delivery = FakeDeliveryBackend::new();
+        let window = |title: &str| {
+            Some(format!(
+                r#"{{"address":"0x1","class":"com.t3tools.T3Code","title":"{title}"}}"#
+            ))
+        };
+        delivery.set_active_window_json(window("Draft A"));
+        if rich {
+            delivery.set_mime_types(Ok("image/png".to_owned()));
+        }
+        let sink = CollectingUiSink::new();
+        let rt = DaemonRuntime::new(RuntimeDeps {
+            config: Config {
+                quick_paste_enabled: true,
+                window_level_paste: enabled,
+                auto_expand_draft: false,
+                ..Config::default()
+            },
+            config_path: None,
+            stats_path: None,
+            audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+            asr: Arc::new(FakeAsrEngine::returning("测试")),
+            polish: None,
+            delivery: Arc::new(delivery.clone()),
+            ui_sink: sink.clone(),
+            clock: Arc::new(|| 100),
+        });
+        assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+        delivery.set_active_window_json(window(title));
+        assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+        sink.wait_for(Duration::from_secs(2), |s| {
+            matches!(
+                s,
+                UiSnapshot::CapsulePending { .. } | UiSnapshot::CapsuleDispatched { .. }
+            )
+        });
+        assert_eq!(
+            delivery.paste_count(),
+            usize::from(dispatch),
+            "{enabled} {title} {rich}"
+        );
     }
 }

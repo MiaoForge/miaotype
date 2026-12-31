@@ -24,13 +24,14 @@ pub enum WindowClass {
     Regular,
     /// Window identity alone cannot identify the active tab or editor pane.
     MultiSurface,
+    TitledMultiSurface,
     Terminal,
     Unknown,
 }
 
 /// Privacy-safe reference to a desktop window.
 ///
-/// Stores only a non-reversible hash of the compositor address/handle and the
+/// Stores only a comparison token for the window context and the
 /// coarse [`WindowClass`]. Window titles are intentionally never stored or logged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowRef {
@@ -68,6 +69,7 @@ pub trait DeliveryBackend: Send + Sync {
     fn evaluate_preconditions(
         &self,
         quick_paste_enabled: bool,
+        window_level_paste: bool,
         start_window: Option<&WindowRef>,
     ) -> DeliveryPlan;
     fn copy_to_clipboard(&self, text: &str) -> Result<(), DeliveryError>;
@@ -121,6 +123,20 @@ pub fn evaluate_target_trust(
     start_window: Option<&WindowRef>,
     current_window: Option<&WindowRef>,
 ) -> TargetTrust {
+    target_trust_with_policy(start_window, current_window, false)
+}
+
+impl WindowClass {
+    pub fn allows_paste(self, window_level_paste: bool) -> bool {
+        self == Self::Regular || (self == Self::TitledMultiSurface && window_level_paste)
+    }
+}
+
+fn target_trust_with_policy(
+    start_window: Option<&WindowRef>,
+    current_window: Option<&WindowRef>,
+    window_level_paste: bool,
+) -> TargetTrust {
     let Some(current) = current_window else {
         return TargetTrust::Uncertain;
     };
@@ -133,7 +149,7 @@ pub fn evaluate_target_trust(
     if current.handle_hash != start.handle_hash {
         return TargetTrust::FocusChanged;
     }
-    if start.class == WindowClass::Regular && current.class == WindowClass::Regular {
+    if start.class == current.class && current.class.allows_paste(window_level_paste) {
         TargetTrust::TrustedRegular
     } else {
         TargetTrust::Uncertain
@@ -142,9 +158,8 @@ pub fn evaluate_target_trust(
 
 /// Parse `hyprctl activewindow -j` output into a title-free [`WindowRef`].
 ///
-/// Inspects `title` transiently solely to detect embedded terminals inside known
-/// IDE/editor host windows (e.g. VS Code / Cursor / Zed / JetBrains); the raw title
-/// is never stored, returned, or logged.
+/// Detect embedded terminals and include the multi-surface window title in a process-local
+/// comparison token. Never retain or log the raw title.
 pub fn parse_hyprctl_active_window(json_str: &str) -> Option<WindowRef> {
     let trimmed = json_str.trim();
     if trimmed.is_empty() || trimmed == "{}" {
@@ -165,13 +180,18 @@ pub fn parse_hyprctl_active_window(json_str: &str) -> Option<WindowRef> {
     if parsed.address.trim().is_empty() {
         return None;
     }
-    let handle_hash = fnv1a_64(parsed.address.trim().as_bytes());
+    let mut handle_hash = fnv1a_64(parsed.address.trim().as_bytes());
     let mut class = classify_window_class(&parsed.class, &parsed.initial_class);
-    if class == WindowClass::MultiSurface
-        && is_embedded_terminal_host(&parsed.class, &parsed.initial_class)
-        && title_indicates_embedded_terminal(&parsed.title)
-    {
-        class = WindowClass::Terminal;
+    if class == WindowClass::MultiSurface {
+        use std::hash::{BuildHasher, RandomState};
+        static HASHER: std::sync::LazyLock<RandomState> =
+            std::sync::LazyLock::new(RandomState::new);
+        if title_indicates_embedded_terminal(&parsed.title) {
+            class = WindowClass::Terminal;
+        } else if !parsed.title.trim().is_empty() {
+            class = WindowClass::TitledMultiSurface;
+            handle_hash = HASHER.hash_one((parsed.address.trim(), &parsed.class, &parsed.title));
+        }
     }
     Some(WindowRef { handle_hash, class })
 }
@@ -744,10 +764,12 @@ impl DeliveryBackend for WaylandDeliveryBackend {
     fn evaluate_preconditions(
         &self,
         quick_paste_enabled: bool,
+        window_level_paste: bool,
         start_window: Option<&WindowRef>,
     ) -> DeliveryPlan {
         let current = self.capture_window_ref();
-        let target_trust = evaluate_target_trust(start_window, current.as_ref());
+        let target_trust =
+            target_trust_with_policy(start_window, current.as_ref(), window_level_paste);
         let clipboard_state = match self.list_clipboard_types() {
             Ok(types) => classify_clipboard_mime_types(&types),
             Err(_) => ClipboardState::Uncertain,
@@ -1047,10 +1069,12 @@ impl DeliveryBackend for FakeDeliveryBackend {
     fn evaluate_preconditions(
         &self,
         quick_paste_enabled: bool,
+        window_level_paste: bool,
         start_window: Option<&WindowRef>,
     ) -> DeliveryPlan {
         let current = self.capture_window_ref();
-        let target_trust = evaluate_target_trust(start_window, current.as_ref());
+        let target_trust =
+            target_trust_with_policy(start_window, current.as_ref(), window_level_paste);
         let clipboard_state = match self.list_clipboard_types() {
             Ok(types) => classify_clipboard_mime_types(&types),
             Err(_) => ClipboardState::Uncertain,
@@ -1323,7 +1347,7 @@ mod tests {
             r#"{"address":"0x111","class":"code","title":"main.rs - miaotype - Visual Studio Code"}"#,
         )
         .unwrap();
-        assert_eq!(editor.class, WindowClass::MultiSurface);
+        assert_eq!(editor.class, WindowClass::TitledMultiSurface);
 
         let embedded = parse_hyprctl_active_window(
             r#"{"address":"0x111","class":"code","title":"miaotype — Terminal - zsh"}"#,

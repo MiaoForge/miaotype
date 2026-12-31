@@ -103,7 +103,7 @@ pub(super) fn build_shortcuts_page(
 
     let (qp_row, qp_switch) = switch_row(
         "自动粘贴到输入框",
-        Some("浏览器、多编辑区 IDE 或锁屏监听不可用时请手动复制"),
+        Some("遇到语义风险、图片剪贴板或锁屏状态不明时保留草稿"),
     );
     qp_row.set_tooltip_text(Some(
         "开启后仅在窗口未切换、非终端且剪贴板纯文本未变时自动触发一次 Ctrl+V，绝不自动按 Enter",
@@ -117,6 +117,12 @@ pub(super) fn build_shortcuts_page(
         "直出后 10 秒内不监控键盘，仅在检测到主动复制纯文本修正句时提示记入本地词表（取消或锁屏立即终止）",
     ));
     deliv_card.append(&qp_row);
+    deliv_card.append(&row_divider());
+    let (t3_row, t3_switch) = switch_row(
+        "浏览器与编辑器窗口直贴",
+        Some("含 T3 Code。仅核对窗口与标题，无法识别同窗换框"),
+    );
+    deliv_card.append(&t3_row);
     deliv_card.append(&row_divider());
     deliv_card.append(&expand_row);
     deliv_card.append(&row_divider());
@@ -159,6 +165,14 @@ pub(super) fn build_shortcuts_page(
         |c, v| c.quick_paste_enabled = v,
     );
     bind_bool_switch(
+        &t3_switch,
+        Rc::clone(&current_cfg),
+        Rc::clone(&syncing),
+        Rc::clone(&commit_config),
+        |c| c.window_level_paste,
+        |c, v| c.window_level_paste = v,
+    );
+    bind_bool_switch(
         &expand_switch,
         Rc::clone(&current_cfg),
         Rc::clone(&syncing),
@@ -194,6 +208,8 @@ pub(super) fn build_shortcuts_page(
     let refresh: ConfigRefresh = Rc::new(move |cfg| {
         cmd_switch.set_active(cfg.features.selection_command_enabled);
         qp_switch.set_active(cfg.quick_paste_enabled);
+        t3_switch.set_sensitive(cfg.quick_paste_enabled);
+        t3_switch.set_active(cfg.window_level_paste);
         expand_switch.set_active(cfg.auto_expand_draft);
         clip_switch.set_active(cfg.features.clipboard_learn_enabled);
         ask_switch.set_active(cfg.features.offline_quick_ask_enabled);

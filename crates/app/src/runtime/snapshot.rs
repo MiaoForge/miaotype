@@ -77,10 +77,11 @@ pub(super) fn build_ui_snapshot_inner(
         let pending_hint = if lock_state.load() == crate::lock_screen::LockScreenState::Unavailable
         {
             Some("锁屏监听不可用 · 请手动复制".to_owned())
-        } else if inner
-            .start_window
-            .is_some_and(|w| w.class == miaotype_delivery::WindowClass::MultiSurface)
-            && inner.draft_custom_hint.is_none()
+        } else if inner.start_window.is_some_and(|w| {
+            w.class == miaotype_delivery::WindowClass::MultiSurface
+                || (w.class == miaotype_delivery::WindowClass::TitledMultiSurface
+                    && !inner.config.window_level_paste)
+        }) && inner.draft_custom_hint.is_none()
         {
             Some("无法确认输入框 · 请手动复制".to_owned())
         } else if risk_summaries.is_empty() {
@@ -174,8 +175,8 @@ pub(super) fn build_ui_snapshot_inner(
 fn pending_reason_hint(reason: miaotype_core::NotSentReason) -> Option<&'static str> {
     use miaotype_core::NotSentReason;
     match reason {
-        NotSentReason::NonTextClipboard => Some("剪贴板含图片/文件"),
-        NotSentReason::ClipboardUncertain => Some("剪贴板不确定"),
+        NotSentReason::NonTextClipboard => Some("剪贴板含图片、文件或富文本"),
+        NotSentReason::ClipboardUncertain => Some("剪贴板已变更或无法读取"),
         NotSentReason::TerminalTarget => Some("终端保护"),
         NotSentReason::FocusChanged => Some("焦点已切换"),
         NotSentReason::UncertainTarget => Some("目标未知"),

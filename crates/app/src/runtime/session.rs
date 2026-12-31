@@ -877,6 +877,7 @@ impl DaemonRuntime {
                 polish,
                 polish_is_loopback,
                 quick_paste_enabled,
+                window_level_paste,
                 clipboard_learn_enabled,
                 start_window,
                 start_clipboard_fp,
@@ -914,6 +915,7 @@ impl DaemonRuntime {
                     inner.polish.clone(),
                     is_loopback,
                     inner.config.quick_paste_enabled,
+                    inner.config.window_level_paste && inner.config.quick_paste_enabled,
                     inner.config.features.clipboard_learn_enabled,
                     inner.start_window,
                     inner.start_clipboard_fp,
@@ -1136,9 +1138,11 @@ impl DaemonRuntime {
                 &style,
                 polish_is_loopback,
             );
-            let mut delivery_plan = rt
-                .delivery
-                .evaluate_preconditions(quick_paste_enabled, start_window.as_ref());
+            let mut delivery_plan = rt.delivery.evaluate_preconditions(
+                quick_paste_enabled,
+                window_level_paste,
+                start_window.as_ref(),
+            );
             let lock = rt.lock_state.load();
             if lock.is_blocking() {
                 delivery_plan.sensitive = true;
@@ -1230,22 +1234,27 @@ impl DaemonRuntime {
             if let Some((sid, text)) = paste_cmd {
                 // Re-verify session, lock state, target window, and clipboard fingerprint
                 // immediately before touching clipboard or sending Ctrl+v.
-                let still_delivering = {
+                let still_enabled = {
                     let inner = rt.inner.lock().unwrap();
                     let snap = inner.state_machine.snapshot(rt.now_ms());
-                    snap.active_session_id == Some(sid) && snap.phase == SessionPhase::Delivering
+                    if snap.active_session_id != Some(sid) || snap.phase != SessionPhase::Delivering
+                    {
+                        return;
+                    }
+                    inner.config.quick_paste_enabled
+                        && start_window
+                            .is_some_and(|w| w.class.allows_paste(inner.config.window_level_paste))
                 };
-                if !still_delivering {
-                    return;
-                }
-                let pre_paste_block: Option<miaotype_core::NotSentReason> = if rt.lock_state.load()
-                    != LockScreenState::Unlocked
+                let pre_paste_block: Option<miaotype_core::NotSentReason> = if !still_enabled
+                    || rt.lock_state.load() != LockScreenState::Unlocked
                 {
                     Some(miaotype_core::NotSentReason::UncertainTarget)
                 } else {
-                    let live_plan = rt
-                        .delivery
-                        .evaluate_preconditions(quick_paste_enabled, start_window.as_ref());
+                    let live_plan = rt.delivery.evaluate_preconditions(
+                        quick_paste_enabled,
+                        window_level_paste,
+                        start_window.as_ref(),
+                    );
                     match live_plan.target_trust {
                         miaotype_core::TargetTrust::Terminal => {
                             Some(miaotype_core::NotSentReason::TerminalTarget)

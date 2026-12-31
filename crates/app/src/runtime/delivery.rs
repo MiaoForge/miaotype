@@ -230,7 +230,7 @@ impl DaemonRuntime {
 
     pub(super) fn trigger_paste_with_mode(&self, explicit_user_paste: bool) -> IpcResponse {
         let paste_ready = self.delivery.probe_capabilities().quick_paste_ready;
-        let (quick_paste_enabled, start_window) = {
+        let (quick_paste_enabled, window_level_paste, start_window) = {
             let mut inner = self.inner.lock().unwrap();
             inner.paste_trigger_ready = paste_ready;
             if inner.state_machine.pending_draft().is_none() {
@@ -241,13 +241,19 @@ impl DaemonRuntime {
                     Some(status),
                 );
             }
-            (inner.config.quick_paste_enabled, inner.start_window)
+            (
+                inner.config.quick_paste_enabled,
+                inner.config.window_level_paste,
+                inner.start_window,
+            )
         };
 
         // Re-check target window, lock state, and clipboard outside the lock before single paste attempt.
-        let mut plan = self
-            .delivery
-            .evaluate_preconditions(quick_paste_enabled, start_window.as_ref());
+        let mut plan = self.delivery.evaluate_preconditions(
+            quick_paste_enabled,
+            window_level_paste,
+            start_window.as_ref(),
+        );
         if self.lock_state.is_blocking() {
             plan.sensitive = true;
         }
@@ -383,7 +389,7 @@ pub(super) fn evaluate_draft_paste_permission(
     }
     if inner
         .start_window
-        .is_none_or(|w| w.class != miaotype_delivery::WindowClass::Regular)
+        .is_none_or(|w| !w.class.allows_paste(inner.config.window_level_paste))
     {
         return Err("无法确认输入框 · 请手动复制");
     }

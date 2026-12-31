@@ -119,6 +119,7 @@ pub struct Config {
     pub recording_max_secs: u64,
     pub draft_ttl_secs: u64,
     pub quick_paste_enabled: bool,
+    pub window_level_paste: bool,
     /// When true, drafts landing in `PendingDraft` open the Scheme B bar directly
     /// instead of requiring an extra click on the collapsed capsule.
     pub auto_expand_draft: bool,
@@ -143,6 +144,7 @@ impl Default for Config {
             recording_max_secs: DEFAULT_RECORDING_MAX_SECS,
             draft_ttl_secs: DEFAULT_DRAFT_TTL_SECS,
             quick_paste_enabled: false,
+            window_level_paste: false,
             auto_expand_draft: DEFAULT_AUTO_EXPAND_DRAFT,
             audio_input_device: None,
             audio_fallback_to_default: true,
@@ -1162,6 +1164,7 @@ terms = [
             recording_max_secs: 45,
             draft_ttl_secs: 90,
             quick_paste_enabled: true,
+            window_level_paste: true,
             auto_expand_draft: false,
             audio_input_device: Some("alsa_input.usb-mic".to_owned()),
             audio_fallback_to_default: false,
