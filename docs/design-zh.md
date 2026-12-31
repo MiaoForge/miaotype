@@ -21,7 +21,7 @@
                              │
                              ▼
                   薄 CLI (`miaotype`)
-              start / stop / toggle / cancel / status
+        start / stop / toggle / cancel / status / show / paste / discard
                              │
                       本地 Unix Socket IPC
                              ▼
@@ -74,7 +74,7 @@
   - **短句形态**（[draft-bar-normal.svg](../assets/ui/draft-bar-normal.svg)）：1–2 行草稿保持极窄贴底横向停靠条，尽量不遮挡背后的编辑器与聊天区；正文为可直接光标编辑的纯文本区（不使用只读装饰徽章）。
   - **长文自适应**（[draft-bar-multiline.svg](../assets/ui/draft-bar-multiline.svg)）：多行长需求按行数从底部锚点向上平滑增高，到达最大高度上限后转为内部滚动。
   - **风险对照抽屉**（[draft-bar-risk.svg](../assets/ui/draft-bar-risk.svg)）：仅在命中风险提示或主动查看对照时，在编辑条正上方无缝滑出轻量琥珀色原文对照条，高亮变更片段并支持一键切回原文。
-  - **键盘优先操作**：卡片聚焦时支持 `Enter` 粘贴到目标（可用时）、`Ctrl+C` 复制、`Tab` 切换「整理版 / 原文」、`Esc` 丢弃，按钮附带轻量键帽提示与倒计时。
+  - **键盘优先操作**：卡片聚焦时支持 `Ctrl+C`（有选区时仅复制选区且不清整条草稿；整条复制成功后才清除，失败则保留）、`Tab` 切换「整理版 / 原文」、`Esc` 丢弃；需要粘贴时先收起草稿条切回目标输入框，再按独立 `miaotype paste` 快捷键重新检查并单次粘贴（无法验证目标时仅显式复制）。编辑草稿期间暂停 60 秒到期倒计时，但锁屏/注销仍立即清空。
 
 ---
 
