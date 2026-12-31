@@ -175,7 +175,7 @@ Preparing ──(模型未就绪 / 麦克风不可用 / 锁屏或敏感)──�
  │ (拿到首帧音频)
  ▼
 Recording ──(cancel / 锁屏)──► Idle（关麦，清空缓冲）
- │ (stop / 达 60s 上限 / 释放丢失超时)
+ │ (stop / 达到自选上限，默认不限时)
  ▼
 Processing ──(cancel / 锁屏)──► Idle（作废 session_id，迟到结果丢弃）
  │ (ASR + Layer1/2/3 完成)

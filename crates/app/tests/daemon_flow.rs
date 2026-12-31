@@ -1177,6 +1177,7 @@ fn status_after_60s_recording_limit_stops_capture_and_runs_asr_once() {
 
     let rt = DaemonRuntime::new(RuntimeDeps {
         config: Config {
+            recording_max_secs: 60,
             quick_paste_enabled: true,
             ..Config::default()
         },

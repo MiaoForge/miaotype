@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub const DEFAULT_RECORDING_MAX_SECS: u64 = 60;
+pub const DEFAULT_RECORDING_MAX_SECS: u64 = 0;
 pub const DEFAULT_DRAFT_TTL_SECS: u64 = 60;
 pub const DEFAULT_POLISH_TIMEOUT_MS: u64 = 8_000;
 pub const DEFAULT_ASR_NUM_THREADS: u32 = 6;
@@ -115,6 +115,7 @@ impl Default for FeaturesConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    /// Zero disables automatic stop.
     pub recording_max_secs: u64,
     pub draft_ttl_secs: u64,
     pub quick_paste_enabled: bool,
@@ -254,12 +255,6 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.recording_max_secs == 0 {
-            return Err(ConfigError::Validation {
-                field: "recording_max_secs",
-                reason: "must be greater than 0".to_owned(),
-            });
-        }
         if self.draft_ttl_secs == 0 {
             return Err(ConfigError::Validation {
                 field: "draft_ttl_secs",
@@ -920,7 +915,7 @@ mod tests {
     #[test]
     fn default_config_matches_prd_baselines() {
         let cfg = Config::default();
-        assert_eq!(cfg.recording_max_secs, 60);
+        assert_eq!(cfg.recording_max_secs, 0);
         assert_eq!(cfg.draft_ttl_secs, 60);
         assert!(!cfg.quick_paste_enabled);
         assert!(cfg.polish.is_none());
@@ -1014,9 +1009,13 @@ model = "local"
     }
 
     #[test]
-    fn rejects_zero_limits() {
-        let err = Config::from_toml_str("recording_max_secs = 0\n").unwrap_err();
-        assert!(err.to_string().contains("recording_max_secs"));
+    fn accepts_unlimited_recording_but_rejects_zero_ttl() {
+        assert_eq!(
+            Config::from_toml_str("recording_max_secs = 0\n")
+                .unwrap()
+                .recording_max_secs,
+            0
+        );
         let err = Config::from_toml_str("draft_ttl_secs = 0\n").unwrap_err();
         assert!(err.to_string().contains("draft_ttl_secs"));
         let err = Config::from_toml_str("asr_num_threads = 0\n").unwrap_err();
@@ -1043,7 +1042,7 @@ api_key = 123456789
     fn config_example_toml_parses_and_validates() {
         let raw = include_str!("../../../config.example.toml");
         let cfg = Config::from_toml_str(raw).expect("config.example.toml must parse and validate");
-        assert_eq!(cfg.recording_max_secs, 60);
+        assert_eq!(cfg.recording_max_secs, 0);
         assert_eq!(cfg.draft_ttl_secs, 60);
         assert!(!cfg.quick_paste_enabled);
         assert!(cfg.auto_expand_draft);
@@ -1223,7 +1222,7 @@ model = "legacy"
         bad_dev.audio_input_device = Some("   ".to_owned());
         assert!(save_config_to_toml_file(&path, &bad_dev).is_err());
 
-        cfg.recording_max_secs = 0;
+        cfg.draft_ttl_secs = 0;
         assert!(save_config_to_toml_file(&path, &cfg).is_err());
 
         let _ = fs::remove_dir_all(&dir);

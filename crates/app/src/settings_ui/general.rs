@@ -148,7 +148,7 @@ pub(super) fn build_general_page(
 
     let (rec_row, rec_buttons) = build_duration_seg_row(
         "录音时长上限",
-        &[30, 60, 120],
+        &[0, 30, 60, 120],
         Rc::clone(&current_cfg),
         Rc::clone(&commit_config),
         |c| c.recording_max_secs,

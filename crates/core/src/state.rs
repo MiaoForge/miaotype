@@ -5,7 +5,7 @@
 //! - Idempotent `Start` / `Stop` handling.
 //! - Immediate cancellation invalidating `SessionId` so late results are discarded.
 //! - `PendingDraft` blocks new recordings instead of silently overwriting drafts.
-//! - 60s recording limit forces `PendingDraft` (never quick-pastes).
+//! - An optional recording limit forces `PendingDraft` (never quick-pastes).
 //! - 60s draft TTL pauses while `editing = true` and resumes afterward.
 //! - Lock screen / logout / explicit sensitive signal clears everything even while editing.
 //! - Selection copy retains the draft; full copy clears only on success; failure retains draft.
@@ -744,7 +744,9 @@ impl SessionStateMachine {
                 last_tick_ms,
             } => {
                 *last_tick_ms = now_ms;
-                if now_ms.saturating_sub(*started_at_ms) >= self.config.recording_max_ms {
+                if self.config.recording_max_ms > 0
+                    && now_ms.saturating_sub(*started_at_ms) >= self.config.recording_max_ms
+                {
                     let id = *session_id;
                     self.state = InternalState::Processing {
                         session_id: id,
@@ -1297,8 +1299,21 @@ mod tests {
     }
 
     #[test]
-    fn recording_60s_limit_stops_capture_and_forces_pending_draft() {
+    fn unlimited_recording_waits_for_explicit_stop() {
         let mut sm = SessionStateMachine::new(StateMachineConfig::default());
+        start_and_record(&mut sm, 0);
+        sm.handle(Event::Tick { now_ms: 3_600_000 });
+        assert_eq!(sm.phase(), SessionPhase::Recording);
+        sm.handle(Event::Stop { now_ms: 3_600_001 });
+        assert_eq!(sm.phase(), SessionPhase::Processing);
+    }
+
+    #[test]
+    fn recording_60s_limit_stops_capture_and_forces_pending_draft() {
+        let mut sm = SessionStateMachine::new(StateMachineConfig {
+            recording_max_ms: 60_000,
+            ..Default::default()
+        });
         let id = start_and_record(&mut sm, 0); // first frame at 50ms
 
         let tick_actions = sm.handle(Event::Tick { now_ms: 60_050 });

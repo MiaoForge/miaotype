@@ -180,7 +180,7 @@ pub(super) fn open_external_target(target: String) {
 
 pub(super) fn build_duration_seg_row(
     title: &str,
-    options: &[u64; 3],
+    options: &[u64],
     cfg_ref: Rc<RefCell<Config>>,
     commit: Rc<dyn Fn(Config)>,
     getter: fn(&Config) -> u64,
@@ -201,7 +201,12 @@ pub(super) fn build_duration_seg_row(
         options
             .iter()
             .map(|&secs| {
-                let btn = Button::with_label(&format!("{secs}s"));
+                let label = if secs == 0 {
+                    "不限时".to_owned()
+                } else {
+                    format!("{secs}s")
+                };
+                let btn = Button::with_label(&label);
                 btn.add_css_class("miao-seg-btn");
                 seg_group.append(&btn);
                 (secs, btn)
