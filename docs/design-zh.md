@@ -62,7 +62,9 @@
 | 整理推理接口 | 本地服务（如 `llama.cpp`）或用户显式授权的 OpenAI 兼容 HTTP API | 首版仅对接一种标准协议，默认仅连本机不出机；未配置时可纯规则运行 |
 | 配置与词典 | TOML 文件（`~/.config/miaotype/`） | 纯文本易版本管理；图形设置界面后置 |
 
-### 2.1 UI 交互与视觉规格（已定稿）
+### 2.1 早期 UI 交互与视觉规格
+
+三端迁移以[当前 GTK 界面与桌面设计](desktop-design-zh.md)为准。下列矢量稿保留作设计参考。
 
 完整纯矢量设计总览见 [miaotype-design-spec.svg](assets/miaotype-design-spec.svg)，拆分后的独立矢量组件统一存放在 `assets/`：
 
