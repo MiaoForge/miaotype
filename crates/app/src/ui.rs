@@ -22,14 +22,16 @@ use gtk4::{
 
 use crate::runtime::{UiCommand, UiSink, UiSnapshot};
 
-const SYMBOLIC_ICON_SVG: &[u8] = include_bytes!("../../../assets/icons/miaotype-symbolic.svg");
+const SYMBOLIC_ICON_SVG: &str = include_str!("../../../assets/icons/miaotype-symbolic.svg");
 
 const MIAOTYPE_CSS: &str = r#"
 window.miaotype-window {
     background-color: transparent;
+    background-image: none;
 }
 
 .miao-capsule {
+    background-image: none;
     background-color: #181B26;
     border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 23px;
@@ -38,11 +40,13 @@ window.miaotype-window {
 }
 
 .miao-capsule-dispatched {
+    background-image: none;
     background-color: #13221D;
     border: 1px solid rgba(52, 211, 153, 0.32);
 }
 
 .miao-capsule-pending {
+    background-image: none;
     background-color: #181B26;
     border: 1px solid rgba(167, 139, 250, 0.35);
 }
@@ -111,45 +115,56 @@ window.miaotype-window {
 }
 
 .miao-draft-card {
+    background-image: none;
     background-color: #181B26;
     border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 15px;
-    min-width: 720px;
+    min-width: 680px;
 }
 
 .miao-draft-card-risk {
     border-color: rgba(245, 158, 11, 0.35);
 }
 
+.miao-divider {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.12);
+    min-width: 1px;
+    min-height: 22px;
+}
+
 .miao-risk-drawer {
+    background-image: none;
     background-color: #261E14;
     border-bottom: 1px solid rgba(245, 158, 11, 0.22);
     border-top-left-radius: 14px;
     border-top-right-radius: 14px;
-    padding: 10px 16px;
+    padding: 8px 14px;
 }
 
 .miao-risk-badge {
+    background-image: none;
     background-color: rgba(245, 158, 11, 0.16);
     border: 1px solid rgba(245, 158, 11, 0.45);
     border-radius: 7px;
     color: #FBBF24;
     font-size: 12px;
     font-weight: 600;
-    padding: 3px 10px;
+    padding: 3px 9px;
 }
 
 .miao-risk-text {
     color: #FDE68A;
-    font-size: 13px;
+    font-size: 12.5px;
 }
 
 .miao-draft-row {
-    padding: 10px 16px;
+    padding: 8px 14px;
 }
 
 .miao-draft-textview,
 .miao-draft-textview text {
+    background-image: none;
     background-color: transparent;
     color: #F8FAFC;
     font-size: 15px;
@@ -157,27 +172,30 @@ window.miaotype-window {
 }
 
 .miao-btn-ghost {
-    background: rgba(255, 255, 255, 0.06);
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.06);
     border: 1px solid rgba(255, 255, 255, 0.10);
     border-radius: 8px;
     color: #E2E8F0;
-    font-size: 13px;
-    padding: 5px 12px;
-    min-height: 22px;
+    font-size: 12.5px;
+    padding: 4px 11px;
+    min-height: 28px;
 }
 
 .miao-btn-ghost:hover {
-    background: rgba(255, 255, 255, 0.11);
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.11);
 }
 
 .miao-btn-amber {
-    background: rgba(245, 158, 11, 0.14);
+    background-image: none;
+    background-color: rgba(245, 158, 11, 0.14);
     border: 1px solid rgba(245, 158, 11, 0.34);
     border-radius: 8px;
     color: #FDE68A;
     font-size: 12.5px;
     padding: 4px 10px;
-    min-height: 22px;
+    min-height: 28px;
 }
 
 .miao-btn-primary {
@@ -185,14 +203,15 @@ window.miaotype-window {
     border: none;
     border-radius: 8px;
     color: #FFFFFF;
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 600;
-    padding: 5px 14px;
-    min-height: 22px;
+    padding: 4px 12px;
+    min-height: 28px;
 }
 
 .miao-btn-icon {
-    background: transparent;
+    background-image: none;
+    background-color: transparent;
     border: none;
     color: #8B94A8;
     font-size: 14px;
@@ -378,10 +397,12 @@ fn load_css() {
 }
 
 fn load_symbolic_icon() -> Option<Image> {
-    let bytes = glib::Bytes::from_static(SYMBOLIC_ICON_SVG);
+    let tinted = SYMBOLIC_ICON_SVG.replace("currentColor", "#C4B5FD");
+    let bytes = glib::Bytes::from_owned(tinted.into_bytes());
     let texture = Texture::from_bytes(&bytes).ok()?;
     let img = Image::from_paintable(Some(&texture));
     img.set_pixel_size(22);
+    img.set_valign(Align::Center);
     Some(img)
 }
 
@@ -699,6 +720,7 @@ fn build_expanded_draft_bar(
 
         let badge = Label::new(Some("⚠ 风险提示"));
         badge.add_css_class("miao-risk-badge");
+        badge.set_valign(Align::Center);
         drawer.append(&badge);
 
         let summary_text = format!("{} · 原文：{original_text}", risk_summaries.join("；"));
@@ -706,11 +728,13 @@ fn build_expanded_draft_bar(
         risk_label.add_css_class("miao-risk-text");
         risk_label.set_hexpand(true);
         risk_label.set_halign(Align::Start);
+        risk_label.set_valign(Align::Center);
         risk_label.set_wrap(true);
         drawer.append(&risk_label);
 
         let use_orig_btn = Button::with_label("改用原文 Tab");
         use_orig_btn.add_css_class("miao-btn-amber");
+        use_orig_btn.set_valign(Align::Center);
         let cb = Rc::clone(on_cmd);
         use_orig_btn.connect_clicked(move |_| cb(UiCommand::ToggleView));
         drawer.append(&use_orig_btn);
@@ -723,13 +747,18 @@ fn build_expanded_draft_bar(
     row.set_valign(Align::Center);
 
     if let Some(icon) = load_symbolic_icon() {
-        icon.set_valign(Align::Center);
         row.append(&icon);
     } else {
         let fallback = Label::new(Some("◈"));
         fallback.add_css_class("miao-shield-pending");
+        fallback.set_valign(Align::Center);
         row.append(&fallback);
     }
+
+    let divider = GtkBox::new(Orientation::Vertical, 0);
+    divider.add_css_class("miao-divider");
+    divider.set_valign(Align::Center);
+    row.append(&divider);
 
     // Editable plain-text TextView with adaptive height (1–2 lines compact, ~5 lines max then scroll).
     let text_view = TextView::new();
@@ -738,6 +767,7 @@ fn build_expanded_draft_bar(
     text_view.set_wrap_mode(WrapMode::WordChar);
     text_view.set_accepts_tab(false);
     text_view.set_hexpand(true);
+    text_view.set_valign(Align::Center);
     let buffer = text_view.buffer();
     updating_buffer.set(true);
     buffer.set_text(text);
@@ -791,6 +821,12 @@ fn build_expanded_draft_bar(
                 }
                 return glib::Propagation::Stop;
             }
+            if mods.contains(ModifierType::CONTROL_MASK)
+                && matches!(key, Key::Return | Key::KP_Enter)
+            {
+                cb(UiCommand::RequestDelayedPaste);
+                return glib::Propagation::Stop;
+            }
             if matches!(key, Key::Tab | Key::ISO_Left_Tab) {
                 cb(UiCommand::ToggleView);
                 return glib::Propagation::Stop;
@@ -808,9 +844,10 @@ fn build_expanded_draft_bar(
         .hscrollbar_policy(PolicyType::Never)
         .vscrollbar_policy(PolicyType::Automatic)
         .propagate_natural_height(true)
-        .min_content_height(32)
+        .min_content_height(26)
         .max_content_height(130)
         .hexpand(true)
+        .valign(Align::Center)
         .child(&text_view)
         .build();
     row.append(&scroller);
@@ -822,33 +859,39 @@ fn build_expanded_draft_bar(
     });
     toggle_btn.set_widget_name("miao-toggle-btn");
     toggle_btn.add_css_class("miao-btn-ghost");
+    toggle_btn.set_valign(Align::Center);
     let cb_tab = Rc::clone(on_cmd);
     toggle_btn.connect_clicked(move |_| cb_tab(UiCommand::ToggleView));
     row.append(&toggle_btn);
 
     let copy_btn = Button::with_label("复制 ^C");
     copy_btn.add_css_class("miao-btn-ghost");
+    copy_btn.set_valign(Align::Center);
     let cb_copy = Rc::clone(on_cmd);
     copy_btn.connect_clicked(move |_| cb_copy(UiCommand::CopyFull));
     row.append(&copy_btn);
 
-    // Never fire Ctrl+V while the draft bar itself holds focus.
-    // Collapse first so the user switches back to the target window and invokes `miaotype paste`.
+    // Clicking `粘贴 ↵` hides the draft bar immediately so compositor focus returns to
+    // the previous target window, then re-checks target/clipboard after ~90ms before
+    // emitting at most one Ctrl+V.
     if delivery_attempts == 0 {
-        let paste_btn = Button::with_label("收起去粘贴");
+        let paste_btn = Button::with_label("粘贴 ↵");
         paste_btn.add_css_class("miao-btn-primary");
+        paste_btn.set_valign(Align::Center);
         let cb_paste = Rc::clone(on_cmd);
-        paste_btn.connect_clicked(move |_| cb_paste(UiCommand::CollapseForPaste));
+        paste_btn.connect_clicked(move |_| cb_paste(UiCommand::RequestDelayedPaste));
         row.append(&paste_btn);
     }
 
     let ttl_label = Label::new(Some(&format!("{remaining_ttl_secs}s")));
     ttl_label.set_widget_name("miao-ttl-label");
     ttl_label.add_css_class("miao-label-mono");
+    ttl_label.set_valign(Align::Center);
     row.append(&ttl_label);
 
     let close_btn = Button::with_label("×");
     close_btn.add_css_class("miao-btn-icon");
+    close_btn.set_valign(Align::Center);
     let cb_close = Rc::clone(on_cmd);
     close_btn.connect_clicked(move |_| cb_close(UiCommand::Discard));
     row.append(&close_btn);

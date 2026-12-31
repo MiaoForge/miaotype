@@ -377,3 +377,140 @@ fn lock_screen_while_editing_clears_draft_and_hides_ui() {
     assert!(matches!(sink.all().last(), Some(UiSnapshot::Hidden)));
     assert_eq!(rt.handle_ipc(IpcRequest::Show).exit_code, EXIT_BLOCKED);
 }
+
+#[test]
+fn dispatched_capsule_auto_hides_after_4s_while_recent_draft_stays_accessible() {
+    let sink = CollectingUiSink::new();
+    let audio = FakeAudioCapture::with_chunks(speech_pcm());
+    let asr = FakeAsrEngine::returning("自动收起胶囊测试");
+    let delivery = FakeDeliveryBackend::new();
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let clock_fn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: Config {
+            quick_paste_enabled: true,
+            ..Config::default()
+        },
+        audio: Arc::new(audio),
+        asr: Arc::new(asr),
+        polish: None,
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: sink.clone(),
+        clock: clock_fn,
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::CapsuleDispatched { .. })
+    });
+    assert_eq!(delivery.paste_count(), 1);
+
+    // Still visible at +3s.
+    clock.store(4_000, Ordering::Release);
+    rt.tick();
+    assert!(matches!(
+        sink.all().last(),
+        Some(UiSnapshot::CapsuleDispatched { .. })
+    ));
+
+    // Auto-hidden at +4s while `recent_draft` remains accessible via `Show` for 60s.
+    clock.store(5_000, Ordering::Release);
+    rt.tick();
+    assert!(matches!(sink.all().last(), Some(UiSnapshot::Hidden)));
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Show).exit_code, EXIT_OK);
+    sink.wait_for(Duration::from_secs(1), |s| {
+        matches!(
+            s,
+            UiSnapshot::ExpandedDraftBar {
+                delivery_attempts: 1,
+                ..
+            }
+        )
+    });
+}
+
+#[test]
+fn request_delayed_paste_hides_first_then_rechecks_and_dispatches_once() {
+    // 1. Safe target after delayed focus return -> dispatches once.
+    let sink = CollectingUiSink::new();
+    let audio = FakeAudioCapture::with_chunks(speech_pcm());
+    let asr = FakeAsrEngine::returning("staging 15 秒，prod 50 秒");
+    let polish = FakePolishProvider::returning("staging 50 秒，prod 15 秒");
+    let delivery = FakeDeliveryBackend::new();
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: Config {
+            quick_paste_enabled: true,
+            ..Config::default()
+        },
+        audio: Arc::new(audio),
+        asr: Arc::new(asr),
+        polish: Some(Arc::new(polish)),
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: sink.clone(),
+        clock: Arc::new(|| 1_000),
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(
+            s,
+            UiSnapshot::CapsulePending {
+                risk_flagged: true,
+                ..
+            }
+        )
+    });
+    assert_eq!(rt.handle_ipc(IpcRequest::Show).exit_code, EXIT_OK);
+    assert_eq!(delivery.paste_count(), 0);
+
+    rt.handle_ui_command(UiCommand::RequestDelayedPaste);
+    // Draft bar must hide immediately before waiting for compositor focus return.
+    assert!(matches!(sink.all().last(), Some(UiSnapshot::Hidden)));
+
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::CapsuleDispatched { .. })
+    });
+    assert_eq!(delivery.paste_count(), 1);
+
+    // 2. If focus moved to a terminal during delay, NEVER paste and keep draft pending.
+    let sink2 = CollectingUiSink::new();
+    let delivery2 = FakeDeliveryBackend::new();
+    let rt2 = DaemonRuntime::new(RuntimeDeps {
+        config: Config {
+            quick_paste_enabled: true,
+            ..Config::default()
+        },
+        audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+        asr: Arc::new(FakeAsrEngine::returning("不要自动粘贴到终端")),
+        polish: None,
+        delivery: Arc::new(delivery2.clone()),
+        ui_sink: sink2.clone(),
+        clock: Arc::new(|| 1_000),
+    });
+    // Start in terminal so initial auto-delivery lands in PendingDraft.
+    delivery2.set_active_window_json(Some(r#"{"address":"0x999","class":"kitty"}"#.to_owned()));
+    assert_eq!(rt2.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt2.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    sink2.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::CapsulePending { .. })
+    });
+    assert_eq!(rt2.handle_ipc(IpcRequest::Show).exit_code, EXIT_OK);
+
+    rt2.handle_ui_command(UiCommand::RequestDelayedPaste);
+    sink2.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::CapsulePending { .. })
+    });
+    assert_eq!(delivery2.paste_count(), 0);
+    assert_eq!(
+        rt2.handle_ipc(IpcRequest::Status).status.unwrap().phase,
+        SessionPhase::PendingDraft
+    );
+}

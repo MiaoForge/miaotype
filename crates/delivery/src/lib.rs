@@ -449,6 +449,29 @@ impl WaylandOps for WaylandDeliveryBackend {
     }
 
     fn trigger_ctrl_v(&self) -> Result<(), PasteTriggerError> {
+        // Prefer native Hyprland Lua shortcut dispatch when running inside Hyprland
+        // (avoids requiring `wtype` while sending ONLY Ctrl+V, never Return).
+        let in_hyprland =
+            std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty());
+        if in_hyprland && command_in_path("hyprctl") {
+            let out = Command::new("hyprctl")
+                .args([
+                    "eval",
+                    r#"hl.dispatch(hl.dsp.send_shortcut({ mods = "CTRL", key = "V" }))"#,
+                ])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|_| PasteTriggerError::SpawnFailed)?;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return if hyprctl_eval_succeeded(out.status.success(), &stdout, &stderr) {
+                Ok(())
+            } else {
+                // Uncertain whether shortcut fired; do NOT retry or silently switch backends.
+                Err(PasteTriggerError::FailedAfterSpawn)
+            };
+        }
+
         if !command_in_path("wtype") {
             return Err(PasteTriggerError::Unavailable);
         }
@@ -494,10 +517,9 @@ impl WaylandOps for WaylandDeliveryBackend {
         let wtype_available = command_in_path("wtype");
         let layer_shell_available = detect_gtk4_layer_shell();
         let quick_paste_ready = wayland_display
-            && hyprctl_available
             && wl_copy_available
             && wl_paste_available
-            && wtype_available;
+            && (hyprctl_available || wtype_available);
 
         DeliveryCapabilities {
             wayland_display,
@@ -547,6 +569,19 @@ impl DeliveryBackend for WaylandDeliveryBackend {
     fn attempt_single_paste(&self, text: &str) -> DeliveryOutcome {
         execute_single_paste(self, text, self.restore_delay)
     }
+}
+
+/// Determine whether a `hyprctl eval` invocation succeeded cleanly.
+pub fn hyprctl_eval_succeeded(exit_ok: bool, stdout: &str, stderr: &str) -> bool {
+    if !exit_ok {
+        return false;
+    }
+    let out_l = stdout.to_ascii_lowercase();
+    let err_l = stderr.to_ascii_lowercase();
+    !(out_l.contains("error:")
+        || out_l.contains("warning:")
+        || err_l.contains("error:")
+        || err_l.contains("warning:"))
 }
 
 fn command_in_path(name: &str) -> bool {
@@ -908,5 +943,22 @@ mod tests {
             DeliveryOutcome::Unknown(UnknownReason::BackendError)
         );
         assert_eq!(backend.paste_count(), 1);
+    }
+
+    #[test]
+    fn hyprctl_eval_detects_error_and_warning_outputs() {
+        assert!(hyprctl_eval_succeeded(true, "ok\n", ""));
+        assert!(hyprctl_eval_succeeded(true, "", ""));
+        assert!(!hyprctl_eval_succeeded(false, "ok", ""));
+        assert!(!hyprctl_eval_succeeded(
+            true,
+            "error: unknown dispatcher\n",
+            ""
+        ));
+        assert!(!hyprctl_eval_succeeded(
+            true,
+            "",
+            "warning: shortcut ignored"
+        ));
     }
 }

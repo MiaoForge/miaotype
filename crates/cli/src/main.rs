@@ -266,9 +266,10 @@ fn run_doctor(config_override: Option<PathBuf>) -> DoctorReport {
     let quick_paste_enabled = loaded_config
         .as_ref()
         .is_some_and(|c| c.quick_paste_enabled);
+    let has_trigger = caps.hyprctl_available || caps.wtype_available;
     checks.push(DoctorCheck {
         name: "quick_paste_trigger",
-        status: if caps.wtype_available {
+        status: if has_trigger {
             CheckStatus::Untested
         } else if quick_paste_enabled {
             CheckStatus::Unavailable
@@ -276,8 +277,11 @@ fn run_doctor(config_override: Option<PathBuf>) -> DoctorReport {
             CheckStatus::Unconfigured
         },
         detail: format!(
-            "wtype={}, quick_paste_enabled={}, quick_paste_ready={}",
-            caps.wtype_available, quick_paste_enabled, caps.quick_paste_ready
+            "hyprctl={}, wtype={}, quick_paste_enabled={}, quick_paste_ready={}",
+            caps.hyprctl_available,
+            caps.wtype_available,
+            quick_paste_enabled,
+            caps.quick_paste_ready
         ),
     });
 

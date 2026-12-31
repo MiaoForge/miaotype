@@ -24,6 +24,8 @@ use miaotype_delivery::{DeliveryBackend, WindowRef};
 use miaotype_ipc::{IpcRequest, IpcResponse};
 
 const NOTICE_DURATION_MS: u64 = 2_200;
+const DISPATCHED_CAPSULE_DURATION_MS: u64 = 4_000;
+const DELAYED_PASTE_FOCUS_MS: u64 = 90;
 const ACCEPT_POLL_MS: u64 = 50;
 
 /// Typed view state pushed from [`DaemonRuntime`] to the UI layer.
@@ -126,6 +128,9 @@ pub enum UiCommand {
     /// Hide the expanded draft bar so the user can return to the target window and
     /// run `miaotype paste` (never sends Ctrl+V while the draft bar holds focus).
     CollapseForPaste,
+    /// Hide the draft bar immediately, wait ~90ms for compositor focus to return to the
+    /// previous window, then re-verify preconditions and attempt a single paste.
+    RequestDelayedPaste,
     Discard,
     ToggleView,
     SetEditing(bool),
@@ -161,6 +166,8 @@ struct RuntimeInner {
     start_window: Option<WindowRef>,
     expanded: bool,
     transient_notice: Option<(String, u64)>,
+    /// Auto-hide deadline for the green `CapsuleDispatched` pill (shorter than 60s `recent_draft` TTL).
+    dispatched_capsule_until_ms: Option<u64>,
 }
 
 /// Thread-safe runtime orchestrator driving `SessionStateMachine`, backends, IPC, and UI.
@@ -190,6 +197,7 @@ impl DaemonRuntime {
                 start_window: None,
                 expanded: false,
                 transient_notice: None,
+                dispatched_capsule_until_ms: None,
             })),
             audio: deps.audio,
             asr: deps.asr,
@@ -264,6 +272,33 @@ impl DaemonRuntime {
                     build_ui_snapshot(&inner, now, self.current_rms())
                 };
                 self.ui_sink.send(snap);
+            }
+            UiCommand::RequestDelayedPaste => {
+                let now = self.now_ms();
+                let has_pending = {
+                    let mut inner = self.inner.lock().unwrap();
+                    if inner.state_machine.pending_draft().is_none() {
+                        false
+                    } else {
+                        let _ = inner.state_machine.handle(Event::DraftSetEditing {
+                            now_ms: now,
+                            editing: false,
+                        });
+                        inner.expanded = false;
+                        inner.transient_notice = None;
+                        true
+                    }
+                };
+                if !has_pending {
+                    return;
+                }
+                // Hide the draft bar immediately so the compositor returns focus to the target window.
+                self.ui_sink.send(UiSnapshot::Hidden);
+                let rt = self.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(DELAYED_PASTE_FOCUS_MS));
+                    let _ = rt.trigger_paste();
+                });
             }
             UiCommand::Discard => {
                 let _ = self.trigger_discard();
@@ -345,6 +380,7 @@ impl DaemonRuntime {
                     Action::ClearMemory => {
                         inner.expanded = false;
                         inner.start_window = None;
+                        inner.dispatched_capsule_until_ms = None;
                     }
                     _ => {}
                 }
@@ -353,6 +389,11 @@ impl DaemonRuntime {
                 && now >= *expires_at
             {
                 inner.transient_notice = None;
+            }
+            if let Some(until) = inner.dispatched_capsule_until_ms
+                && now >= until
+            {
+                inner.dispatched_capsule_until_ms = None;
             }
             apply_notice_actions(&mut inner, &actions, now);
             let snap = build_ui_snapshot(&inner, now, self.current_rms());
@@ -382,6 +423,7 @@ impl DaemonRuntime {
             inner.expanded = false;
             inner.start_window = None;
             inner.transient_notice = None;
+            inner.dispatched_capsule_until_ms = None;
             inner.active_capture.take().map(|(_, h)| h)
         };
         drop(handle);
@@ -663,6 +705,7 @@ impl DaemonRuntime {
             inner.expanded = false;
             inner.start_window = None;
             inner.transient_notice = None;
+            inner.dispatched_capsule_until_ms = None;
             apply_notice_actions(&mut inner, &actions, now);
             (handle, UiSnapshot::Hidden)
         };
@@ -844,6 +887,10 @@ impl DaemonRuntime {
                     now_ms: done_now,
                     outcome,
                 });
+                if matches!(outcome, miaotype_core::DeliveryOutcome::Dispatched) {
+                    inner.dispatched_capsule_until_ms =
+                        Some(done_now.saturating_add(DISPATCHED_CAPSULE_DURATION_MS));
+                }
                 if inner.state_machine.phase() == SessionPhase::Idle {
                     inner.start_window = None;
                 }
@@ -988,6 +1035,10 @@ impl DaemonRuntime {
                         now_ms: fin_now,
                         outcome,
                     });
+                    if matches!(outcome, miaotype_core::DeliveryOutcome::Dispatched) {
+                        inner.dispatched_capsule_until_ms =
+                            Some(fin_now.saturating_add(DISPATCHED_CAPSULE_DURATION_MS));
+                    }
                     if inner.state_machine.phase() == SessionPhase::Idle {
                         inner.start_window = None;
                     }
@@ -1088,7 +1139,11 @@ fn build_ui_snapshot(inner: &RuntimeInner, now_ms: u64, live_rms: f32) -> UiSnap
             }
         }
         SessionPhase::Idle => {
-            if let Some(recent) = inner.state_machine.recent_draft() {
+            if let Some(recent) = inner.state_machine.recent_draft()
+                && inner
+                    .dispatched_capsule_until_ms
+                    .is_some_and(|until| now_ms < until)
+            {
                 return UiSnapshot::CapsuleDispatched {
                     remaining_ttl_secs: recent.remaining_ttl_ms.div_ceil(1_000),
                 };
