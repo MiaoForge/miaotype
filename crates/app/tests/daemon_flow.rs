@@ -1,0 +1,379 @@
+//! Headless end-to-end integration tests for `DaemonRuntime` + Unix Socket IPC.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use miaotype_app::runtime::{DaemonRuntime, RuntimeDeps, UiCommand, UiSink, UiSnapshot};
+use miaotype_asr::FakeAsrEngine;
+use miaotype_audio::FakeAudioCapture;
+use miaotype_core::{Config, FakePolishProvider, SessionPhase};
+use miaotype_delivery::FakeDeliveryBackend;
+use miaotype_ipc::{EXIT_BLOCKED, EXIT_OK, IpcRequest, send_request};
+
+struct CollectingUiSink {
+    events: Mutex<Vec<UiSnapshot>>,
+    cv: Condvar,
+}
+
+impl CollectingUiSink {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            events: Mutex::new(Vec::new()),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn wait_for<F>(&self, timeout: Duration, predicate: F) -> UiSnapshot
+    where
+        F: Fn(&UiSnapshot) -> bool,
+    {
+        let mut guard = self.events.lock().unwrap();
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(found) = guard.iter().rev().find(|s| predicate(s)) {
+                return found.clone();
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                panic!(
+                    "timed out waiting for UI snapshot; seen {} events: {:?}",
+                    guard.len(),
+                    *guard
+                );
+            }
+            let (next, _) = self.cv.wait_timeout(guard, deadline - now).unwrap();
+            guard = next;
+        }
+    }
+
+    fn all(&self) -> Vec<UiSnapshot> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl UiSink for CollectingUiSink {
+    fn send(&self, snapshot: UiSnapshot) {
+        self.events.lock().unwrap().push(snapshot);
+        self.cv.notify_all();
+    }
+}
+
+fn unique_socket(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "miaotype-app-it-{label}-{}-{nanos}.sock",
+        std::process::id()
+    ))
+}
+
+fn speech_pcm() -> Vec<Vec<f32>> {
+    // 0.3s of audible tone at 16kHz so silence trimmer retains it.
+    vec![vec![0.25f32; 4_800]]
+}
+
+#[test]
+fn full_pending_draft_flow_over_unix_socket_with_edit_selection_and_full_copy() {
+    let sock = unique_socket("pending-flow");
+    let sink = CollectingUiSink::new();
+    let audio = FakeAudioCapture::with_chunks(speech_pcm());
+    let asr = FakeAsrEngine::returning("检查一下 xdc 文件");
+    let polish = FakePolishProvider::returning("检查一下 XDC 文件。");
+    let delivery = FakeDeliveryBackend::new();
+    let clock = Arc::new(AtomicU64::new(100));
+    let clock_fn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: Config::default(), // quick_paste_enabled = false
+        audio: Arc::new(audio.clone()),
+        asr: Arc::new(asr),
+        polish: Some(Arc::new(polish)),
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: sink.clone(),
+        clock: clock_fn,
+    });
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let srv_rt = rt.clone();
+    let srv_sock = sock.clone();
+    let srv_stop = Arc::clone(&stop);
+    let srv = thread::spawn(move || srv_rt.serve_unix_socket(&srv_sock, srv_stop).unwrap());
+
+    // Wait for socket creation.
+    for _ in 0..40 {
+        if sock.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // 1. Start -> FirstFrame emits CapsuleRecording.
+    let start = send_request(&sock, IpcRequest::Start).unwrap();
+    assert_eq!(start.exit_code, EXIT_OK);
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::CapsuleRecording { .. })
+    });
+    assert_eq!(audio.active_streams(), 1);
+
+    // 2. Stop -> Processing -> PendingDraft (text strictly hidden in CapsulePending!).
+    let stop_resp = send_request(&sock, IpcRequest::Stop).unwrap();
+    assert_eq!(stop_resp.exit_code, EXIT_OK);
+    let pending = sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(
+            s,
+            UiSnapshot::CapsulePending {
+                risk_flagged: false,
+                ..
+            }
+        )
+    });
+    assert!(!format!("{pending:?}").contains("XDC"));
+    assert_eq!(audio.active_streams(), 0);
+    assert_eq!(delivery.paste_count(), 0);
+
+    // 3. Show -> ExpandedDraftBar with original & polished text.
+    let show = send_request(&sock, IpcRequest::Show).unwrap();
+    assert_eq!(show.exit_code, EXIT_OK);
+    let expanded = sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { .. })
+    });
+    match expanded {
+        UiSnapshot::ExpandedDraftBar {
+            text,
+            original_text,
+            ..
+        } => {
+            assert_eq!(text, "检查一下 XDC 文件。");
+            assert_eq!(original_text, "检查一下 xdc 文件");
+        }
+        _ => unreachable!(),
+    }
+
+    // 4. Inline edit preserves original_text.
+    rt.handle_ui_command(UiCommand::UpdateText("手改后的 XDC 草稿".to_owned()));
+    sink.wait_for(Duration::from_secs(1), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { text, original_text, .. }
+            if text == "手改后的 XDC 草稿" && original_text == "检查一下 xdc 文件")
+    });
+
+    // 5. Selection copy retains draft.
+    rt.handle_ui_command(UiCommand::CopySelection);
+    let status_after_sel = send_request(&sock, IpcRequest::Status).unwrap();
+    assert_eq!(
+        status_after_sel.status.unwrap().phase,
+        SessionPhase::PendingDraft
+    );
+
+    // 6. Full copy writes edited text to clipboard and clears draft.
+    rt.handle_ui_command(UiCommand::CopyFull);
+    assert_eq!(
+        delivery.clipboard_text().as_deref(),
+        Some("手改后的 XDC 草稿")
+    );
+    let status_after_full = send_request(&sock, IpcRequest::Status).unwrap();
+    assert_eq!(status_after_full.status.unwrap().phase, SessionPhase::Idle);
+
+    stop.store(true, Ordering::Release);
+    srv.join().unwrap();
+    rt.shutdown();
+}
+
+#[test]
+fn risk_flagged_entity_value_swap_blocks_quick_paste_and_lands_in_pending_capsule() {
+    let sink = CollectingUiSink::new();
+    let audio = FakeAudioCapture::with_chunks(speech_pcm());
+    let asr = FakeAsrEngine::returning("staging 15 秒，prod 50 秒");
+    let polish = FakePolishProvider::returning("staging 50 秒，prod 15 秒");
+    let delivery = FakeDeliveryBackend::new();
+
+    let cfg = Config {
+        quick_paste_enabled: true,
+        ..Config::default()
+    };
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        audio: Arc::new(audio),
+        asr: Arc::new(asr),
+        polish: Some(Arc::new(polish)),
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: sink.clone(),
+        clock: Arc::new(|| 1_000),
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+
+    let pending = sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(
+            s,
+            UiSnapshot::CapsulePending {
+                risk_flagged: true,
+                ..
+            }
+        )
+    });
+    assert!(matches!(
+        pending,
+        UiSnapshot::CapsulePending {
+            risk_flagged: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        delivery.paste_count(),
+        0,
+        "risk-flagged draft must never auto-paste"
+    );
+}
+
+#[test]
+fn cancel_during_processing_discards_late_asr_result() {
+    let sink = CollectingUiSink::new();
+    let audio = FakeAudioCapture::with_chunks(speech_pcm());
+    let release_asr = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate = Arc::clone(&release_asr);
+    let asr = FakeAsrEngine::from_fn(move |_| {
+        let (lock, cv) = &*gate;
+        let mut ready = lock.lock().unwrap();
+        while !*ready {
+            ready = cv.wait(ready).unwrap();
+        }
+        Ok("不应该出现的迟到转写".to_owned())
+    });
+    let delivery = FakeDeliveryBackend::new();
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: Config {
+            quick_paste_enabled: true,
+            ..Config::default()
+        },
+        audio: Arc::new(audio),
+        asr: Arc::new(asr),
+        polish: None,
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: sink.clone(),
+        clock: Arc::new(|| 500),
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::CapsuleProcessing)
+    });
+
+    // Cancel while ASR is blocked.
+    assert_eq!(rt.handle_ipc(IpcRequest::Cancel).exit_code, EXIT_OK);
+    assert_eq!(
+        rt.handle_ipc(IpcRequest::Status).status.unwrap().phase,
+        SessionPhase::Idle
+    );
+
+    // Release delayed ASR result; it MUST be discarded.
+    {
+        let (lock, cv) = &*release_asr;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    thread::sleep(Duration::from_millis(80));
+
+    assert_eq!(
+        rt.handle_ipc(IpcRequest::Status).status.unwrap().phase,
+        SessionPhase::Idle
+    );
+    assert_eq!(delivery.paste_count(), 0);
+    assert!(!sink.all().iter().any(|s| matches!(
+        s,
+        UiSnapshot::CapsulePending { .. } | UiSnapshot::ExpandedDraftBar { .. }
+    )));
+}
+
+#[test]
+fn dispatched_quick_paste_retains_recent_draft_and_blocks_duplicate_paste() {
+    let sink = CollectingUiSink::new();
+    let audio = FakeAudioCapture::with_chunks(speech_pcm());
+    let asr = FakeAsrEngine::returning("安全快投文本");
+    let delivery = FakeDeliveryBackend::new();
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: Config {
+            quick_paste_enabled: true,
+            ..Config::default()
+        },
+        audio: Arc::new(audio),
+        asr: Arc::new(asr),
+        polish: None,
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: sink.clone(),
+        clock: Arc::new(|| 1_000),
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::CapsuleDispatched { .. })
+    });
+    assert_eq!(delivery.paste_count(), 1);
+
+    // Show recovers recent_draft with delivery_attempts >= 1.
+    assert_eq!(rt.handle_ipc(IpcRequest::Show).exit_code, EXIT_OK);
+    let expanded = sink.wait_for(Duration::from_secs(1), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { delivery_attempts, .. } if *delivery_attempts >= 1)
+    });
+    assert!(matches!(
+        expanded,
+        UiSnapshot::ExpandedDraftBar {
+            delivery_attempts: 1,
+            ..
+        }
+    ));
+
+    // Requesting paste again MUST be blocked without emitting a second Ctrl+V.
+    let blocked = rt.handle_ipc(IpcRequest::Paste);
+    assert_eq!(blocked.exit_code, EXIT_BLOCKED);
+    assert_eq!(delivery.paste_count(), 1);
+}
+
+#[test]
+fn lock_screen_while_editing_clears_draft_and_hides_ui() {
+    let sink = CollectingUiSink::new();
+    let audio = FakeAudioCapture::with_chunks(speech_pcm());
+    let asr = FakeAsrEngine::returning("隐私草稿");
+    let delivery = FakeDeliveryBackend::new();
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: Config::default(),
+        audio: Arc::new(audio),
+        asr: Arc::new(asr),
+        polish: None,
+        delivery: Arc::new(delivery),
+        ui_sink: sink.clone(),
+        clock: Arc::new(|| 2_000),
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::CapsulePending { .. })
+    });
+    assert_eq!(rt.handle_ipc(IpcRequest::Show).exit_code, EXIT_OK);
+    rt.handle_ui_command(UiCommand::SetEditing(true));
+
+    // Lock screen / sensitive signal clears immediately despite editing = true.
+    rt.handle_ui_command(UiCommand::SensitiveOrLock);
+    assert_eq!(
+        rt.handle_ipc(IpcRequest::Status).status.unwrap().phase,
+        SessionPhase::Idle
+    );
+    assert!(matches!(sink.all().last(), Some(UiSnapshot::Hidden)));
+    assert_eq!(rt.handle_ipc(IpcRequest::Show).exit_code, EXIT_BLOCKED);
+}

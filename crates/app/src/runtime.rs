@@ -1,0 +1,1104 @@
+//! Headless daemon runtime orchestrator and Unix Domain Socket IPC server.
+//!
+//! Strictly decoupled from GTK4 so the entire recording -> ASR -> polish -> risk
+//! -> delivery / pending draft lifecycle can be integration-tested offline.
+
+use std::fmt;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use miaotype_asr::AsrEngine;
+use miaotype_audio::{
+    AudioCapture, AudioEvent, CaptureHandle, SilenceConfig, analyze_and_trim_audio,
+};
+use miaotype_core::{
+    Action, BlockedReason, Config, Event, Notice, PolishProvider, SessionError, SessionId,
+    SessionPhase, SessionStateMachine, StateMachineConfig, run_pipeline,
+};
+use miaotype_delivery::{DeliveryBackend, WindowRef};
+use miaotype_ipc::{IpcRequest, IpcResponse};
+
+const NOTICE_DURATION_MS: u64 = 2_200;
+const ACCEPT_POLL_MS: u64 = 50;
+
+/// Typed view state pushed from [`DaemonRuntime`] to the UI layer.
+#[derive(Clone, PartialEq)]
+pub enum UiSnapshot {
+    Hidden,
+    CapsuleRecording {
+        elapsed_secs: u64,
+        rms: f32,
+    },
+    CapsuleProcessing,
+    CapsuleDispatched {
+        remaining_ttl_secs: u64,
+    },
+    /// Strictly hides draft text until the user explicitly expands it.
+    CapsulePending {
+        remaining_ttl_secs: u64,
+        risk_flagged: bool,
+    },
+    ExpandedDraftBar {
+        text: String,
+        original_text: String,
+        showing_original: bool,
+        risk_summaries: Vec<String>,
+        remaining_ttl_secs: u64,
+        editing: bool,
+        delivery_attempts: u8,
+    },
+    CapsuleNotice {
+        text: String,
+    },
+}
+
+impl fmt::Debug for UiSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hidden => f.write_str("Hidden"),
+            Self::CapsuleRecording { elapsed_secs, rms } => f
+                .debug_struct("CapsuleRecording")
+                .field("elapsed_secs", elapsed_secs)
+                .field("rms", rms)
+                .finish(),
+            Self::CapsuleProcessing => f.write_str("CapsuleProcessing"),
+            Self::CapsuleDispatched { remaining_ttl_secs } => f
+                .debug_struct("CapsuleDispatched")
+                .field("remaining_ttl_secs", remaining_ttl_secs)
+                .finish(),
+            Self::CapsulePending {
+                remaining_ttl_secs,
+                risk_flagged,
+            } => f
+                .debug_struct("CapsulePending")
+                .field("remaining_ttl_secs", remaining_ttl_secs)
+                .field("risk_flagged", risk_flagged)
+                .finish(),
+            Self::ExpandedDraftBar {
+                text,
+                original_text,
+                showing_original,
+                risk_summaries,
+                remaining_ttl_secs,
+                editing,
+                delivery_attempts,
+            } => f
+                .debug_struct("ExpandedDraftBar")
+                .field("text_chars", &text.chars().count())
+                .field("original_chars", &original_text.chars().count())
+                .field("showing_original", showing_original)
+                .field("risk_count", &risk_summaries.len())
+                .field("remaining_ttl_secs", remaining_ttl_secs)
+                .field("editing", editing)
+                .field("delivery_attempts", delivery_attempts)
+                .finish(),
+            Self::CapsuleNotice { text } => f
+                .debug_struct("CapsuleNotice")
+                .field("text_chars", &text.chars().count())
+                .finish(),
+        }
+    }
+}
+
+/// Sink receiving typed UI snapshots from the runtime (GTK4 bridge or headless test collector).
+pub trait UiSink: Send + Sync {
+    fn send(&self, snapshot: UiSnapshot);
+}
+
+/// No-op UI sink for pure headless daemon runs.
+#[derive(Debug, Default)]
+pub struct NoopUiSink;
+
+impl UiSink for NoopUiSink {
+    fn send(&self, _snapshot: UiSnapshot) {}
+}
+
+/// User actions sent from the UI back into [`DaemonRuntime`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum UiCommand {
+    Cancel,
+    Show,
+    /// Hide the expanded draft bar so the user can return to the target window and
+    /// run `miaotype paste` (never sends Ctrl+V while the draft bar holds focus).
+    CollapseForPaste,
+    Discard,
+    ToggleView,
+    SetEditing(bool),
+    UpdateText(String),
+    CopySelection,
+    CopyFull,
+    SensitiveOrLock,
+}
+
+/// Monotonic millisecond clock seam for deterministic tests.
+pub type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+pub fn default_monotonic_clock() -> ClockFn {
+    let origin = Instant::now();
+    Arc::new(move || origin.elapsed().as_millis() as u64)
+}
+
+/// Dependencies bundled to construct a [`DaemonRuntime`].
+pub struct RuntimeDeps {
+    pub config: Config,
+    pub audio: Arc<dyn AudioCapture>,
+    pub asr: Arc<dyn AsrEngine>,
+    pub polish: Option<Arc<dyn PolishProvider>>,
+    pub delivery: Arc<dyn DeliveryBackend>,
+    pub ui_sink: Arc<dyn UiSink>,
+    pub clock: ClockFn,
+}
+
+struct RuntimeInner {
+    config: Config,
+    state_machine: SessionStateMachine,
+    active_capture: Option<(SessionId, CaptureHandle)>,
+    start_window: Option<WindowRef>,
+    expanded: bool,
+    transient_notice: Option<(String, u64)>,
+}
+
+/// Thread-safe runtime orchestrator driving `SessionStateMachine`, backends, IPC, and UI.
+#[derive(Clone)]
+pub struct DaemonRuntime {
+    inner: Arc<Mutex<RuntimeInner>>,
+    audio: Arc<dyn AudioCapture>,
+    asr: Arc<dyn AsrEngine>,
+    polish: Option<Arc<dyn PolishProvider>>,
+    delivery: Arc<dyn DeliveryBackend>,
+    ui_sink: Arc<dyn UiSink>,
+    clock: ClockFn,
+    live_rms_bits: Arc<AtomicU32>,
+}
+
+impl DaemonRuntime {
+    pub fn new(deps: RuntimeDeps) -> Self {
+        let sm_cfg = StateMachineConfig {
+            recording_max_ms: deps.config.recording_max_secs.saturating_mul(1_000),
+            draft_ttl_ms: deps.config.draft_ttl_secs.saturating_mul(1_000),
+        };
+        Self {
+            inner: Arc::new(Mutex::new(RuntimeInner {
+                config: deps.config,
+                state_machine: SessionStateMachine::new(sm_cfg),
+                active_capture: None,
+                start_window: None,
+                expanded: false,
+                transient_notice: None,
+            })),
+            audio: deps.audio,
+            asr: deps.asr,
+            polish: deps.polish,
+            delivery: deps.delivery,
+            ui_sink: deps.ui_sink,
+            clock: deps.clock,
+            live_rms_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+        }
+    }
+
+    /// Current monotonic timestamp in ms.
+    fn now_ms(&self) -> u64 {
+        (self.clock)()
+    }
+
+    /// Current live RMS energy in `[0.0, 1.0]`.
+    fn current_rms(&self) -> f32 {
+        f32::from_bits(self.live_rms_bits.load(Ordering::Acquire)).clamp(0.0, 1.0)
+    }
+
+    /// Handle one IPC request and return a non-sensitive [`IpcResponse`].
+    pub fn handle_ipc(&self, request: IpcRequest) -> IpcResponse {
+        match request {
+            IpcRequest::Ping => {
+                let now = self.now_ms();
+                let inner = self.inner.lock().unwrap();
+                IpcResponse::ok_status(inner.state_machine.snapshot(now))
+            }
+            IpcRequest::Status => {
+                let now = self.now_ms();
+                let mut inner = self.inner.lock().unwrap();
+                let _ = inner.state_machine.handle(Event::Tick { now_ms: now });
+                let snap = inner.state_machine.snapshot(now);
+                IpcResponse::ok_status(snap)
+            }
+            IpcRequest::Start => self.trigger_start(false),
+            IpcRequest::Toggle => self.trigger_start(true),
+            IpcRequest::Stop => self.trigger_stop(),
+            IpcRequest::Cancel => {
+                self.trigger_cancel();
+                let now = self.now_ms();
+                let inner = self.inner.lock().unwrap();
+                IpcResponse::ok_notice(Notice::Cancelled, Some(inner.state_machine.snapshot(now)))
+            }
+            IpcRequest::Show => self.trigger_show(),
+            IpcRequest::Paste => self.trigger_paste(),
+            IpcRequest::Discard => self.trigger_discard(),
+        }
+    }
+
+    /// Handle a user action originated from the GTK4 UI or a test harness.
+    pub fn handle_ui_command(&self, cmd: UiCommand) {
+        match cmd {
+            UiCommand::Cancel => self.trigger_cancel(),
+            UiCommand::Show => {
+                let _ = self.trigger_show();
+            }
+            UiCommand::CollapseForPaste => {
+                let now = self.now_ms();
+                let snap = {
+                    let mut inner = self.inner.lock().unwrap();
+                    let _ = inner.state_machine.handle(Event::DraftSetEditing {
+                        now_ms: now,
+                        editing: false,
+                    });
+                    inner.expanded = false;
+                    inner.transient_notice = Some((
+                        "已收起草稿 · 切回目标后按 miaotype paste".to_owned(),
+                        now.saturating_add(NOTICE_DURATION_MS),
+                    ));
+                    build_ui_snapshot(&inner, now, self.current_rms())
+                };
+                self.ui_sink.send(snap);
+            }
+            UiCommand::Discard => {
+                let _ = self.trigger_discard();
+            }
+            UiCommand::ToggleView => {
+                let now = self.now_ms();
+                let snap = {
+                    let mut inner = self.inner.lock().unwrap();
+                    let actions = inner
+                        .state_machine
+                        .handle(Event::DraftToggleView { now_ms: now });
+                    apply_notice_actions(&mut inner, &actions, now);
+                    build_ui_snapshot(&inner, now, self.current_rms())
+                };
+                self.ui_sink.send(snap);
+            }
+            UiCommand::SetEditing(editing) => {
+                let now = self.now_ms();
+                let snap = {
+                    let mut inner = self.inner.lock().unwrap();
+                    let actions = inner.state_machine.handle(Event::DraftSetEditing {
+                        now_ms: now,
+                        editing,
+                    });
+                    apply_notice_actions(&mut inner, &actions, now);
+                    build_ui_snapshot(&inner, now, self.current_rms())
+                };
+                self.ui_sink.send(snap);
+            }
+            UiCommand::UpdateText(text) => {
+                let now = self.now_ms();
+                let snap = {
+                    let mut inner = self.inner.lock().unwrap();
+                    let actions = inner
+                        .state_machine
+                        .handle(Event::DraftUpdateText { now_ms: now, text });
+                    apply_notice_actions(&mut inner, &actions, now);
+                    build_ui_snapshot(&inner, now, self.current_rms())
+                };
+                self.ui_sink.send(snap);
+            }
+            UiCommand::CopySelection => {
+                let now = self.now_ms();
+                let snap = {
+                    let mut inner = self.inner.lock().unwrap();
+                    let actions = inner
+                        .state_machine
+                        .handle(Event::DraftCopySelection { now_ms: now });
+                    apply_notice_actions(&mut inner, &actions, now);
+                    build_ui_snapshot(&inner, now, self.current_rms())
+                };
+                self.ui_sink.send(snap);
+            }
+            UiCommand::CopyFull => self.trigger_copy_full(),
+            UiCommand::SensitiveOrLock => self.trigger_sensitive_or_lock(),
+        }
+    }
+
+    /// Advance timers (60s recording limit, 60s draft TTL, transient notice expiry).
+    pub fn tick(&self) {
+        let now = self.now_ms();
+        let (stop_capture, snap) = {
+            let mut inner = self.inner.lock().unwrap();
+            let actions = inner.state_machine.handle(Event::Tick { now_ms: now });
+            let mut stop_capture = None;
+            let mut start_proc = None;
+            for action in &actions {
+                match action {
+                    Action::StopAudioCapture { session_id } => {
+                        if let Some((cap_id, handle)) = inner.active_capture.take()
+                            && cap_id == *session_id
+                        {
+                            stop_capture = Some((*session_id, handle));
+                        }
+                    }
+                    Action::StartProcessing { session_id } => {
+                        start_proc = Some(*session_id);
+                    }
+                    Action::ClearMemory => {
+                        inner.expanded = false;
+                        inner.start_window = None;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((_, expires_at)) = &inner.transient_notice
+                && now >= *expires_at
+            {
+                inner.transient_notice = None;
+            }
+            apply_notice_actions(&mut inner, &actions, now);
+            let snap = build_ui_snapshot(&inner, now, self.current_rms());
+            ((stop_capture, start_proc), snap)
+        };
+
+        self.ui_sink.send(snap);
+
+        if let (Some((sid, handle)), Some(proc_sid)) = stop_capture {
+            if sid == proc_sid {
+                self.finish_capture_and_spawn_processing(sid, handle);
+            } else {
+                drop(handle);
+            }
+        } else if let Some((_, handle)) = stop_capture.0 {
+            drop(handle);
+        }
+    }
+
+    /// Stop active capture, clear in-memory drafts, and hide the UI.
+    pub fn shutdown(&self) {
+        let handle = {
+            let mut inner = self.inner.lock().unwrap();
+            let _ = inner.state_machine.handle(Event::SensitiveOrLock {
+                now_ms: self.now_ms(),
+            });
+            inner.expanded = false;
+            inner.start_window = None;
+            inner.transient_notice = None;
+            inner.active_capture.take().map(|(_, h)| h)
+        };
+        drop(handle);
+        self.live_rms_bits
+            .store(0.0f32.to_bits(), Ordering::Release);
+        self.ui_sink.send(UiSnapshot::Hidden);
+    }
+
+    /// Serve newline-delimited JSON IPC requests on a local Unix socket until `stop_flag` is set.
+    pub fn serve_unix_socket(
+        &self,
+        socket_path: &Path,
+        stop_flag: Arc<AtomicBool>,
+    ) -> io::Result<()> {
+        if let Some(parent) = socket_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let _ = std::fs::remove_file(socket_path);
+
+        let listener = UnixListener::bind(socket_path)?;
+        listener.set_nonblocking(true)?;
+
+        while !stop_flag.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = self.handle_client_stream(stream);
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(ACCEPT_POLL_MS));
+                }
+                Err(_) if stop_flag.load(Ordering::Acquire) => break,
+                Err(err) => {
+                    let _ = std::fs::remove_file(socket_path);
+                    return Err(err);
+                }
+            }
+        }
+
+        let _ = std::fs::remove_file(socket_path);
+        Ok(())
+    }
+
+    /// Emit the current [`UiSnapshot`] to the configured [`UiSink`] (used on startup/demo).
+    pub fn emit_current_snapshot(&self) {
+        let now = self.now_ms();
+        let snap = {
+            let inner = self.inner.lock().unwrap();
+            build_ui_snapshot(&inner, now, self.current_rms())
+        };
+        self.ui_sink.send(snap);
+    }
+
+    fn handle_client_stream(&self, stream: UnixStream) -> io::Result<()> {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+
+        let mut reader = BufReader::new(&stream);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let response = match serde_json::from_str::<IpcRequest>(line.trim_end()) {
+            Ok(req) => self.handle_ipc(req),
+            Err(err) => IpcResponse::error(format!("invalid ipc request: {err}")),
+        };
+        let mut payload = serde_json::to_vec(&response)?;
+        payload.push(b'\n');
+        let mut writer = &stream;
+        writer.write_all(&payload)?;
+        writer.flush()
+    }
+
+    fn trigger_start(&self, is_toggle: bool) -> IpcResponse {
+        // Capture starting window reference outside the lock.
+        let win_ref = self.delivery.capture_window_ref();
+        let now = self.now_ms();
+
+        let (actions, status_after, snap) = {
+            let mut inner = self.inner.lock().unwrap();
+            let ev = if is_toggle {
+                Event::Toggle {
+                    now_ms: now,
+                    preflight: Ok(()),
+                }
+            } else {
+                Event::Start {
+                    now_ms: now,
+                    preflight: Ok(()),
+                }
+            };
+            let actions = inner.state_machine.handle(ev);
+            if actions
+                .iter()
+                .any(|a| matches!(a, Action::StartAudioCapture { .. }))
+            {
+                inner.start_window = win_ref;
+                inner.expanded = false;
+                inner.transient_notice = None;
+                self.live_rms_bits
+                    .store(0.0f32.to_bits(), Ordering::Release);
+            }
+            apply_notice_actions(&mut inner, &actions, now);
+            let snap = build_ui_snapshot(&inner, now, self.current_rms());
+            (actions, inner.state_machine.snapshot(now), snap)
+        };
+        self.ui_sink.send(snap);
+
+        // If toggle stopped an active recording, finish capture & spawn worker.
+        if actions
+            .iter()
+            .any(|a| matches!(a, Action::StopAudioCapture { .. }))
+        {
+            let stopped = {
+                let mut inner = self.inner.lock().unwrap();
+                inner.active_capture.take()
+            };
+            if let Some((sid, handle)) = stopped {
+                self.finish_capture_and_spawn_processing(sid, handle);
+            }
+            return IpcResponse::ok_notice(Notice::Processing, Some(status_after));
+        }
+
+        // If start was blocked (Busy / PendingDraftExists / etc.), return EXIT_BLOCKED.
+        if let Some(Action::Notify(notice @ Notice::Blocked(reason))) = actions
+            .iter()
+            .find(|a| matches!(a, Action::Notify(Notice::Blocked(_))))
+        {
+            let msg = match reason {
+                BlockedReason::Busy => "busy: another session is active",
+                BlockedReason::PendingDraftExists => {
+                    "pending draft exists: show, copy, or discard it first"
+                }
+                BlockedReason::SensitiveOrLocked => "blocked: sensitive context or locked session",
+                BlockedReason::ModelNotReady => "blocked: ASR model not ready",
+                BlockedReason::AudioUnavailable => "blocked: audio capture unavailable",
+            };
+            return IpcResponse::blocked(*notice, msg, Some(status_after));
+        }
+
+        // Otherwise, start audio capture if requested.
+        if let Some(Action::StartAudioCapture { session_id }) = actions
+            .iter()
+            .find(|a| matches!(a, Action::StartAudioCapture { .. }))
+        {
+            let session_id = *session_id;
+            let rt_cb = self.clone();
+            let rms_bits = Arc::clone(&self.live_rms_bits);
+            let start_res = self.audio.start(Box::new(move |event| match event {
+                AudioEvent::FirstFrame => {
+                    let frame_now = rt_cb.now_ms();
+                    let snap = {
+                        let mut inner = rt_cb.inner.lock().unwrap();
+                        let _ = inner.state_machine.handle(Event::FirstAudioFrame {
+                            session_id,
+                            now_ms: frame_now,
+                        });
+                        build_ui_snapshot(&inner, frame_now, rt_cb.current_rms())
+                    };
+                    rt_cb.ui_sink.send(snap);
+                }
+                AudioEvent::Level { rms } => {
+                    rms_bits.store(rms.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+                }
+            }));
+
+            match start_res {
+                Ok(handle) => {
+                    let mut stale_handle = None;
+                    {
+                        let mut inner = self.inner.lock().unwrap();
+                        let snap = inner.state_machine.snapshot(self.now_ms());
+                        if snap.active_session_id == Some(session_id)
+                            && matches!(
+                                snap.phase,
+                                SessionPhase::Preparing | SessionPhase::Recording
+                            )
+                        {
+                            inner.active_capture = Some((session_id, handle));
+                        } else {
+                            stale_handle = Some(handle);
+                        }
+                    }
+                    drop(stale_handle);
+                    let now2 = self.now_ms();
+                    let inner = self.inner.lock().unwrap();
+                    return IpcResponse::ok_notice(
+                        Notice::Preparing,
+                        Some(inner.state_machine.snapshot(now2)),
+                    );
+                }
+                Err(_) => {
+                    let err_now = self.now_ms();
+                    let (snap, status) = {
+                        let mut inner = self.inner.lock().unwrap();
+                        let err_actions = inner.state_machine.handle(Event::RecordingError {
+                            session_id,
+                            now_ms: err_now,
+                            error: SessionError::AudioDeviceError,
+                        });
+                        inner.start_window = None;
+                        apply_notice_actions(&mut inner, &err_actions, err_now);
+                        (
+                            build_ui_snapshot(&inner, err_now, 0.0),
+                            inner.state_machine.snapshot(err_now),
+                        )
+                    };
+                    self.ui_sink.send(snap);
+                    return IpcResponse::blocked(
+                        Notice::SessionError(SessionError::AudioDeviceError),
+                        "audio capture failed to start",
+                        Some(status),
+                    );
+                }
+            }
+        }
+
+        IpcResponse::ok_status(status_after)
+    }
+
+    fn trigger_stop(&self) -> IpcResponse {
+        let now = self.now_ms();
+        let (handle_opt, status, snap) = {
+            let mut inner = self.inner.lock().unwrap();
+            let actions = inner.state_machine.handle(Event::Stop { now_ms: now });
+            let mut handle_opt = None;
+            if let Some(Action::StopAudioCapture { session_id }) = actions
+                .iter()
+                .find(|a| matches!(a, Action::StopAudioCapture { .. }))
+                && let Some((cap_id, handle)) = inner.active_capture.take()
+                && cap_id == *session_id
+            {
+                handle_opt = Some((*session_id, handle));
+            }
+            apply_notice_actions(&mut inner, &actions, now);
+            (
+                handle_opt,
+                inner.state_machine.snapshot(now),
+                build_ui_snapshot(&inner, now, 0.0),
+            )
+        };
+        self.ui_sink.send(snap);
+
+        if let Some((sid, handle)) = handle_opt {
+            self.finish_capture_and_spawn_processing(sid, handle);
+            return IpcResponse::ok_notice(Notice::Processing, Some(status));
+        }
+
+        IpcResponse::ok_status(status)
+    }
+
+    fn trigger_cancel(&self) {
+        let now = self.now_ms();
+        let (handle, snap) = {
+            let mut inner = self.inner.lock().unwrap();
+            let actions = inner.state_machine.handle(Event::Cancel { now_ms: now });
+            let handle = inner.active_capture.take().map(|(_, h)| h);
+            inner.expanded = false;
+            inner.start_window = None;
+            apply_notice_actions(&mut inner, &actions, now);
+            (handle, build_ui_snapshot(&inner, now, 0.0))
+        };
+        drop(handle);
+        self.live_rms_bits
+            .store(0.0f32.to_bits(), Ordering::Release);
+        self.ui_sink.send(snap);
+    }
+
+    fn trigger_sensitive_or_lock(&self) {
+        let now = self.now_ms();
+        let (handle, snap) = {
+            let mut inner = self.inner.lock().unwrap();
+            let actions = inner
+                .state_machine
+                .handle(Event::SensitiveOrLock { now_ms: now });
+            let handle = inner.active_capture.take().map(|(_, h)| h);
+            inner.expanded = false;
+            inner.start_window = None;
+            inner.transient_notice = None;
+            apply_notice_actions(&mut inner, &actions, now);
+            (handle, UiSnapshot::Hidden)
+        };
+        drop(handle);
+        self.live_rms_bits
+            .store(0.0f32.to_bits(), Ordering::Release);
+        self.ui_sink.send(snap);
+    }
+
+    fn trigger_show(&self) -> IpcResponse {
+        let now = self.now_ms();
+        let (resp, snap) = {
+            let mut inner = self.inner.lock().unwrap();
+            let _ = inner.state_machine.handle(Event::Tick { now_ms: now });
+            if inner.state_machine.pending_draft().is_some() {
+                inner.expanded = true;
+                inner.transient_notice = None;
+                let snap = build_ui_snapshot(&inner, now, 0.0);
+                let status = inner.state_machine.snapshot(now);
+                (IpcResponse::ok_status(status), Some(snap))
+            } else if inner.state_machine.recent_draft().is_some() {
+                let actions = inner
+                    .state_machine
+                    .handle(Event::OpenRecentDraft { now_ms: now });
+                if inner.state_machine.pending_draft().is_some() {
+                    inner.expanded = true;
+                    inner.transient_notice = None;
+                    let snap = build_ui_snapshot(&inner, now, 0.0);
+                    let status = inner.state_machine.snapshot(now);
+                    (IpcResponse::ok_status(status), Some(snap))
+                } else {
+                    apply_notice_actions(&mut inner, &actions, now);
+                    let status = inner.state_machine.snapshot(now);
+                    let snap = build_ui_snapshot(&inner, now, 0.0);
+                    (
+                        IpcResponse::blocked(
+                            Notice::DraftExpired,
+                            "recent draft expired",
+                            Some(status),
+                        ),
+                        Some(snap),
+                    )
+                }
+            } else {
+                let status = inner.state_machine.snapshot(now);
+                (
+                    IpcResponse::blocked(Notice::DraftDiscarded, "no draft to show", Some(status)),
+                    None,
+                )
+            }
+        };
+        if let Some(snap) = snap {
+            self.ui_sink.send(snap);
+        }
+        resp
+    }
+
+    fn trigger_discard(&self) -> IpcResponse {
+        let now = self.now_ms();
+        let (resp, snap) = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.state_machine.pending_draft().is_none() {
+                let status = inner.state_machine.snapshot(now);
+                (
+                    IpcResponse::blocked(
+                        Notice::DraftDiscarded,
+                        "no pending draft to discard",
+                        Some(status),
+                    ),
+                    None,
+                )
+            } else {
+                let actions = inner
+                    .state_machine
+                    .handle(Event::DraftDiscard { now_ms: now });
+                inner.expanded = false;
+                inner.start_window = None;
+                apply_notice_actions(&mut inner, &actions, now);
+                let status = inner.state_machine.snapshot(now);
+                let snap = build_ui_snapshot(&inner, now, 0.0);
+                (
+                    IpcResponse::ok_notice(Notice::DraftDiscarded, Some(status)),
+                    Some(snap),
+                )
+            }
+        };
+        if let Some(snap) = snap {
+            self.ui_sink.send(snap);
+        }
+        resp
+    }
+
+    fn trigger_copy_full(&self) {
+        let text_opt = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .state_machine
+                .pending_draft()
+                .map(|d| d.active_text().to_owned())
+        };
+        let Some(text) = text_opt else {
+            return;
+        };
+        let copy_res = self.delivery.copy_to_clipboard(&text);
+        let now = self.now_ms();
+        let snap = {
+            let mut inner = self.inner.lock().unwrap();
+            let ev = if copy_res.is_ok() {
+                Event::DraftCopyFullSucceeded { now_ms: now }
+            } else {
+                Event::DraftCopyFullFailed { now_ms: now }
+            };
+            let actions = inner.state_machine.handle(ev);
+            if copy_res.is_ok() {
+                inner.expanded = false;
+                inner.start_window = None;
+            }
+            apply_notice_actions(&mut inner, &actions, now);
+            build_ui_snapshot(&inner, now, 0.0)
+        };
+        self.ui_sink.send(snap);
+    }
+
+    fn trigger_paste(&self) -> IpcResponse {
+        let (quick_paste_enabled, start_window) = {
+            let inner = self.inner.lock().unwrap();
+            if inner.state_machine.pending_draft().is_none() {
+                let status = inner.state_machine.snapshot(self.now_ms());
+                return IpcResponse::blocked(
+                    Notice::DraftDiscarded,
+                    "no pending draft to paste",
+                    Some(status),
+                );
+            }
+            (inner.config.quick_paste_enabled, inner.start_window)
+        };
+
+        // Re-check target window & clipboard outside the lock before single paste attempt.
+        let plan = self
+            .delivery
+            .evaluate_preconditions(quick_paste_enabled, start_window.as_ref());
+        let now = self.now_ms();
+        let (paste_cmd, blocked_notice, status, snap) = {
+            let mut inner = self.inner.lock().unwrap();
+            let actions = inner.state_machine.handle(Event::DraftRequestPaste {
+                now_ms: now,
+                delivery_plan: plan,
+            });
+            let paste_cmd = actions.iter().find_map(|a| match a {
+                Action::AttemptSinglePaste { session_id, text } => {
+                    Some((*session_id, text.clone()))
+                }
+                _ => None,
+            });
+            let blocked_notice = actions.iter().find_map(|a| match a {
+                Action::Notify(n @ Notice::PasteBlockedKeptDraft(_)) => Some(*n),
+                _ => None,
+            });
+            if paste_cmd.is_some() {
+                inner.expanded = false;
+            }
+            apply_notice_actions(&mut inner, &actions, now);
+            (
+                paste_cmd,
+                blocked_notice,
+                inner.state_machine.snapshot(now),
+                build_ui_snapshot(&inner, now, 0.0),
+            )
+        };
+        self.ui_sink.send(snap);
+
+        if let Some((session_id, text)) = paste_cmd {
+            let outcome = self.delivery.attempt_single_paste(&text);
+            let done_now = self.now_ms();
+            let (final_notice, final_status, final_snap) = {
+                let mut inner = self.inner.lock().unwrap();
+                let done_actions = inner.state_machine.handle(Event::DeliveryFinished {
+                    session_id,
+                    now_ms: done_now,
+                    outcome,
+                });
+                if inner.state_machine.phase() == SessionPhase::Idle {
+                    inner.start_window = None;
+                }
+                apply_notice_actions(&mut inner, &done_actions, done_now);
+                let final_notice = done_actions.iter().find_map(|a| match a {
+                    Action::Notify(n) => Some(*n),
+                    _ => None,
+                });
+                (
+                    final_notice,
+                    inner.state_machine.snapshot(done_now),
+                    build_ui_snapshot(&inner, done_now, 0.0),
+                )
+            };
+            self.ui_sink.send(final_snap);
+            return match final_notice {
+                Some(n) => IpcResponse::ok_notice(n, Some(final_status)),
+                None => IpcResponse::ok_status(final_status),
+            };
+        }
+
+        if let Some(notice) = blocked_notice {
+            return IpcResponse::blocked(
+                notice,
+                "paste preconditions not met; draft kept",
+                Some(status),
+            );
+        }
+
+        IpcResponse::ok_status(status)
+    }
+
+    fn finish_capture_and_spawn_processing(&self, session_id: SessionId, handle: CaptureHandle) {
+        let rt = self.clone();
+        thread::spawn(move || {
+            let raw_pcm = match handle.stop() {
+                Ok(samples) => samples,
+                Err(_) => {
+                    let now = rt.now_ms();
+                    let snap = {
+                        let mut inner = rt.inner.lock().unwrap();
+                        let actions = inner.state_machine.handle(Event::ProcessingFailed {
+                            session_id,
+                            now_ms: now,
+                            error: SessionError::AudioDeviceError,
+                        });
+                        apply_notice_actions(&mut inner, &actions, now);
+                        build_ui_snapshot(&inner, now, 0.0)
+                    };
+                    rt.ui_sink.send(snap);
+                    return;
+                }
+            };
+
+            let trimmed = analyze_and_trim_audio(&raw_pcm, SilenceConfig::default());
+            if trimmed.is_silence {
+                let now = rt.now_ms();
+                let snap = {
+                    let mut inner = rt.inner.lock().unwrap();
+                    let actions = inner.state_machine.handle(Event::ProcessingFailed {
+                        session_id,
+                        now_ms: now,
+                        error: SessionError::NoSpeechDetected,
+                    });
+                    apply_notice_actions(&mut inner, &actions, now);
+                    build_ui_snapshot(&inner, now, 0.0)
+                };
+                rt.ui_sink.send(snap);
+                return;
+            }
+
+            if !rt.is_active_processing(session_id) {
+                return;
+            }
+
+            let asr_text = match rt.asr.transcribe(&trimmed.samples) {
+                Ok(text) => text,
+                Err(_) => {
+                    let now = rt.now_ms();
+                    let snap = {
+                        let mut inner = rt.inner.lock().unwrap();
+                        let actions = inner.state_machine.handle(Event::ProcessingFailed {
+                            session_id,
+                            now_ms: now,
+                            error: SessionError::ModelError,
+                        });
+                        apply_notice_actions(&mut inner, &actions, now);
+                        build_ui_snapshot(&inner, now, 0.0)
+                    };
+                    rt.ui_sink.send(snap);
+                    return;
+                }
+            };
+
+            if !rt.is_active_processing(session_id) {
+                return;
+            }
+
+            let (glossary, quick_paste_enabled, start_window) = {
+                let inner = rt.inner.lock().unwrap();
+                (
+                    inner.config.glossary.clone(),
+                    inner.config.quick_paste_enabled,
+                    inner.start_window,
+                )
+            };
+            let pipeline = run_pipeline(&asr_text, &glossary, rt.polish.as_deref());
+            let delivery_plan = rt
+                .delivery
+                .evaluate_preconditions(quick_paste_enabled, start_window.as_ref());
+
+            let done_now = rt.now_ms();
+            let (paste_cmd, snap) = {
+                let mut inner = rt.inner.lock().unwrap();
+                let actions = inner.state_machine.handle(Event::ProcessingCompleted {
+                    session_id,
+                    now_ms: done_now,
+                    original_text: pipeline.original_text,
+                    candidate_text: pipeline.candidate_text,
+                    risk: pipeline.risk,
+                    degrade_reason: pipeline.degrade_reason,
+                    delivery_plan,
+                });
+                let paste_cmd = actions.iter().find_map(|a| match a {
+                    Action::AttemptSinglePaste { session_id, text } => {
+                        Some((*session_id, text.clone()))
+                    }
+                    _ => None,
+                });
+                apply_notice_actions(&mut inner, &actions, done_now);
+                (paste_cmd, build_ui_snapshot(&inner, done_now, 0.0))
+            };
+            rt.ui_sink.send(snap);
+
+            if let Some((sid, text)) = paste_cmd {
+                let outcome = rt.delivery.attempt_single_paste(&text);
+                let fin_now = rt.now_ms();
+                let fin_snap = {
+                    let mut inner = rt.inner.lock().unwrap();
+                    let actions = inner.state_machine.handle(Event::DeliveryFinished {
+                        session_id: sid,
+                        now_ms: fin_now,
+                        outcome,
+                    });
+                    if inner.state_machine.phase() == SessionPhase::Idle {
+                        inner.start_window = None;
+                    }
+                    apply_notice_actions(&mut inner, &actions, fin_now);
+                    build_ui_snapshot(&inner, fin_now, 0.0)
+                };
+                rt.ui_sink.send(fin_snap);
+            }
+        });
+    }
+
+    fn is_active_processing(&self, session_id: SessionId) -> bool {
+        let now = self.now_ms();
+        let inner = self.inner.lock().unwrap();
+        let snap = inner.state_machine.snapshot(now);
+        snap.phase == SessionPhase::Processing && snap.active_session_id == Some(session_id)
+    }
+}
+
+fn apply_notice_actions(inner: &mut RuntimeInner, actions: &[Action], now_ms: u64) {
+    for action in actions {
+        let Action::Notify(notice) = action else {
+            continue;
+        };
+        let msg = match notice {
+            Notice::Cancelled => Some("已取消"),
+            Notice::Blocked(BlockedReason::Busy) => Some("处理中 · 请稍候"),
+            Notice::Blocked(BlockedReason::PendingDraftExists) => {
+                Some("存在待取草稿 · 请先处理或丢弃")
+            }
+            Notice::Blocked(BlockedReason::SensitiveOrLocked) => Some("敏感场景已阻止"),
+            Notice::Blocked(BlockedReason::ModelNotReady) => Some("模型未就绪"),
+            Notice::Blocked(BlockedReason::AudioUnavailable) => Some("音频不可用"),
+            Notice::SessionError(SessionError::NoSpeechDetected) => Some("未检测到人声"),
+            Notice::SessionError(SessionError::AudioDeviceError) => Some("麦克风设备异常"),
+            Notice::SessionError(SessionError::ModelError) => Some("本地识别失败"),
+            Notice::RecordingLimitReached => Some("已达 60s 上限 · 转为待取草稿"),
+            Notice::DraftCopyFailedRetained => Some("复制失败 · 草稿已保留"),
+            Notice::SelectionCopiedRetained => Some("已复制选区 · 草稿保留"),
+            Notice::PasteUnknownNeedsCheck(_) => Some("粘贴状态未知 · 请确认或查看草稿"),
+            Notice::PasteBlockedKeptDraft(_) => Some("未满足粘贴条件 · 草稿已保留"),
+            Notice::DraftCopied => Some("已复制草稿"),
+            Notice::DraftDiscarded => Some("已丢弃草稿"),
+            Notice::DraftExpired => Some("草稿已到期清理"),
+            Notice::ClearedForPrivacy => None,
+            _ => None,
+        };
+        if let Some(text) = msg {
+            inner.transient_notice =
+                Some((text.to_owned(), now_ms.saturating_add(NOTICE_DURATION_MS)));
+        }
+    }
+}
+
+fn build_ui_snapshot(inner: &RuntimeInner, now_ms: u64, live_rms: f32) -> UiSnapshot {
+    let status = inner.state_machine.snapshot(now_ms);
+
+    // 1. Expanded draft bar takes precedence while a pending draft is open.
+    if inner.expanded
+        && let Some(draft) = inner.state_machine.pending_draft()
+    {
+        let risk_summaries = draft
+            .risk
+            .findings()
+            .iter()
+            .map(|f| f.summary().to_owned())
+            .collect();
+        return UiSnapshot::ExpandedDraftBar {
+            text: draft.active_text().to_owned(),
+            original_text: draft.original_text.clone(),
+            showing_original: draft.showing_original,
+            risk_summaries,
+            remaining_ttl_secs: draft.remaining_ttl_ms.div_ceil(1_000),
+            editing: draft.editing,
+            delivery_attempts: draft.delivery_attempts,
+        };
+    }
+
+    // 2. Active session capsules.
+    match status.phase {
+        // PRD §3.2: never show "recording" before the first audio frame arrives.
+        SessionPhase::Preparing => UiSnapshot::CapsuleNotice {
+            text: "准备中…".to_owned(),
+        },
+        SessionPhase::Recording => UiSnapshot::CapsuleRecording {
+            elapsed_secs: status.recording_elapsed_ms.unwrap_or(0) / 1_000,
+            rms: live_rms,
+        },
+        SessionPhase::Processing | SessionPhase::Delivering => UiSnapshot::CapsuleProcessing,
+        SessionPhase::PendingDraft => {
+            if let Some(draft) = inner.state_machine.pending_draft() {
+                UiSnapshot::CapsulePending {
+                    remaining_ttl_secs: draft.remaining_ttl_ms.div_ceil(1_000),
+                    risk_flagged: draft.risk.is_flagged(),
+                }
+            } else {
+                UiSnapshot::Hidden
+            }
+        }
+        SessionPhase::Idle => {
+            if let Some(recent) = inner.state_machine.recent_draft() {
+                return UiSnapshot::CapsuleDispatched {
+                    remaining_ttl_secs: recent.remaining_ttl_ms.div_ceil(1_000),
+                };
+            }
+            if let Some((text, expires_at)) = &inner.transient_notice
+                && now_ms < *expires_at
+            {
+                return UiSnapshot::CapsuleNotice { text: text.clone() };
+            }
+            UiSnapshot::Hidden
+        }
+    }
+}

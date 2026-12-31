@@ -1,0 +1,26 @@
+[package]
+name = "miaotype-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Single resident daemon (miaotyped) with headless runtime orchestration, Unix Socket IPC server, and optional GTK4/layer-shell UI."
+
+[[bin]]
+name = "miaotyped"
+path = "src/main.rs"
+
+[features]
+default = []
+layer-shell = ["dep:gtk4-layer-shell"]
+
+[dependencies]
+gtk4 = { version = "0.9", features = ["v4_12"] }
+gtk4-layer-shell = { version = "0.4", optional = true }
+miaotype-asr = { path = "../asr" }
+miaotype-audio = { path = "../audio" }
+miaotype-core = { path = "../core" }
+miaotype-delivery = { path = "../delivery" }
+miaotype-ipc = { path = "../ipc" }
+serde.workspace = true
+serde_json.workspace = true

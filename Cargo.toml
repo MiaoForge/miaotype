@@ -6,6 +6,7 @@ members = [
     "crates/asr",
     "crates/delivery",
     "crates/ipc",
+    "crates/app",
     "crates/cli",
     "crates/eval",
 ]
