@@ -37,6 +37,14 @@ contents:
     dst: /usr/share/doc/miaotype/miaotype-llm.service.example
     file_info:
       mode: 0644
+  - src: LICENSE-MIT
+    dst: /usr/share/licenses/miaotype/LICENSE-MIT
+    file_info:
+      mode: 0644
+  - src: LICENSE-APACHE
+    dst: /usr/share/licenses/miaotype/LICENSE-APACHE
+    file_info:
+      mode: 0644
 
 overrides:
   deb:

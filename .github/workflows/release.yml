@@ -116,6 +116,8 @@ jobs:
           install -m 0755 target/release/miaotyped "dist/${PACKAGE_DIR}/miaotyped"
           install -m 0644 config.example.toml "dist/${PACKAGE_DIR}/config.example.toml"
           install -m 0644 README.md "dist/${PACKAGE_DIR}/README.md"
+          install -m 0644 LICENSE-MIT "dist/${PACKAGE_DIR}/LICENSE-MIT"
+          install -m 0644 LICENSE-APACHE "dist/${PACKAGE_DIR}/LICENSE-APACHE"
           install -m 0644 assets/icons/miaotype.svg "dist/${PACKAGE_DIR}/assets/icons/miaotype.svg"
           install -m 0644 packaging/desktop/miaotype.desktop "dist/${PACKAGE_DIR}/packaging/desktop/miaotype.desktop"
           install -m 0644 packaging/systemd/*.example "dist/${PACKAGE_DIR}/packaging/systemd/"
@@ -138,7 +140,8 @@ jobs:
           mkdir -p AppDir/usr/bin \
                    AppDir/usr/share/applications \
                    AppDir/usr/share/icons/hicolor/scalable/apps \
-                   AppDir/usr/share/doc/miaotype
+                   AppDir/usr/share/doc/miaotype \
+                   AppDir/usr/share/licenses/miaotype
 
           install -m 0755 packaging/appimage/AppRun AppDir/AppRun
           install -m 0755 target/release/miaotype AppDir/usr/bin/miaotype
@@ -148,6 +151,8 @@ jobs:
           install -m 0644 assets/icons/miaotype.svg AppDir/usr/share/icons/hicolor/scalable/apps/miaotype.svg
           install -m 0644 config.example.toml AppDir/usr/share/doc/miaotype/config.example.toml
           install -m 0644 packaging/systemd/miaotype-llm.service.example AppDir/usr/share/doc/miaotype/miaotype-llm.service.example
+          install -m 0644 LICENSE-MIT AppDir/usr/share/licenses/miaotype/LICENSE-MIT
+          install -m 0644 LICENSE-APACHE AppDir/usr/share/licenses/miaotype/LICENSE-APACHE
 
           sed 's|^Exec=.*|Exec=AppRun|' packaging/desktop/miaotype.desktop > AppDir/miaotype.desktop
           install -m 0644 AppDir/miaotype.desktop AppDir/usr/share/applications/miaotype.desktop

@@ -53,6 +53,7 @@ MiaoType 只做一件事：**把你说的中英混排口语，稳妥地变成可
 - **改口可整理、关键意图有兜底**：合并明确的口语改口，同时比对数字、单位、否定词、约束词与实体配对；一旦发现可疑改动，立即转为待取草稿并展示原文对比，一键 `Tab` 即可切回原文。
 - **划词语音指令与本地快问**：选中文本后按 `右 Alt + Space` 即可口述翻译、改写或解释（只读系统选区，结果展开在草稿条中，绝不盲目覆盖原选区）；无选区时也可开启可选的本地离线快问。
 - **大词表可搜索字典 + 一键记词**：内置支持实时搜索、筛选（`全部` / `纠错` / `热词`）的统一字典视图；在草稿条改错词后可点 `+ 记词`，直出粘贴后 10 秒内复制改词也会轻提示记住，修改自动保存并即时生效。
+- **草稿条追说修改（`Alt+R`）与桌面深度集成**：待取草稿支持追说一句修改指令（仅限本地回环模型，取消无损恢复）；自带原生 SNI 系统托盘（内置 32×32 ARGB32 兜底图标）、Waybar JSON 状态流、麦克风选择与热插拔回退、真实 `systemd-logind` 锁屏清理以及可选 MPRIS 暂停与 XDG Portal 全局快捷键。
 - **6 页原生 GTK4 设置窗与在线更新**：包含「总览 / 表达风格 / 快捷键与指令 / 个人词表 / 本地模型 / 通用」，内置模型断点续传下载器、`systemd --user` 开机自启、环境自检以及手动触发的 SHA-256 校验更新器。
 
 ---
@@ -99,6 +100,7 @@ miaotype settings
 | `Enter` | 隐藏草稿条，等待焦点回到原窗口并复检安全后单次粘贴 |
 | `Shift + Enter` | 在草稿条内换行 |
 | `Tab` | 在整理版与说话原文之间一键切换 |
+| `Alt + R` | 在草稿条内追说一句修改指令（仅限本地回环模型） |
 | `Ctrl + C` | 有选区仅复制选区（保留草稿）；无选区复制全文并收起 |
 | `Esc` | 丢弃当前草稿并隐藏 |
 
@@ -137,7 +139,7 @@ miaotype settings
 | **CachyOS + Hyprland 0.57.2 + PipeWire** | **已实机验证**（`Qwen3-ASR 0.6B INT8` + `Qwen3-4B-Instruct-2507` Vulkan `llama-server`、原生 `send_shortcut` 单次快投、双窗焦点隔离、动态声波与一键记词热加载） |
 | **GNOME / KDE / Sway 等其他桌面** | **待实机验证**（无 `hyprctl` 时快投回退 `wtype`，缺少工具时自动保留待取草稿） |
 | **可选 `gtk4-layer-shell` 集成** | 默认关闭，未安装时自动降级为无边框浮窗；启用编译与实机待验证 |
-| **桌面锁屏自动清理监听** | 状态机清理逻辑与 `SIGINT`/`SIGTERM` 退出清零已实现；`systemd-logind` / Wayland 锁屏事件监听待后续版本接入 |
+| **桌面锁屏自动清理监听** | 已接入 `systemd-logind` 锁屏/休眠监听（先订后查、唤醒查询失败 fail-closed；无 systemd 环境静默降级）；更多桌面实机验证待补 |
 
 ### 隐私与安全承诺
 
@@ -149,9 +151,9 @@ miaotype settings
 
 ## 开发与评测
 
-- 自动化检查：`cargo test --workspace`（124 项测试：123 passed，1 `#[ignore]` 实机 WAV 用例）、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --all --check`。
+- 自动化检查：`cargo test --workspace`（146 项测试：145 passed，1 `#[ignore]` 实机 WAV 用例）、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --all --check`。
 - 仓内文字质量与延迟评测可使用 `miaotype-eval`（仅用于开发验证，不作为稳定公开 CLI，输出不含正文与密钥）。
 
 ## 许可证与贡献
 
-本项目采用 `MIT OR Apache-2.0` 双许可证发布。欢迎在保持隐私边界与离线可测性的前提下提交 Issue 或 PR，提交前请先阅读 [AGENTS.md](AGENTS.md)。
+本项目采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可证发布。欢迎在保持隐私边界与离线可测性的前提下提交 Issue 或 PR，提交前请先阅读 [AGENTS.md](AGENTS.md)。

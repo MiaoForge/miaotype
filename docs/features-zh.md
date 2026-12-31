@@ -5,9 +5,9 @@
 
 > **当前交付状态声明**
 > - **方案与视觉**：产品/架构草案及图标、胶囊/草稿条 SVG 已定稿（见 [设计总览](assets/miaotype-design-spec.svg)），面向用户的文档入口见 [文档总索引](README.md)。
-> - **代码与离线自动化验证**：核心工作区已实现并通过 **`cargo test --workspace`（132 tests：131 passed，1 `#[ignore]` 实机 WAV 测试）、`clippy -D warnings`、`fmt --check`**。
-> - **实机已验证范围**：**CachyOS + Hyprland 0.57.2 + PipeWire + `Qwen3-ASR 0.6B INT8` + `Qwen3-4B-Instruct-2507` (Vulkan `llama-server`)**——已打通真机录音、动态声波、Hyprland 原生 `send_shortcut` 单次 `Ctrl+v` 快投、双窗焦点隔离、草稿条键盘操作、6 页设置窗截图验收、一键记词与热加载。
-> - **尚未实机验证范围**：**GNOME / Sway / KDE 等其他桌面环境**、XDG `GlobalShortcuts` Portal、可选 `gtk4-layer-shell` feature、桌面锁屏事件监听（`systemd-logind` / Wayland 锁屏协议）、真实联网模型下载链路及会议模式等远期项。
+> - **代码与离线自动化验证**：核心工作区已实现并通过 **`cargo test --workspace`（146 tests：145 passed，1 `#[ignore]` 实机 WAV 测试）、`clippy -D warnings`、`fmt --check`**。
+> - **实机已验证范围**：**CachyOS + Hyprland 0.57.2 + PipeWire + `Qwen3-ASR 0.6B INT8` + `Qwen3-4B-Instruct-2507` (Vulkan `llama-server`)**——已打通真机录音、动态声波、Hyprland 原生 `send_shortcut` 单次 `Ctrl+v` 快投、双窗焦点隔离、草稿条键盘操作、6 页设置窗截图验收、一键记词与热加载、SNI 托盘注册、Waybar JSON 输出及 Portal 只读探测。
+> - **尚未实机验证范围**：**GNOME / Sway / KDE 等其他桌面环境**、Portal `GlobalShortcuts` 绑定弹窗触发、`systemd-logind` 锁屏/休眠与真实 MPRIS 播放器联动、USB 麦热插拔切换、可选 `gtk4-layer-shell` feature、真实联网模型下载链路及会议模式等远期项。
 
 ---
 
@@ -34,11 +34,11 @@
 | 静音与空录识别（不断句） | 已实测 | 自动生效（低灵敏度 USB 麦适配阈值） | 纯静音明确提示「未检测到人声」，不写入剪贴板、不弹出空草稿 | 对应 PRD R03，1.5s 句中停顿不断句 |
 | 60 秒录音上限与释放事件丢失兜底 | 已实现 | 自动生效 | 到达上限自动关麦提示（含 `Status`/`Show` 统一走 `tick()` 副作用与 `Preparing` 5s 超时保护），结果统一落入待取草稿，绝不盲目快投 | 对应 PRD R04（离线回归单测已覆盖） |
 | 待取草稿期间阻止覆盖新录音 | 已实现 | 当前内存中已有未处理待取草稿 | 再次触发录音返回 `EXIT_BLOCKED (4)` 并提示先处理/丢弃；`toggle` 收起态自动展开草稿条 | 对应 PRD §4 待取生命周期 |
-| 锁屏 / 注销 / 明确敏感场景强制清空 | 部分实现（桌面监听待 v0.2） | 状态机 `SensitiveOrLock` 接口与 `SIGINT`/`SIGTERM` 退出清零已就绪；`systemd-logind` / Wayland 锁屏事件监听待 v0.2 接入 | 触发信号后立即终止采集并清空内存音频、草稿、watcher，不弹正文 | 对应 PRD R01（离线单测已覆盖编辑态仍清空；桌面自动锁屏待接入验证） |
+| 锁屏 / 注销 / 明确敏感场景强制清空 | 已实现 | 自动接入 `systemd-logind`（纯 Rust `zbus`，先订后查监听 `Lock`/`Unlock`/`LockedHint`/`PrepareForSleep`）；无 systemd 环境静默降级 | 触发信号立即关麦、清空草稿与 clipboard watcher、不自动恢复 MPRIS；锁屏期间拒绝新录音；唤醒查询失败保持 fail-closed | 对应 PRD R01（离线集成单测已覆盖；真实桌面锁屏/休眠待实测） |
 | `systemd --user` 开机自动启动与 `.desktop` 启动器 | 已实现 | 设置页开关或手动安装 `packaging/systemd/*.example`、`packaging/desktop/miaotype.desktop` | 无 `systemctl` 时开关置灰禁用；关闭自启仅 `disable`，不杀掉当前会话 | 单元模板单测通过；待注销重登实机验证 |
-| XDG `GlobalShortcuts` Portal | v0.2+ | 目标桌面 Portal 实测支持 | 仅实测释放可靠才开放按住模式，否则降级切换模式 | 尚未实现 |
-| 指定麦克风设备选择与热插拔恢复 | v0.2+ | 配置指定设备 | 指定设备缺失时明确报错或按配置回退默认设备 | 尚未实现 |
-| 录音时自动暂停媒体（MPRIS） | v0.2+ | 用户显式开启且桌面支持 MPRIS | 无 MPRIS 服务时静默跳过 | 尚未实现 |
+| XDG `GlobalShortcuts` Portal | 已实测（只读探测）；绑定弹窗待验 | 显式开启 `global_shortcuts_portal_enabled` 且桌面支持 v1+ | 仅走切换模式（toggle，不依赖不可靠释放事件），不支持或拒绝时静默降级；`doctor` 只读探测 `version` | CachyOS + Hyprland 只读探测已验证；绑定弹窗待实测 |
+| 指定麦克风设备选择与热插拔恢复 | 已实现 | 配置 `audio_input_device` / `audio_fallback_to_default`（设置页异步枚举，过滤 `.monitor`，`LC_ALL=C`） | 缺失时按开关自动回退默认麦并轻提示，或严格报错 `DeviceUnavailable` | 解析与回退/报错单测及集成测试全绿；真实 USB 热插拔待实测 |
+| 录音时自动暂停媒体（MPRIS） | 已实现 | 显式开启 `mpris_pause_enabled` 且存在 `Playing` 播放器 | 无 D-Bus/播放器时静默跳过；停录后异步复核 unique owner 与 `Paused` 才恢复；锁屏不恢复 | 离线集成测试覆盖开关/停录/取消/锁屏；真实播放器待实测 |
 
 ---
 
@@ -64,10 +64,11 @@
 | 无焦点状态胶囊（录音 / 整理中 / 已发出粘贴 / 待取 / 记词提示） | 已实测 | GTK4 双独立窗口（`MiaoType Capsule` 永不抢焦点）；可选 `layer-shell` feature | 本机无 `gtk4-layer-shell` 时自动降级为无边框浮窗；录音态 20 FPS 对数声波条与呼吸红点原地更新；`Dispatched` 4s 自动收起 | CachyOS + Hyprland 0.57.2 实机验收通过 |
 | 方案 B 自适应底部停靠草稿条（`MiaoType Draft`） | 已实测 | `auto_expand_draft` 自动展开或 `miaotype show` | 短句紧凑单行，多行向上增高超 ~5 行内部滚动；窗口级 `Capture` 绑定 `Enter` / `Shift+Enter` / `Tab` / `Ctrl+C` / `Esc`；风险态上方滑出琥珀抽屉 | CachyOS + Hyprland 0.57.2 实机验收通过 |
 | 草稿条复制语义与 60s TTL 编辑暂停 | 已实测 | 草稿条聚焦 | 有选区 `Ctrl+C` 仅复制选区不清草稿；整条复制成功才清草稿、失败保留；编辑中暂停 TTL，锁屏仍立即清空 | 离线单测与实机验证通过 |
-| 6 页原生 GTK4「喵言设置」窗口（`miaotype settings`） | 已实测（视觉与单测） | 常驻进程在线或 `miaotyped --demo-ui settings*` | 关闭只隐藏不退出守护进程；弹出不干扰活跃胶囊或草稿条；含 **总览 / 表达风格 / 快捷键与指令 / 个人词表 / 本地模型 / 通用（开机自启、时长上限、SHA-256 校验更新与自检）** | 6 页实机截图见 [日常使用手册](usage.md)，纯逻辑与离线更新器单测全绿 |
+| 6 页原生 GTK4「喵言设置」窗口（`miaotype settings`） | 已实测（视觉与单测） | 常驻进程在线或 `miaotyped --demo-ui settings*` | 关闭只隐藏不退出守护进程；弹出不干扰活跃胶囊或草稿条；含 **总览 / 表达风格 / 快捷键与指令 / 个人词表 / 本地模型 / 通用（开机自启、麦克风异步选择、MPRIS、时长上限、SHA-256 校验更新与自检）** | 6 页实机截图见 [日常使用手册](usage.md)，纯逻辑与离线更新器单测全绿 |
+| 草稿条追说修改（`Alt+R` / `追说` 按钮） | 已实现 | 存在待取草稿、未锁屏且**本地回环**整理模型就绪 | 远端或未启用整理时拒绝且原草稿不变；采集/ASR/LLM 阻塞期间取消无损还原原稿，锁屏严格清零不复活；保留原 `original_text` 供 `Tab` 对照 | Prompt 单测与 5 条集成回归测试全绿；待真机本地模型实测 |
 | 独立快捷键划词语音指令（`miaotype command`） | 已实现 | 开启 `selection_command_enabled` 且**本地回环**整理模型就绪（远端端点双重校验阻断） | 只读 `PRIMARY` 选区（绝不写 `PRIMARY`），结果一律以草稿条展开（`Tab` 对照原选区，`Enter` 单次延时替换），绝不盲目覆盖 | 离线集成测试通过（含远端阻断与会话校验）；待各应用选区实测 |
 | 可选本地离线快问（`offline_quick_ask_enabled`） | 已实现 | 无选区时按 `miaotype command` 且**本地回环**整理模型就绪 | 回答默认主打 `^C` 复制（避免误粘长回答），遇实时联网问题明确说明当前为离线模式 | 离线集成测试通过 |
-| 托盘单色图标与 Waybar JSON 状态流 | v0.2+ | 桌面支持托盘或状态栏订阅 | 无托盘环境静默降级 | 尚未实现 |
+| 原生 SNI 系统托盘与 Waybar JSON 状态流 | 已实测（CachyOS + Hyprland） | 托盘仅在正常守护进程模式注册；Waybar 调用 `miaotype status --waybar --watch` | 内置 32×32 ARGB32 兜底图标；无托盘环境静默降级；管道关闭（`BrokenPipe`）优雅退出；零正文/标题泄漏 | 托盘图标/文案与 Waybar 全状态映射单测全绿，实机注册与 JSON 输出已验证 |
 
 ---
 
@@ -98,7 +99,7 @@
 ## 6. 明确界定：「暂缓」与「红线（不做）」
 
 ### 6.1 暂缓项
-- Meeting Mode（长录音/说话人分离/字幕导出）、Zero-Daemon oneshot 模式、任意外部 `stdin→stdout` 脚本管道、十余种 ASR 引擎大矩阵、MPRIS 自动暂停、Waybar 模块、显式开启的本地历史记录、macOS/Windows 与多桌面 Portal 全面适配。
+- Meeting Mode（长录音/说话人分离/字幕导出）、Zero-Daemon oneshot 模式、任意外部 `stdin→stdout` 脚本管道、十余种 ASR 引擎大矩阵、显式开启的本地历史记录、macOS/Windows 平台适配。
 
 ### 6.2 产品红线（明确不做）
 - **语音自动发送回车 / 自动提交**（发送权永远归用户）。

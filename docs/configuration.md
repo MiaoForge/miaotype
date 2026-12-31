@@ -17,6 +17,8 @@ MiaoType 的配置文件位于 `$XDG_CONFIG_HOME/miaotype/config.toml`（默认 
 | `draft_ttl_secs` | 整数（> 0） | `60` | 待取草稿在内存中的存活秒数；聚焦编辑期间暂停计时，剩余 ≤ 15 秒时显示倒计时 |
 | `quick_paste_enabled` | 布尔 | `false` | 是否在安全条件下（非终端、未切窗、纯文本剪贴板、无风险提示）自动单次粘贴 |
 | `auto_expand_draft` | 布尔 | `true` | 落入待取草稿时是否直接展开底部草稿条（设为 `false` 则保留隐藏正文的折叠胶囊） |
+| `audio_input_device` | 字符串（可选） | `None` | 指定麦克风输入源 ID（留空 = 系统默认麦克风，非空校验） |
+| `audio_fallback_to_default` | 布尔 | `true` | 指定麦克风不可用/拔出时是否自动回退系统默认麦克风（`false` 时直接报错拒绝） |
 | `model_dir` | 路径（可选） | `None` | 本地 `Qwen3-ASR 0.6B INT8` 模型目录（只读使用，建议使用绝对路径） |
 | `asr_runtime_lib` | 路径（可选） | `None` | `libsherpa-onnx-c-api.so` 动态库路径（需 **2.x ABI**；留空时按系统库名查找） |
 | `asr_num_threads` | 整数（1..=64） | `6` | 本地 ASR 推理 CPU 线程数 |
@@ -50,6 +52,8 @@ MiaoType 的配置文件位于 `$XDG_CONFIG_HOME/miaotype/config.toml`（默认 
 | `selection_command_enabled` | 布尔 | `true` | 是否启用 `miaotype command` 划词语音指令（仅限本地回环模型） |
 | `clipboard_learn_enabled` | 布尔 | `true` | 是否在自动粘贴后 10 秒内检测主动复制改词并轻提示记词 |
 | `offline_quick_ask_enabled` | 布尔 | `false` | 无选区时按 `miaotype command` 是否启用本地离线快问（仅限本地回环模型） |
+| `mpris_pause_enabled` | 布尔 | `false` | 录音期间是否自动暂停播放中的 MPRIS 媒体（仅恢复由本工具暂停且仍处于 `Paused` 的同实例播放器；锁屏时不恢复） |
+| `global_shortcuts_portal_enabled` | 布尔 | `false` | 是否启用 XDG `GlobalShortcuts` Portal 绑定切换快捷键（重启生效；不支持时静默降级） |
 
 ### `[glossary]` — 个人词典
 
@@ -140,7 +144,24 @@ bind  = SUPER CTRL, F8, exec, miaotype cancel
 | `miaotype paste` | 复检安全后对当前待取草稿执行单次粘贴 |
 | `miaotype discard` | 丢弃当前待取草稿 |
 | `miaotype settings` | 打开「喵言设置」窗口 |
-| `miaotype status --json` | 查询不含正文的阶段状态（适合 Waybar / 脚本） |
+| `miaotype status --json` | 查询不含正文的阶段状态（适合脚本） |
+| `miaotype status --waybar --watch` | 持续输出 Waybar JSON 状态流（状态变化时刷新，管道关闭自动退出） |
+
+### Waybar 自定义模块示例
+
+在 `~/.config/waybar/config.jsonc` 中加入：
+
+```jsonc
+"custom/miaotype": {
+    "exec": "miaotype status --waybar --watch",
+    "return-type": "json",
+    "on-click": "miaotype toggle",
+    "on-click-right": "miaotype settings",
+    "tooltip": true
+}
+```
+
+可用 CSS 类名：`.miaotype-offline`、`.miaotype-idle`、`.miaotype-recording`、`.miaotype-processing`、`.miaotype-pending`、`.miaotype-risk`。
 
 CLI 退出码：`0` 成功、`2` 参数错误、`3` 守护进程离线、`4` 当前状态阻断（忙碌/已有待取草稿/不满足粘贴条件）。
 
