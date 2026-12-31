@@ -95,6 +95,7 @@ window.miaotype-window {
     background-color: #181B26;
     border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 23px;
+    box-shadow: none;
     padding: 8px 18px;
     min-height: 30px;
 }
@@ -184,6 +185,7 @@ window.miaotype-window {
     background-color: #181B26;
     border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 15px;
+    box-shadow: none;
     min-width: 560px;
 }
 
@@ -236,73 +238,93 @@ window.miaotype-window {
     caret-color: #A78BFA;
 }
 
-.miao-btn-ghost {
+button.miao-btn-ghost {
     background-image: none;
     background-color: rgba(255, 255, 255, 0.06);
     border: 1px solid rgba(255, 255, 255, 0.10);
     border-radius: 8px;
+    box-shadow: none;
+    text-shadow: none;
+    outline: none;
     color: #E2E8F0;
     font-size: 12.5px;
     padding: 4px 11px;
     min-height: 28px;
+    transition: all 140ms ease;
 }
 
-.miao-btn-ghost:hover {
+button.miao-btn-ghost:hover {
     background-image: none;
     background-color: rgba(255, 255, 255, 0.11);
 }
 
-.miao-btn-amber {
+button.miao-btn-amber {
     background-image: none;
     background-color: rgba(245, 158, 11, 0.14);
     border: 1px solid rgba(245, 158, 11, 0.34);
     border-radius: 8px;
+    box-shadow: none;
+    text-shadow: none;
+    outline: none;
     color: #FDE68A;
     font-size: 12.5px;
     padding: 4px 10px;
     min-height: 28px;
+    transition: all 140ms ease;
 }
 
-.miao-btn-learn {
+button.miao-btn-learn {
     background-image: none;
     background-color: rgba(123, 104, 255, 0.16);
     border: 1px solid rgba(167, 139, 250, 0.42);
     border-radius: 8px;
+    box-shadow: none;
+    text-shadow: none;
+    outline: none;
     color: #DDD6FE;
     font-size: 12px;
     font-weight: 500;
     padding: 4px 9px;
     min-height: 28px;
+    transition: all 140ms ease;
 }
 
-.miao-btn-learn:hover {
+button.miao-btn-learn:hover {
     background-image: none;
     background-color: rgba(123, 104, 255, 0.28);
 }
 
-.miao-btn-primary {
+button.miao-btn-primary {
     background-image: linear-gradient(135deg, #7B68FF, #5E6AD2);
     border: none;
     border-radius: 8px;
+    box-shadow: none;
+    text-shadow: none;
+    outline: none;
     color: #FFFFFF;
     font-size: 12.5px;
     font-weight: 600;
     padding: 4px 12px;
     min-height: 28px;
+    transition: all 140ms ease;
 }
 
-.miao-btn-icon {
+button.miao-btn-icon {
     background-image: none;
     background-color: transparent;
     border: none;
+    box-shadow: none;
+    text-shadow: none;
+    outline: none;
     color: #8B94A8;
     font-size: 14px;
     padding: 2px 6px;
     min-width: 24px;
     min-height: 24px;
+    transition: all 140ms ease;
 }
 
-.miao-btn-icon:hover {
+button.miao-btn-icon:hover {
     color: #F8FAFC;
 }
 "#;
@@ -384,8 +406,12 @@ pub fn demo_snapshot(mode: &str) -> Option<UiSnapshot> {
     }
 }
 
-/// Run a standalone read-only preview of the four-page "喵言设置" window (`--demo-ui settings`).
-pub fn run_settings_demo(backend: SettingsBackend, stop_flag: Arc<AtomicBool>) {
+/// Run a standalone read-only preview of the four-page "喵言设置" window (`--demo-ui settings*`).
+pub fn run_settings_demo(
+    backend: SettingsBackend,
+    initial_page: &'static str,
+    stop_flag: Arc<AtomicBool>,
+) {
     let app = Application::builder()
         .application_id("io.github.miaoforge.miaotype.settings-demo")
         .build();
@@ -393,7 +419,7 @@ pub fn run_settings_demo(backend: SettingsBackend, stop_flag: Arc<AtomicBool>) {
     app.connect_activate(move |app| {
         if let Some(backend) = backend_cell.borrow_mut().take() {
             let sw = SettingsWindow::build(app, backend);
-            sw.present();
+            sw.present_page(initial_page);
         }
         let app_quit = app.clone();
         let stop_check = Arc::clone(&stop_flag);

@@ -16,8 +16,8 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, CssProvider, Entry,
-    FlowBox, Image, Label, Orientation, PolicyType, ProgressBar, Scale, ScrolledWindow,
-    SelectionMode, Stack, StackTransitionType, Switch,
+    FlowBox, HeaderBar, Image, Label, Orientation, PolicyType, PositionType, ProgressBar, Scale,
+    ScrolledWindow, SelectionMode, Stack, StackTransitionType, Switch,
 };
 use miaotype_asr::{inspect_qwen3_asr_model_dir, probe_sherpa_runtime};
 use miaotype_audio::probe_audio_capability;
@@ -35,55 +35,98 @@ window.miao-settings-window {
     background-image: none;
     background-color: #12141E;
     color: #F8FAFC;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+headerbar.miao-headerbar {
+    background-image: none;
+    background-color: #12141E;
+    border: none;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    box-shadow: none;
+    min-height: 36px;
+    padding: 0 10px;
+}
+
+headerbar.miao-headerbar windowcontrols button {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.06);
+    border: none;
+    box-shadow: none;
+    outline: none;
+    border-radius: 999px;
+    color: #94A3B8;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0;
+    margin: 0 2px;
+    transition: all 140ms ease;
+}
+
+headerbar.miao-headerbar windowcontrols button:hover {
+    background-color: rgba(244, 63, 94, 0.24);
+    color: #FFE4E6;
+}
+
+.miao-header-title {
+    color: #94A3B8;
+    font-size: 12px;
+    font-weight: 600;
 }
 
 .miao-settings-root {
     background-image: none;
     background-color: #12141E;
-    border-top: 1px solid rgba(167, 139, 250, 0.32);
+    border-top: 1px solid rgba(167, 139, 250, 0.30);
 }
 
 .miao-sidebar {
     background-image: none;
     background-color: #151824;
-    border-right: 1px solid rgba(255, 255, 255, 0.08);
-    padding: 18px 12px 14px 12px;
-    min-width: 164px;
+    border-right: 1px solid rgba(255, 255, 255, 0.07);
+    padding: 16px 12px 14px 12px;
+    min-width: 178px;
 }
 
 .miao-brand-title {
     color: #F8FAFC;
-    font-size: 14px;
+    font-size: 13.5px;
     font-weight: 700;
 }
 
 .miao-brand-sub {
-    color: #94A3B8;
+    color: #64748B;
     font-size: 11px;
 }
 
-.miao-nav-btn {
+button.miao-nav-btn {
     background-image: none;
     background-color: transparent;
     border: 1px solid transparent;
-    border-radius: 9px;
-    color: #CBD5E1;
+    border-left: 3px solid transparent;
+    border-radius: 8px;
+    box-shadow: none;
+    text-shadow: none;
+    outline: none;
+    color: #94A3B8;
     font-size: 13px;
     font-weight: 500;
-    padding: 8px 12px;
-    min-height: 32px;
+    padding: 6px 10px;
+    min-height: 34px;
+    transition: all 140ms ease;
 }
 
-.miao-nav-btn:hover {
+button.miao-nav-btn:hover {
     background-image: none;
     background-color: rgba(255, 255, 255, 0.05);
-    color: #F8FAFC;
+    color: #E2E8F0;
 }
 
-.miao-nav-active {
+button.miao-nav-active {
     background-image: none;
     background-color: rgba(123, 104, 255, 0.18);
-    border: 1px solid rgba(167, 139, 250, 0.34);
+    border: 1px solid rgba(167, 139, 250, 0.28);
+    border-left: 3px solid #A78BFA;
     color: #EDE9FE;
     font-weight: 600;
 }
@@ -106,7 +149,7 @@ window.miao-settings-window {
 }
 
 .miao-page {
-    padding: 22px 24px 18px 24px;
+    padding: 20px 24px 20px 24px;
 }
 
 .miao-page-title {
@@ -118,8 +161,9 @@ window.miao-settings-window {
 .miao-card {
     background-image: none;
     background-color: #181B26;
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 12px;
+    box-shadow: none;
     padding: 14px 16px;
 }
 
@@ -131,35 +175,53 @@ window.miao-settings-window {
     border-color: rgba(34, 211, 238, 0.32);
 }
 
-.miao-card-clickable {
+button.miao-card-clickable {
     background-image: none;
     background-color: #181B26;
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 12px;
+    box-shadow: none;
+    text-shadow: none;
+    outline: none;
     padding: 13px 15px;
+    transition: all 140ms ease;
 }
 
-.miao-card-clickable:hover {
+button.miao-card-clickable:hover {
     background-image: none;
     background-color: #1E2231;
-    border-color: rgba(167, 139, 250, 0.38);
+    border-color: rgba(167, 139, 250, 0.40);
 }
 
 .miao-card-title {
     color: #E2E8F0;
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 600;
+}
+
+.miao-row-divider {
+    background-color: rgba(255, 255, 255, 0.06);
+    min-height: 1px;
+    margin: 1px 0;
 }
 
 .miao-metric-label {
     color: #94A3B8;
     font-size: 12px;
+    font-weight: 500;
 }
 
-.miao-metric-value {
+.miao-metric-num {
     color: #F8FAFC;
-    font-size: 24px;
+    font-size: 28px;
     font-weight: 700;
+}
+
+.miao-metric-unit {
+    color: #94A3B8;
+    font-size: 13px;
+    font-weight: 500;
+    margin-bottom: 4px;
 }
 
 .miao-metric-green {
@@ -180,13 +242,25 @@ window.miao-settings-window {
     font-size: 11.5px;
 }
 
+.miao-tick {
+    color: #64748B;
+    font-size: 11.5px;
+    font-weight: 500;
+    transition: all 140ms ease;
+}
+
+.miao-tick-active {
+    color: #EDE9FE;
+    font-weight: 600;
+}
+
 .miao-preview-well {
     background-image: none;
     background-color: #10121B;
     border: 1px solid rgba(255, 255, 255, 0.07);
     border-left: 3px solid #7B68FF;
     border-radius: 9px;
-    padding: 11px 14px;
+    padding: 13px 16px;
 }
 
 .miao-preview-raw {
@@ -202,13 +276,23 @@ window.miao-settings-window {
 
 .miao-chart-bar {
     background-image: none;
-    background-color: rgba(148, 163, 184, 0.35);
-    border-radius: 6px;
-    min-width: 28px;
+    background-color: #2B3046;
+    border-radius: 6px 6px 3px 3px;
+    min-width: 30px;
+    transition: all 140ms ease;
+}
+
+.miao-chart-bar:hover {
+    background-color: #3B425E;
 }
 
 .miao-chart-bar-today {
-    background-image: linear-gradient(180deg, #A78BFA, #5E6AD2);
+    background-image: linear-gradient(180deg, #A78BFA, #6366F1);
+}
+
+.miao-chart-baseline {
+    background-color: rgba(255, 255, 255, 0.06);
+    min-height: 1px;
 }
 
 .miao-badge-green {
@@ -225,7 +309,7 @@ window.miao-settings-window {
 .miao-badge-muted {
     background-image: none;
     background-color: rgba(148, 163, 184, 0.12);
-    border: 1px solid rgba(148, 163, 184, 0.28);
+    border: 1px solid rgba(148, 163, 184, 0.24);
     border-radius: 999px;
     color: #CBD5E1;
     font-size: 11px;
@@ -235,13 +319,14 @@ window.miao-settings-window {
 .miao-keycap {
     background-image: none;
     background-color: #10121B;
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-bottom: 2px solid rgba(255, 255, 255, 0.22);
+    border-radius: 7px;
     color: #E2E8F0;
     font-family: "JetBrains Mono", "Fira Code", "Noto Sans Mono", monospace;
     font-size: 11.5px;
     font-weight: 600;
-    padding: 3px 8px;
+    padding: 3px 9px;
 }
 
 .miao-dot-ok {
@@ -258,44 +343,93 @@ window.miao-settings-window {
     min-height: 8px;
 }
 
-.miao-entry {
+switch.miao-switch {
+    min-width: 40px;
+    min-height: 22px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: #2A2F42;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    padding: 2px;
+    box-shadow: none;
+    outline: none;
+    transition: all 140ms ease;
+}
+
+switch.miao-switch:checked {
+    background-image: linear-gradient(135deg, #7B68FF, #5E6AD2);
+    border-color: rgba(167, 139, 250, 0.65);
+}
+
+switch.miao-switch:disabled {
+    opacity: 0.45;
+}
+
+switch.miao-switch slider {
+    min-width: 16px;
+    min-height: 16px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: #F8FAFC;
+    border: none;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+    margin: 0;
+    transition: all 140ms ease;
+}
+
+entry.miao-entry {
     background-image: none;
     background-color: #10121B;
     border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 8px;
+    box-shadow: none;
+    outline: none;
     color: #F8FAFC;
     padding: 4px 10px;
     min-height: 30px;
     font-size: 12.5px;
+    transition: all 140ms ease;
 }
 
-.miao-entry:focus-within {
+entry.miao-entry:focus-within {
     border-color: rgba(167, 139, 250, 0.55);
 }
 
-.miao-btn-accent {
+button.miao-btn-accent {
     background-image: linear-gradient(135deg, #7B68FF, #5E6AD2);
     border: none;
     border-radius: 8px;
+    box-shadow: none;
+    text-shadow: none;
+    outline: none;
     color: #FFFFFF;
     font-size: 12.5px;
     font-weight: 600;
     padding: 5px 12px;
     min-height: 30px;
+    transition: all 140ms ease;
 }
 
-.miao-btn-secondary {
+button.miao-btn-accent:hover {
+    background-image: linear-gradient(135deg, #8B7AFF, #6B78E0);
+}
+
+button.miao-btn-secondary {
     background-image: none;
     background-color: rgba(255, 255, 255, 0.06);
     border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 8px;
+    box-shadow: none;
+    text-shadow: none;
+    outline: none;
     color: #E2E8F0;
     font-size: 12.5px;
     padding: 4px 11px;
     min-height: 28px;
+    transition: all 140ms ease;
 }
 
-.miao-btn-secondary:hover {
+button.miao-btn-secondary:hover {
     background-image: none;
     background-color: rgba(255, 255, 255, 0.12);
 }
@@ -313,45 +447,68 @@ window.miao-settings-window {
     font-size: 12px;
 }
 
-.miao-chip-remove {
+button.miao-chip-remove {
     background-image: none;
     background-color: transparent;
     border: none;
+    box-shadow: none;
+    text-shadow: none;
+    outline: none;
     color: #94A3B8;
     font-size: 12px;
     padding: 0 4px;
     min-width: 18px;
     min-height: 18px;
+    transition: all 140ms ease;
 }
 
-.miao-chip-remove:hover {
+button.miao-chip-remove:hover {
     color: #F8FAFC;
 }
 
 .miao-alias-row {
     background-image: none;
     background-color: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.05);
     border-radius: 7px;
     padding: 5px 10px;
 }
 
-.miao-settings-scale trough {
-    background-color: rgba(255, 255, 255, 0.10);
+scale.miao-settings-scale {
+    padding: 4px 0;
+    outline: none;
+}
+
+scale.miao-settings-scale trough {
+    background-image: none;
+    background-color: #2A2F42;
     border-radius: 999px;
+    border: none;
+    box-shadow: none;
     min-height: 6px;
 }
 
-.miao-settings-scale highlight {
+scale.miao-settings-scale highlight {
     background-image: linear-gradient(90deg, #7B68FF, #A78BFA);
     border-radius: 999px;
+    border: none;
 }
 
-.miao-settings-scale slider {
+scale.miao-settings-scale slider {
+    background-image: none;
     background-color: #EDE9FE;
     border: 2px solid #7B68FF;
     border-radius: 999px;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
     min-width: 16px;
     min-height: 16px;
+    transition: all 140ms ease;
+}
+
+scale.miao-settings-scale marks mark indicator {
+    background-color: rgba(255, 255, 255, 0.18);
+    min-width: 2px;
+    min-height: 5px;
 }
 
 .miao-diag-panel {
@@ -375,16 +532,19 @@ window.miao-settings-window {
     padding: 9px 11px;
 }
 
-.miao-model-progress trough {
+progressbar.miao-model-progress trough {
+    background-image: none;
     background-color: rgba(255, 255, 255, 0.08);
     border-radius: 999px;
-    min-height: 5px;
+    border: none;
+    min-height: 6px;
 }
 
-.miao-model-progress progress {
+progressbar.miao-model-progress progress {
     background-image: linear-gradient(90deg, #7B68FF, #A78BFA);
     border-radius: 999px;
-    min-height: 5px;
+    border: none;
+    min-height: 6px;
 }
 "#;
 
@@ -404,21 +564,30 @@ type OverviewRefresh = Rc<dyn Fn(&Config, &UsageStats)>;
 pub struct SettingsWindow {
     window: ApplicationWindow,
     refresh: RefreshFn,
+    switch_page: Rc<dyn Fn(&str)>,
 }
 
 impl SettingsWindow {
     pub fn build(app: &Application, backend: SettingsBackend) -> Self {
         load_settings_css();
 
+        let header_bar = HeaderBar::builder().show_title_buttons(true).build();
+        header_bar.add_css_class("miao-headerbar");
+        header_bar.set_decoration_layout(Some(":close"));
+        let title_widget = Label::new(Some("喵言设置"));
+        title_widget.add_css_class("miao-header-title");
+        header_bar.set_title_widget(Some(&title_widget));
+
         let window = ApplicationWindow::builder()
             .application(app)
             .title("MiaoType Settings")
-            .default_width(780)
-            .default_height(560)
+            .default_width(840)
+            .default_height(650)
             .resizable(true)
             .hide_on_close(!backend.is_demo)
             .build();
         window.add_css_class("miao-settings-window");
+        window.set_titlebar(Some(&header_bar));
 
         let root = GtkBox::new(Orientation::Horizontal, 0);
         root.add_css_class("miao-settings-root");
@@ -433,19 +602,21 @@ impl SettingsWindow {
         let stack = Stack::new();
         stack.set_transition_type(StackTransitionType::Crossfade);
         stack.set_transition_duration(120);
+        stack.set_vhomogeneous(false);
         stack.set_hexpand(true);
         stack.set_vexpand(true);
 
         // Sidebar
-        let sidebar = GtkBox::new(Orientation::Vertical, 6);
+        let sidebar = GtkBox::new(Orientation::Vertical, 4);
         sidebar.add_css_class("miao-sidebar");
 
-        let brand = GtkBox::new(Orientation::Horizontal, 8);
-        brand.set_margin_bottom(14);
-        if let Some(icon) = load_symbolic_icon(20) {
+        let brand = GtkBox::new(Orientation::Horizontal, 9);
+        brand.set_margin_bottom(16);
+        brand.set_margin_start(4);
+        if let Some(icon) = load_symbolic_icon(22) {
             brand.append(&icon);
         }
-        let brand_text = GtkBox::new(Orientation::Vertical, 0);
+        let brand_text = GtkBox::new(Orientation::Vertical, 1);
         let title = Label::new(Some("MiaoType 喵言"));
         title.add_css_class("miao-brand-title");
         title.set_halign(Align::Start);
@@ -461,10 +632,10 @@ impl SettingsWindow {
         sidebar.append(&brand);
 
         let nav_specs = [
-            ("overview", "总览"),
-            ("style", "表达风格"),
-            ("shortcuts", "快捷键与指令"),
-            ("models", "模型与词表"),
+            ("overview", "◈  总览"),
+            ("style", "✦  表达风格"),
+            ("shortcuts", "⌘  快捷键与指令"),
+            ("models", "◎  模型与词表"),
         ];
         let nav_buttons: Rc<Vec<(&'static str, Button)>> = Rc::new(
             nav_specs
@@ -488,7 +659,8 @@ impl SettingsWindow {
 
         let sidebar_status = Label::new(Some("● 本地离线就绪"));
         sidebar_status.add_css_class("miao-status-pill");
-        sidebar_status.set_halign(Align::Start);
+        sidebar_status.set_halign(Align::Fill);
+        sidebar_status.set_justify(gtk4::Justification::Center);
         sidebar.append(&sidebar_status);
 
         root.append(&sidebar);
@@ -547,7 +719,7 @@ impl SettingsWindow {
 
         // --- Page 1: 总览 ---
         let (overview_page, refresh_overview) = build_overview_page(Rc::clone(&switch_page));
-        stack.add_named(&overview_page, Some("overview"));
+        stack.add_named(&wrap_page_scroll(&overview_page), Some("overview"));
 
         // --- Page 2: 表达风格 ---
         let (style_page, refresh_style) = build_style_page(
@@ -555,7 +727,7 @@ impl SettingsWindow {
             Rc::clone(&syncing),
             Rc::clone(&commit_config),
         );
-        stack.add_named(&style_page, Some("style"));
+        stack.add_named(&wrap_page_scroll(&style_page), Some("style"));
 
         // --- Page 3: 快捷键与指令 ---
         let (shortcuts_page, refresh_shortcuts) = build_shortcuts_page(
@@ -564,7 +736,7 @@ impl SettingsWindow {
             Rc::clone(&commit_config),
             backend.is_demo,
         );
-        stack.add_named(&shortcuts_page, Some("shortcuts"));
+        stack.add_named(&wrap_page_scroll(&shortcuts_page), Some("shortcuts"));
 
         // --- Page 4: 模型与词表 ---
         let (models_page, refresh_models) = build_models_page(
@@ -573,14 +745,7 @@ impl SettingsWindow {
             Rc::clone(&commit_config),
             error_label.clone(),
         );
-        let models_scroll = ScrolledWindow::builder()
-            .hscrollbar_policy(PolicyType::Never)
-            .vscrollbar_policy(PolicyType::Automatic)
-            .hexpand(true)
-            .vexpand(true)
-            .child(&models_page)
-            .build();
-        stack.add_named(&models_scroll, Some("models"));
+        stack.add_named(&wrap_page_scroll(&models_page), Some("models"));
 
         let refresh: Rc<dyn Fn()> = {
             let current_cfg = Rc::clone(&current_cfg);
@@ -620,7 +785,11 @@ impl SettingsWindow {
         switch_page("overview");
         refresh();
 
-        Self { window, refresh }
+        Self {
+            window,
+            refresh,
+            switch_page,
+        }
     }
 
     /// Refresh live config/stats and bring the settings window to the front.
@@ -628,6 +797,29 @@ impl SettingsWindow {
         (self.refresh)();
         self.window.present();
     }
+
+    /// Refresh, switch to `page` (`overview` | `style` | `shortcuts` | `models`), and present.
+    pub fn present_page(&self, page: &str) {
+        (self.switch_page)(page);
+        (self.refresh)();
+        self.window.present();
+    }
+}
+
+fn wrap_page_scroll(page: &GtkBox) -> ScrolledWindow {
+    ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .hexpand(true)
+        .vexpand(true)
+        .child(page)
+        .build()
+}
+
+fn row_divider() -> GtkBox {
+    let div = GtkBox::new(Orientation::Horizontal, 0);
+    div.add_css_class("miao-row-divider");
+    div
 }
 
 fn build_overview_page(switch_page: Rc<dyn Fn(&str)>) -> (GtkBox, OverviewRefresh) {
@@ -643,9 +835,10 @@ fn build_overview_page(switch_page: Rc<dyn Fn(&str)>) -> (GtkBox, OverviewRefres
     let metrics = GtkBox::new(Orientation::Horizontal, 12);
     metrics.set_homogeneous(true);
 
-    let (today_card, today_val) = metric_card("今日听写", "0 字", None);
-    let (saved_card, saved_val) = metric_card("累计节省", "0 秒", None);
-    let (offline_card, offline_val) = metric_card("本地离线", "100%", Some("miao-metric-green"));
+    let (today_card, today_num, today_unit) = metric_card("今日听写", "0", "字", None);
+    let (saved_card, saved_num, saved_unit) = metric_card("累计节省", "0", "秒", None);
+    let (offline_card, offline_num, offline_unit) =
+        metric_card("本地离线", "100%", "", Some("miao-metric-green"));
     metrics.append(&today_card);
     metrics.append(&saved_card);
     metrics.append(&offline_card);
@@ -663,16 +856,17 @@ fn build_overview_page(switch_page: Rc<dyn Fn(&str)>) -> (GtkBox, OverviewRefres
     bars_row.set_homogeneous(true);
     bars_row.set_margin_top(6);
 
+    let labels_row = GtkBox::new(Orientation::Horizontal, 10);
+    labels_row.set_homogeneous(true);
+
     let bar_slots: Rc<Vec<(GtkBox, Label)>> = Rc::new(
         (0..7)
             .map(|i| {
-                let col = GtkBox::new(Orientation::Vertical, 6);
-                col.set_halign(Align::Center);
-
+                // `top_spacer` expands downward so every bar stays anchored to the bottom baseline.
                 let bar_area = GtkBox::new(Orientation::Vertical, 0);
                 bar_area.set_size_request(-1, 96);
-                bar_area.set_valign(Align::End);
-
+                let top_spacer = GtkBox::new(Orientation::Vertical, 0);
+                top_spacer.set_vexpand(true);
                 let bar = GtkBox::new(Orientation::Vertical, 0);
                 bar.add_css_class("miao-chart-bar");
                 if i == 6 {
@@ -680,21 +874,29 @@ fn build_overview_page(switch_page: Rc<dyn Fn(&str)>) -> (GtkBox, OverviewRefres
                 }
                 bar.set_halign(Align::Center);
                 bar.set_valign(Align::End);
-                bar.set_size_request(28, 8);
+                bar.set_size_request(30, 8);
+                bar_area.append(&top_spacer);
                 bar_area.append(&bar);
+                bars_row.append(&bar_area);
 
                 let day_label = Label::new(Some("--/--"));
-                day_label.add_css_class("miao-subtle");
+                day_label.add_css_class(if i == 6 {
+                    "miao-tick-active"
+                } else {
+                    "miao-subtle"
+                });
                 day_label.set_halign(Align::Center);
+                labels_row.append(&day_label);
 
-                col.append(&bar_area);
-                col.append(&day_label);
-                bars_row.append(&col);
                 (bar, day_label)
             })
             .collect(),
     );
+    let baseline = GtkBox::new(Orientation::Horizontal, 0);
+    baseline.add_css_class("miao-chart-baseline");
     chart_card.append(&bars_row);
+    chart_card.append(&baseline);
+    chart_card.append(&labels_row);
     page.append(&chart_card);
 
     // Bottom 2 quick-jump cards
@@ -726,17 +928,28 @@ fn build_overview_page(switch_page: Rc<dyn Fn(&str)>) -> (GtkBox, OverviewRefres
 
     let refresh: OverviewRefresh = Rc::new(move |cfg, stats| {
         let today = miaotype_core::today_local_date_string();
-        today_val.set_text(&format!("{} 字", stats.today_chars(&today)));
-        saved_val.set_text(&format_saved_duration(stats.estimated_saved_secs()));
+        today_num.set_text(&stats.today_chars(&today).to_string());
+        today_unit.set_text("字");
+
+        let saved_secs = stats.estimated_saved_secs();
+        if saved_secs < 60 {
+            saved_num.set_text(&saved_secs.to_string());
+            saved_unit.set_text("秒");
+        } else {
+            saved_num.set_text(&(saved_secs / 60).to_string());
+            saved_unit.set_text("分钟");
+        }
 
         if is_fully_offline(cfg) {
-            offline_val.set_text("100%");
-            offline_val.add_css_class("miao-metric-green");
-            offline_val.remove_css_class("miao-metric-amber");
+            offline_num.set_text("100%");
+            offline_num.add_css_class("miao-metric-green");
+            offline_num.remove_css_class("miao-metric-amber");
+            offline_unit.set_text("");
         } else {
-            offline_val.set_text("含远端");
-            offline_val.remove_css_class("miao-metric-green");
-            offline_val.add_css_class("miao-metric-amber");
+            offline_num.set_text("含远端");
+            offline_num.remove_css_class("miao-metric-green");
+            offline_num.add_css_class("miao-metric-amber");
+            offline_unit.set_text("");
         }
 
         let days = stats.last_7_days(&today);
@@ -744,7 +957,7 @@ fn build_overview_page(switch_page: Rc<dyn Fn(&str)>) -> (GtkBox, OverviewRefres
         let heights = normalize_bar_heights(&values);
         for (idx, (bar, label)) in bar_slots.iter().enumerate() {
             let h = heights.get(idx).copied().unwrap_or(8);
-            bar.set_size_request(28, h);
+            bar.set_size_request(30, h);
             if let Some((date, chars)) = days.get(idx) {
                 label.set_text(&short_date_label(date));
                 bar.set_tooltip_text(Some(&format!("{date}：{chars} 字")));
@@ -766,21 +979,36 @@ fn build_overview_page(switch_page: Rc<dyn Fn(&str)>) -> (GtkBox, OverviewRefres
     (page, refresh)
 }
 
-fn metric_card(label: &str, value: &str, value_class: Option<&str>) -> (GtkBox, Label) {
+fn metric_card(
+    label: &str,
+    number: &str,
+    unit: &str,
+    value_class: Option<&str>,
+) -> (GtkBox, Label, Label) {
     let card = GtkBox::new(Orientation::Vertical, 6);
     card.add_css_class("miao-card");
     let lbl = Label::new(Some(label));
     lbl.add_css_class("miao-metric-label");
     lbl.set_halign(Align::Start);
-    let val = Label::new(Some(value));
-    val.add_css_class("miao-metric-value");
+
+    let val_row = GtkBox::new(Orientation::Horizontal, 5);
+    val_row.set_halign(Align::Start);
+    val_row.set_valign(Align::End);
+    let num = Label::new(Some(number));
+    num.add_css_class("miao-metric-num");
     if let Some(cls) = value_class {
-        val.add_css_class(cls);
+        num.add_css_class(cls);
     }
-    val.set_halign(Align::Start);
+    num.set_valign(Align::End);
+    let unit_lbl = Label::new(Some(unit));
+    unit_lbl.add_css_class("miao-metric-unit");
+    unit_lbl.set_valign(Align::End);
+    val_row.append(&num);
+    val_row.append(&unit_lbl);
+
     card.append(&lbl);
-    card.append(&val);
-    (card, val)
+    card.append(&val_row);
+    (card, num, unit_lbl)
 }
 
 fn quick_jump_card(title: &str, subtitle: &str) -> (Button, Label) {
@@ -842,8 +1070,12 @@ fn build_style_page(
     c_scale.set_draw_value(false);
     c_scale.set_round_digits(0);
     c_scale.set_increments(1.0, 1.0);
+    for v in [0.0, 1.0, 2.0] {
+        c_scale.add_mark(v, PositionType::Bottom, None);
+    }
+    let (c_ticks_row, c_tick_labels) = scale_tick_labels(&["原汁原味", "轻度顺句", "干练精简"]);
     main_card.append(&c_scale);
-    main_card.append(&scale_tick_labels(&["原汁原味", "轻度顺句", "干练精简"]));
+    main_card.append(&c_ticks_row);
 
     // Tone slider
     let t_head = GtkBox::new(Orientation::Horizontal, 8);
@@ -863,11 +1095,15 @@ fn build_style_page(
     t_scale.set_draw_value(false);
     t_scale.set_round_digits(0);
     t_scale.set_increments(1.0, 1.0);
+    for v in [0.0, 1.0, 2.0] {
+        t_scale.add_mark(v, PositionType::Bottom, None);
+    }
+    let (t_ticks_row, t_tick_labels) = scale_tick_labels(&["活泼口语", "平和适中", "正式严谨"]);
     main_card.append(&t_scale);
-    main_card.append(&scale_tick_labels(&["活泼口语", "平和适中", "正式严谨"]));
+    main_card.append(&t_ticks_row);
 
     // Live 0ms preview inset card
-    let preview = GtkBox::new(Orientation::Vertical, 6);
+    let preview = GtkBox::new(Orientation::Vertical, 8);
     preview.add_css_class("miao-preview-well");
     preview.set_margin_top(8);
     let preview_title = Label::new(Some("实时效果预览"));
@@ -888,7 +1124,7 @@ fn build_style_page(
     page.append(&main_card);
 
     // Natural formatting & safety card
-    let fmt_card = GtkBox::new(Orientation::Vertical, 12);
+    let fmt_card = GtkBox::new(Orientation::Vertical, 10);
     fmt_card.add_css_class("miao-card");
     let fmt_title = Label::new(Some("自然排版与保护"));
     fmt_title.add_css_class("miao-card-title");
@@ -900,6 +1136,7 @@ fn build_style_page(
         Some("长口述自动换段，直接引述与报错自动补中文引号"),
     );
     fmt_card.append(&sem_row);
+    fmt_card.append(&row_divider());
 
     let guard_row = GtkBox::new(Orientation::Horizontal, 12);
     let guard_text = GtkBox::new(Orientation::Vertical, 2);
@@ -929,6 +1166,22 @@ fn build_style_page(
         Rc::new(move |style: &miaotype_core::StyleConfig| {
             c_value.set_text(conciseness_label(style.conciseness));
             t_value.set_text(tone_label(style.tone));
+            let c_idx = conciseness_to_scale(style.conciseness) as usize;
+            let t_idx = tone_to_scale(style.tone) as usize;
+            for (i, lbl) in c_tick_labels.iter().enumerate() {
+                if i == c_idx {
+                    lbl.add_css_class("miao-tick-active");
+                } else {
+                    lbl.remove_css_class("miao-tick-active");
+                }
+            }
+            for (i, lbl) in t_tick_labels.iter().enumerate() {
+                if i == t_idx {
+                    lbl.add_css_class("miao-tick-active");
+                } else {
+                    lbl.remove_css_class("miao-tick-active");
+                }
+            }
             let (raw, out) = style_preview_sample(style);
             preview_raw.set_text(&format!("口述：{raw}"));
             preview_out.set_text(&format!("整理：{out}"));
@@ -1002,27 +1255,27 @@ fn build_style_page(
     (page, refresh)
 }
 
-fn scale_tick_labels(labels: &[&str; 3]) -> GtkBox {
+fn scale_tick_labels(labels: &[&str; 3]) -> (GtkBox, [Label; 3]) {
     let row = GtkBox::new(Orientation::Horizontal, 0);
     let left = Label::new(Some(labels[0]));
-    left.add_css_class("miao-subtle");
+    left.add_css_class("miao-tick");
     left.set_halign(Align::Start);
     left.set_hexpand(true);
 
     let mid = Label::new(Some(labels[1]));
-    mid.add_css_class("miao-subtle");
+    mid.add_css_class("miao-tick");
     mid.set_halign(Align::Center);
     mid.set_hexpand(true);
 
     let right = Label::new(Some(labels[2]));
-    right.add_css_class("miao-subtle");
+    right.add_css_class("miao-tick");
     right.set_halign(Align::End);
     right.set_hexpand(true);
 
     row.append(&left);
     row.append(&mid);
     row.append(&right);
-    row
+    (row, [left, mid, right])
 }
 
 fn build_shortcuts_page(
@@ -1075,6 +1328,7 @@ fn build_shortcuts_page(
     cmd_title.set_hexpand(true);
     cmd_title.set_halign(Align::Start);
     let cmd_switch = Switch::new();
+    cmd_switch.add_css_class("miao-switch");
     cmd_switch.set_valign(Align::Center);
     cmd_top.append(&cmd_title);
     cmd_top.append(&cmd_switch);
@@ -1125,8 +1379,11 @@ fn build_shortcuts_page(
     autostart_err.set_wrap(true);
     autostart_err.set_visible(false);
     deliv_card.append(&qp_row);
+    deliv_card.append(&row_divider());
     deliv_card.append(&expand_row);
+    deliv_card.append(&row_divider());
     deliv_card.append(&clip_row);
+    deliv_card.append(&row_divider());
     deliv_card.append(&autostart_row);
     deliv_card.append(&autostart_err);
     page.append(&deliv_card);
@@ -1144,6 +1401,7 @@ fn build_shortcuts_page(
     ask_left.append(&ask_title);
     ask_left.append(&ask_badge);
     let ask_switch = Switch::new();
+    ask_switch.add_css_class("miao-switch");
     ask_switch.set_valign(Align::Center);
     ask_card.append(&ask_left);
     ask_card.append(&ask_switch);
@@ -1294,6 +1552,7 @@ fn switch_row(title: &str, subtitle: Option<&str>) -> (GtkBox, Switch) {
         text_col.append(&s);
     }
     let sw = Switch::new();
+    sw.add_css_class("miao-switch");
     sw.set_valign(Align::Center);
     row.append(&text_col);
     row.append(&sw);
@@ -1337,6 +1596,7 @@ fn build_models_page(
     asr_row.append(&asr_lbl);
     asr_row.append(&asr_info);
     engine_card.append(&asr_row);
+    engine_card.append(&row_divider());
 
     let polish_row = GtkBox::new(Orientation::Horizontal, 10);
     let polish_dot = GtkBox::new(Orientation::Horizontal, 0);
@@ -1350,6 +1610,7 @@ fn build_models_page(
     polish_info.set_halign(Align::End);
     polish_info.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
     let polish_switch = Switch::new();
+    polish_switch.add_css_class("miao-switch");
     polish_switch.set_valign(Align::Center);
     polish_row.append(&polish_dot);
     polish_row.append(&polish_lbl);

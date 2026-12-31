@@ -76,7 +76,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "-h" | "--help" => {
                 return Err(
-                    "usage: miaotyped [--config <path>] [--socket <path>] [--headless] [--demo-ui <recording|processing|dispatched|pending|draft-normal|draft-multiline|draft-risk|settings>]"
+                    "usage: miaotyped [--config <path>] [--socket <path>] [--headless] [--demo-ui <recording|processing|dispatched|pending|draft-normal|draft-multiline|draft-risk|settings|settings-style|settings-shortcuts|settings-models>]"
                         .to_owned(),
                 );
             }
@@ -176,7 +176,14 @@ fn main() -> ExitCode {
         let _ = flag::register(SIGINT, Arc::clone(&stop_flag));
         let _ = flag::register(SIGTERM, Arc::clone(&stop_flag));
 
-        if demo_mode == "settings" {
+        let settings_page = match demo_mode.as_str() {
+            "settings" => Some("overview"),
+            "settings-style" => Some("style"),
+            "settings-shortcuts" => Some("shortcuts"),
+            "settings-models" => Some("models"),
+            _ => None,
+        };
+        if let Some(initial_page) = settings_page {
             let demo_cfg = load_config(args.config).map(|(c, _)| c).unwrap_or_default();
             let cfg_cell = Rc::new(RefCell::new(demo_cfg));
             let today = today_local_date_string();
@@ -208,7 +215,7 @@ fn main() -> ExitCode {
                 load_stats: Rc::new(move || (*stats_rc).clone()),
                 is_demo: true,
             };
-            run_settings_demo(backend, stop_flag);
+            run_settings_demo(backend, initial_page, stop_flag);
             return ExitCode::SUCCESS;
         }
 
