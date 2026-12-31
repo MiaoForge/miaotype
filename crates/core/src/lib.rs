@@ -7,19 +7,26 @@ pub mod pipeline;
 pub mod polish;
 pub mod risk;
 pub mod state;
+pub mod stats;
 
 pub use config::{
-    Config, ConfigError, GlossaryConfig, PolishConfig, RedactedSecret, upsert_glossary_in_toml_file,
+    Conciseness, Config, ConfigError, FeaturesConfig, GlossaryConfig, PolishConfig, RedactedSecret,
+    StyleConfig, Tone, save_config_to_toml_file, upsert_glossary_in_toml_file,
 };
 pub use glossary::{Layer1Output, apply_layer1, extract_learned_alias};
-pub use pipeline::{PipelineResult, run_pipeline};
+pub use pipeline::{PipelineResult, run_pipeline, run_pipeline_with_style};
 pub use polish::{
     FakePolishProvider, OpenAiCompatibleProvider, PolishDegradeReason, PolishOutcome,
-    PolishProvider, PolishRequest, PolishResponse, SYSTEM_PROMPT, polish_with_fallback,
+    PolishProvider, PolishRequest, PolishResponse, SYSTEM_PROMPT, build_system_prompt,
+    polish_with_fallback, polish_with_fallback_styled, style_preview_sample,
 };
 pub use risk::{ChangeDirection, RiskAssessment, RiskFinding, RiskKind, assess_risk};
 pub use state::{
     Action, BlockedReason, ClipboardState, DeliveryOutcome, DeliveryPlan, Draft, Event,
     NotSentReason, Notice, SessionError, SessionId, SessionPhase, SessionStateMachine,
     StateMachineConfig, StatusSnapshot, TargetTrust, UnknownReason,
+};
+pub use stats::{
+    BASELINE_TYPING_CHARS_PER_MIN, DailyStat, UsageStats, default_stats_path,
+    today_local_date_string,
 };

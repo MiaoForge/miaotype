@@ -17,7 +17,7 @@ use miaotype_asr::{
     AsrEngine, AsrError, SherpaQwen3AsrEngine, SherpaQwen3Config, inspect_qwen3_asr_model_dir,
 };
 use miaotype_audio::SystemAudioCapture;
-use miaotype_core::{Config, OpenAiCompatibleProvider, PolishProvider};
+use miaotype_core::{Config, OpenAiCompatibleProvider, PolishProvider, default_stats_path};
 use miaotype_delivery::WaylandDeliveryBackend;
 use miaotype_ipc::default_socket_path;
 use signal_hook::consts::{SIGINT, SIGTERM};
@@ -135,6 +135,9 @@ fn build_runtime(
         }
     };
     let polish: Option<Arc<dyn PolishProvider>> = config.polish.as_ref().and_then(|pc| {
+        if !pc.enabled {
+            return None;
+        }
         OpenAiCompatibleProvider::from_config(pc)
             .ok()
             .map(|p| Arc::new(p) as Arc<dyn PolishProvider>)
@@ -143,6 +146,7 @@ fn build_runtime(
     DaemonRuntime::new(RuntimeDeps {
         config,
         config_path,
+        stats_path: default_stats_path(),
         audio: Arc::new(SystemAudioCapture::new()),
         asr,
         polish,

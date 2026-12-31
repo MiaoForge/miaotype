@@ -34,6 +34,8 @@ pub enum IpcRequest {
     Paste,
     Discard,
     ReloadGlossary,
+    ReloadConfig,
+    OpenSettings,
     Ping,
 }
 

@@ -43,6 +43,71 @@ impl fmt::Debug for RedactedSecret {
     }
 }
 
+/// Controls how aggressively Layer 2 trims fillers and redundancy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Conciseness {
+    /// Verbatim cleanup: keep wording intact, remove only pure fillers and stutters.
+    Verbatim,
+    /// Light cleanup (default): minimal edits preserving spoken tone and wording.
+    #[default]
+    Light,
+    /// Concise cleanup: tighten redundant phrasing while preserving all facts and constraints.
+    Concise,
+}
+
+/// Controls the register/voice of Layer 2 output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tone {
+    /// Relaxed conversational register preserving natural particles.
+    Casual,
+    /// Balanced natural register suitable for everyday collaboration (default).
+    #[default]
+    Balanced,
+    /// Clear, polite written register without bureaucratic bloat.
+    Formal,
+}
+
+/// Style preferences for Layer 2 polishing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StyleConfig {
+    pub conciseness: Conciseness,
+    pub tone: Tone,
+    /// Allow natural semantic paragraphing and quotation marks for direct speech/errors.
+    pub semantic_formatting: bool,
+}
+
+impl Default for StyleConfig {
+    fn default() -> Self {
+        Self {
+            conciseness: Conciseness::Light,
+            tone: Tone::Balanced,
+            semantic_formatting: true,
+        }
+    }
+}
+
+/// Feature toggles exposed in settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FeaturesConfig {
+    pub selection_command_enabled: bool,
+    pub clipboard_learn_enabled: bool,
+    pub offline_quick_ask_enabled: bool,
+}
+
+impl Default for FeaturesConfig {
+    fn default() -> Self {
+        Self {
+            selection_command_enabled: true,
+            clipboard_learn_enabled: true,
+            offline_quick_ask_enabled: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -58,6 +123,8 @@ pub struct Config {
     /// Number of CPU threads passed to the local ASR runtime (`1..=64`).
     pub asr_num_threads: u32,
     pub polish: Option<PolishConfig>,
+    pub style: StyleConfig,
+    pub features: FeaturesConfig,
     pub glossary: GlossaryConfig,
 }
 
@@ -72,6 +139,8 @@ impl Default for Config {
             asr_runtime_lib: None,
             asr_num_threads: DEFAULT_ASR_NUM_THREADS,
             polish: None,
+            style: StyleConfig::default(),
+            features: FeaturesConfig::default(),
             glossary: GlossaryConfig::default(),
         }
     }
@@ -80,6 +149,9 @@ impl Default for Config {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolishConfig {
+    /// Whether Layer 2 polishing is active; toggling off preserves endpoint/model settings.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub endpoint: String,
     pub model: String,
     #[serde(default)]
@@ -96,6 +168,7 @@ pub struct PolishConfig {
 impl fmt::Debug for PolishConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PolishConfig")
+            .field("enabled", &self.enabled)
             .field("endpoint", &self.endpoint)
             .field("model", &self.model)
             .field("api_key_env", &self.api_key_env)
@@ -104,6 +177,10 @@ impl fmt::Debug for PolishConfig {
             .field("allow_remote", &self.allow_remote)
             .finish()
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_polish_timeout_ms() -> u64 {
@@ -331,6 +408,17 @@ pub(crate) fn extract_http_host(endpoint: &str) -> Option<&str> {
 
 pub(crate) fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+/// Validate, serialize, re-parse, and atomically write a full [`Config`] to TOML.
+pub fn save_config_to_toml_file(path: &Path, config: &Config) -> Result<(), ConfigError> {
+    config.validate()?;
+    let rendered = toml::to_string_pretty(config).map_err(|err| ConfigError::Parse {
+        location: "serialization".to_owned(),
+        message: sanitize_parse_message("", None, &err.to_string()),
+    })?;
+    let _ = Config::from_toml_str(&rendered)?;
+    write_file_atomically(path, rendered.as_bytes())
 }
 
 /// Safely insert or update a glossary `alias` and/or canonical `term` inside a TOML
@@ -1004,6 +1092,70 @@ terms = [
 
         let cfg = Config::from_toml_file(&path).expect("created config validates");
         assert_eq!(cfg.glossary, g);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_config_roundtrips_style_features_and_polish_enabled() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("miaotype-cfg-save-{}-{nanos}", std::process::id()));
+        let path = dir.join("config.toml");
+
+        let mut cfg = Config {
+            recording_max_secs: 45,
+            draft_ttl_secs: 90,
+            quick_paste_enabled: true,
+            auto_expand_draft: false,
+            model_dir: Some(PathBuf::from("/opt/models/qwen3-asr")),
+            asr_runtime_lib: None,
+            asr_num_threads: 4,
+            polish: Some(PolishConfig {
+                enabled: false,
+                endpoint: "http://127.0.0.1:18080/v1".to_owned(),
+                model: "Qwen3-4B-Instruct-2507".to_owned(),
+                api_key_env: None,
+                api_key: None,
+                timeout_ms: 6000,
+                allow_remote: false,
+            }),
+            style: StyleConfig {
+                conciseness: Conciseness::Concise,
+                tone: Tone::Formal,
+                semantic_formatting: false,
+            },
+            features: FeaturesConfig {
+                selection_command_enabled: false,
+                clipboard_learn_enabled: true,
+                offline_quick_ask_enabled: true,
+            },
+            glossary: GlossaryConfig {
+                terms: vec!["Vivado".to_owned()],
+                aliases: [("xdc".to_owned(), "XDC".to_owned())].into_iter().collect(),
+            },
+        };
+
+        save_config_to_toml_file(&path, &cfg).expect("save succeeds");
+        let loaded = Config::from_toml_file(&path).expect("reload succeeds");
+        assert_eq!(loaded, cfg);
+
+        // Old polish table without `enabled` defaults to `enabled = true`.
+        let legacy = r#"
+[polish]
+endpoint = "http://127.0.0.1:18080/v1"
+model = "legacy"
+"#;
+        let legacy_cfg = Config::from_toml_str(legacy).expect("legacy config parses");
+        assert!(legacy_cfg.polish.unwrap().enabled);
+        assert_eq!(legacy_cfg.style, StyleConfig::default());
+        assert_eq!(legacy_cfg.features, FeaturesConfig::default());
+
+        cfg.recording_max_secs = 0;
+        assert!(save_config_to_toml_file(&path, &cfg).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

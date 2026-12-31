@@ -17,9 +17,10 @@ use miaotype_audio::{
     AudioCapture, AudioEvent, CaptureHandle, SilenceConfig, analyze_and_trim_audio,
 };
 use miaotype_core::{
-    Action, BlockedReason, Config, Event, Notice, PolishProvider, SessionError, SessionId,
-    SessionPhase, SessionStateMachine, StateMachineConfig, extract_learned_alias, run_pipeline,
-    upsert_glossary_in_toml_file,
+    Action, BlockedReason, Config, Event, Notice, OpenAiCompatibleProvider, PolishProvider,
+    SessionError, SessionId, SessionPhase, SessionStateMachine, StateMachineConfig, UsageStats,
+    extract_learned_alias, run_pipeline_with_style, save_config_to_toml_file,
+    today_local_date_string, upsert_glossary_in_toml_file,
 };
 use miaotype_delivery::{DeliveryBackend, WindowRef};
 use miaotype_ipc::{IpcRequest, IpcResponse};
@@ -163,6 +164,7 @@ pub fn default_monotonic_clock() -> ClockFn {
 pub struct RuntimeDeps {
     pub config: Config,
     pub config_path: Option<PathBuf>,
+    pub stats_path: Option<PathBuf>,
     pub audio: Arc<dyn AudioCapture>,
     pub asr: Arc<dyn AsrEngine>,
     pub polish: Option<Arc<dyn PolishProvider>>,
@@ -174,6 +176,9 @@ pub struct RuntimeDeps {
 struct RuntimeInner {
     config: Config,
     config_path: Option<PathBuf>,
+    stats_path: Option<PathBuf>,
+    stats: UsageStats,
+    polish: Option<Arc<dyn PolishProvider>>,
     state_machine: SessionStateMachine,
     active_capture: Option<(SessionId, CaptureHandle)>,
     start_window: Option<WindowRef>,
@@ -190,7 +195,6 @@ pub struct DaemonRuntime {
     inner: Arc<Mutex<RuntimeInner>>,
     audio: Arc<dyn AudioCapture>,
     asr: Arc<dyn AsrEngine>,
-    polish: Option<Arc<dyn PolishProvider>>,
     delivery: Arc<dyn DeliveryBackend>,
     ui_sink: Arc<dyn UiSink>,
     clock: ClockFn,
@@ -203,10 +207,18 @@ impl DaemonRuntime {
             recording_max_ms: deps.config.recording_max_secs.saturating_mul(1_000),
             draft_ttl_ms: deps.config.draft_ttl_secs.saturating_mul(1_000),
         };
+        let stats = deps
+            .stats_path
+            .as_deref()
+            .and_then(|p| UsageStats::load_from_file(p).ok())
+            .unwrap_or_default();
         Self {
             inner: Arc::new(Mutex::new(RuntimeInner {
                 config: deps.config,
                 config_path: deps.config_path,
+                stats_path: deps.stats_path,
+                stats,
+                polish: deps.polish,
                 state_machine: SessionStateMachine::new(sm_cfg),
                 active_capture: None,
                 start_window: None,
@@ -217,11 +229,70 @@ impl DaemonRuntime {
             })),
             audio: deps.audio,
             asr: deps.asr,
-            polish: deps.polish,
             delivery: deps.delivery,
             ui_sink: deps.ui_sink,
             clock: deps.clock,
             live_rms_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+        }
+    }
+
+    /// Return a clone of the currently active [`Config`].
+    pub fn current_config(&self) -> Config {
+        self.inner.lock().unwrap().config.clone()
+    }
+
+    /// Return a clone of the privacy-safe aggregated [`UsageStats`].
+    pub fn current_stats(&self) -> UsageStats {
+        self.inner.lock().unwrap().stats.clone()
+    }
+
+    /// Reload full configuration from `config_path` and hot-rebuild the polish provider.
+    pub fn reload_config_from_disk(&self) -> Result<(), String> {
+        let config_path = {
+            let inner = self.inner.lock().unwrap();
+            inner.config_path.clone()
+        };
+        let Some(path) = config_path else {
+            return Err("no config file path configured".to_owned());
+        };
+        let next = Config::from_toml_file(&path).map_err(|err| err.to_string())?;
+        self.apply_config_in_memory(next);
+        Ok(())
+    }
+
+    /// Validate, persist (when `config_path` is set), and hot-apply a new [`Config`].
+    pub fn save_and_apply_config(&self, next: Config) -> Result<(), String> {
+        next.validate().map_err(|err| err.to_string())?;
+        let config_path = {
+            let inner = self.inner.lock().unwrap();
+            inner.config_path.clone()
+        };
+        if let Some(path) = config_path.as_deref() {
+            save_config_to_toml_file(path, &next).map_err(|err| err.to_string())?;
+        }
+        self.apply_config_in_memory(next);
+        Ok(())
+    }
+
+    fn apply_config_in_memory(&self, next: Config) {
+        let next_polish = build_polish_provider(&next);
+        let now = self.now_ms();
+        let snap = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.state_machine.update_config(StateMachineConfig {
+                recording_max_ms: next.recording_max_secs.saturating_mul(1_000),
+                draft_ttl_ms: next.draft_ttl_secs.saturating_mul(1_000),
+            });
+            inner.config = next;
+            inner.polish = next_polish;
+            if inner.expanded {
+                Some(build_ui_snapshot(&inner, now, self.current_rms()))
+            } else {
+                None
+            }
+        };
+        if let Some(s) = snap {
+            self.ui_sink.send(s);
         }
     }
 
@@ -268,6 +339,31 @@ impl DaemonRuntime {
             IpcRequest::Paste => self.trigger_paste(),
             IpcRequest::Discard => self.trigger_discard(),
             IpcRequest::ReloadGlossary => self.trigger_reload_glossary(),
+            IpcRequest::ReloadConfig => match self.reload_config_from_disk() {
+                Ok(()) => {
+                    let now = self.now_ms();
+                    let status = self.inner.lock().unwrap().state_machine.snapshot(now);
+                    IpcResponse {
+                        ok: true,
+                        exit_code: miaotype_ipc::EXIT_OK,
+                        notice: None,
+                        message: Some("config reloaded".to_owned()),
+                        status: Some(status),
+                    }
+                }
+                Err(err) => IpcResponse::error(format!("failed to reload config: {err}")),
+            },
+            IpcRequest::OpenSettings => {
+                let now = self.now_ms();
+                let status = self.inner.lock().unwrap().state_machine.snapshot(now);
+                IpcResponse {
+                    ok: true,
+                    exit_code: miaotype_ipc::EXIT_OK,
+                    notice: None,
+                    message: Some("settings requested".to_owned()),
+                    status: Some(status),
+                }
+            }
         }
     }
 
@@ -1132,21 +1228,26 @@ impl DaemonRuntime {
                 return;
             }
 
-            let (glossary, quick_paste_enabled, start_window) = {
+            let audio_ms = (trimmed.samples.len() as u64).saturating_mul(1_000) / 16_000;
+            let (glossary, style, polish, quick_paste_enabled, start_window) = {
                 let inner = rt.inner.lock().unwrap();
                 (
                     inner.config.glossary.clone(),
+                    inner.config.style.clone(),
+                    inner.polish.clone(),
                     inner.config.quick_paste_enabled,
                     inner.start_window,
                 )
             };
-            let pipeline = run_pipeline(&asr_text, &glossary, rt.polish.as_deref());
+            let pipeline = run_pipeline_with_style(&asr_text, &glossary, polish.as_deref(), &style);
             let delivery_plan = rt
                 .delivery
                 .evaluate_preconditions(quick_paste_enabled, start_window.as_ref());
 
             let done_now = rt.now_ms();
-            let (paste_cmd, snap) = {
+            let candidate_chars = pipeline.candidate_text.chars().count() as u64;
+            let has_candidate = !pipeline.candidate_text.trim().is_empty();
+            let (paste_cmd, stats_to_save, snap) = {
                 let mut inner = rt.inner.lock().unwrap();
                 let actions = inner.state_machine.handle(Event::ProcessingCompleted {
                     session_id,
@@ -1163,6 +1264,20 @@ impl DaemonRuntime {
                     }
                     _ => None,
                 });
+                let completed_valid = paste_cmd.is_some()
+                    || inner.state_machine.phase() == SessionPhase::PendingDraft;
+                let stats_to_save = if completed_valid && has_candidate {
+                    let today = today_local_date_string();
+                    inner
+                        .stats
+                        .record_dictation(&today, candidate_chars, audio_ms);
+                    inner
+                        .stats_path
+                        .clone()
+                        .map(|path| (path, inner.stats.clone()))
+                } else {
+                    None
+                };
                 if let Some(draft) = inner.state_machine.pending_draft() {
                     inner.draft_initial_candidate = Some(draft.candidate_text.clone());
                     if inner.config.auto_expand_draft {
@@ -1170,9 +1285,16 @@ impl DaemonRuntime {
                     }
                 }
                 apply_notice_actions(&mut inner, &actions, done_now);
-                (paste_cmd, build_ui_snapshot(&inner, done_now, 0.0))
+                (
+                    paste_cmd,
+                    stats_to_save,
+                    build_ui_snapshot(&inner, done_now, 0.0),
+                )
             };
             rt.ui_sink.send(snap);
+            if let Some((path, snapshot)) = stats_to_save {
+                let _ = snapshot.save_to_file_atomic(&path);
+            }
 
             if let Some((sid, text)) = paste_cmd {
                 let outcome = rt.delivery.attempt_single_paste(&text);
@@ -1206,6 +1328,16 @@ impl DaemonRuntime {
         let snap = inner.state_machine.snapshot(now);
         snap.phase == SessionPhase::Processing && snap.active_session_id == Some(session_id)
     }
+}
+
+fn build_polish_provider(config: &Config) -> Option<Arc<dyn PolishProvider>> {
+    let pc = config.polish.as_ref()?;
+    if !pc.enabled {
+        return None;
+    }
+    OpenAiCompatibleProvider::from_config(pc)
+        .ok()
+        .map(|p| Arc::new(p) as Arc<dyn PolishProvider>)
 }
 
 fn apply_notice_actions(inner: &mut RuntimeInner, actions: &[Action], now_ms: u64) {

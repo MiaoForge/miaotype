@@ -97,6 +97,7 @@ fn full_pending_draft_flow_over_unix_socket_with_edit_selection_and_full_copy() 
             ..Config::default()
         }, // quick_paste_enabled = false
         config_path: None,
+        stats_path: None,
         audio: Arc::new(audio.clone()),
         asr: Arc::new(asr),
         polish: Some(Arc::new(polish)),
@@ -207,6 +208,7 @@ fn risk_flagged_entity_value_swap_blocks_quick_paste_and_lands_in_pending_capsul
     let rt = DaemonRuntime::new(RuntimeDeps {
         config: cfg,
         config_path: None,
+        stats_path: None,
         audio: Arc::new(audio),
         asr: Arc::new(asr),
         polish: Some(Arc::new(polish)),
@@ -263,6 +265,7 @@ fn cancel_during_processing_discards_late_asr_result() {
             ..Config::default()
         },
         config_path: None,
+        stats_path: None,
         audio: Arc::new(audio),
         asr: Arc::new(asr),
         polish: None,
@@ -316,6 +319,7 @@ fn dispatched_quick_paste_retains_recent_draft_and_blocks_duplicate_paste() {
             ..Config::default()
         },
         config_path: None,
+        stats_path: None,
         audio: Arc::new(audio),
         asr: Arc::new(asr),
         polish: None,
@@ -361,6 +365,7 @@ fn lock_screen_while_editing_clears_draft_and_hides_ui() {
     let rt = DaemonRuntime::new(RuntimeDeps {
         config: Config::default(),
         config_path: None,
+        stats_path: None,
         audio: Arc::new(audio),
         asr: Arc::new(asr),
         polish: None,
@@ -404,6 +409,7 @@ fn dispatched_capsule_auto_hides_after_4s_while_recent_draft_stays_accessible() 
             ..Config::default()
         },
         config_path: None,
+        stats_path: None,
         audio: Arc::new(audio),
         asr: Arc::new(asr),
         polish: None,
@@ -460,6 +466,7 @@ fn request_delayed_paste_hides_first_then_rechecks_and_dispatches_once() {
             ..Config::default()
         },
         config_path: None,
+        stats_path: None,
         audio: Arc::new(audio),
         asr: Arc::new(asr),
         polish: Some(Arc::new(polish)),
@@ -501,6 +508,7 @@ fn request_delayed_paste_hides_first_then_rechecks_and_dispatches_once() {
             ..Config::default()
         },
         config_path: None,
+        stats_path: None,
         audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
         asr: Arc::new(FakeAsrEngine::returning("不要自动粘贴到终端")),
         polish: None,
@@ -541,6 +549,7 @@ fn auto_expand_draft_opens_draft_bar_directly_with_pending_hint() {
             ..Config::default()
         },
         config_path: None,
+        stats_path: None,
         audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
         asr: Arc::new(FakeAsrEngine::returning("图片剪贴板时的草稿")),
         polish: None,
@@ -588,6 +597,7 @@ fn toggle_expands_collapsed_pending_draft_without_overwriting() {
             ..Config::default()
         },
         config_path: None,
+        stats_path: None,
         audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
         asr: Arc::new(FakeAsrEngine::returning("保留这条待取草稿")),
         polish: None,
@@ -651,6 +661,7 @@ fn learn_alias_persists_to_toml_and_applies_on_next_dictation_without_restart() 
     let rt = DaemonRuntime::new(RuntimeDeps {
         config: cfg,
         config_path: Some(cfg_path.clone()),
+        stats_path: None,
         audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
         asr: Arc::new(FakeAsrEngine::returning("就比如说 Typelise 很好")),
         polish: None,
@@ -779,6 +790,119 @@ fn learn_alias_persists_to_toml_and_applies_on_next_dictation_without_restart() 
         found_reloaded,
         "ReloadGlossary IPC must apply externally updated alias immediately"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn records_privacy_safe_stats_and_hot_reloads_full_config_and_polish_toggle() {
+    use miaotype_core::{Conciseness, PolishConfig, StyleConfig, Tone};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "miaotype-app-reload-{}-{nanos}",
+        std::process::id()
+    ));
+    let cfg_path = dir.join("config.toml");
+    let stats_path = dir.join("stats.json");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        &cfg_path,
+        "quick_paste_enabled = false\nauto_expand_draft = true\n",
+    )
+    .unwrap();
+
+    let cfg = Config::from_toml_file(&cfg_path).unwrap();
+    let sink = CollectingUiSink::new();
+    let delivery = FakeDeliveryBackend::new();
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        config_path: Some(cfg_path.clone()),
+        stats_path: Some(stats_path.clone()),
+        audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+        asr: Arc::new(FakeAsrEngine::returning("不要把这段原文写进统计")),
+        // Provide a stub polish provider initially to prove disabling `polish.enabled` clears it.
+        polish: Some(Arc::new(FakePolishProvider::returning("STUB_POLISHED"))),
+        delivery: Arc::new(delivery),
+        ui_sink: sink.clone(),
+        clock: Arc::new(|| 1_000),
+    });
+
+    // 1. First dictation uses initial polish stub and records privacy-safe stats.
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    sink.wait_for(
+        Duration::from_secs(2),
+        |s| matches!(s, UiSnapshot::ExpandedDraftBar { text, .. } if text == "STUB_POLISHED"),
+    );
+    let stats = rt.current_stats();
+    assert_eq!(stats.total_sessions(), 1);
+    assert_eq!(stats.total_chars(), "STUB_POLISHED".chars().count() as u64);
+    assert!(stats.total_audio_ms() > 0);
+    // Stats are written asynchronously after emitting the UI snapshot so delivery is never blocked.
+    let stats_deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while !stats_path.exists() && std::time::Instant::now() < stats_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Ensure persisted stats.json exists and contains no transcript.
+    let raw_stats = std::fs::read_to_string(&stats_path).unwrap();
+    assert!(!raw_stats.contains("不要把这段原文写进统计"));
+    assert!(!raw_stats.contains("STUB_POLISHED"));
+
+    // 2. save_and_apply_config updates style and disables polish (clears active provider).
+    let mut updated = rt.current_config();
+    updated.style = StyleConfig {
+        conciseness: Conciseness::Concise,
+        tone: Tone::Formal,
+        semantic_formatting: false,
+    };
+    updated.polish = Some(PolishConfig {
+        enabled: false,
+        endpoint: "http://127.0.0.1:18080/v1".to_owned(),
+        model: "qwen3-test".to_owned(),
+        api_key_env: None,
+        api_key: None,
+        timeout_ms: 5000,
+        allow_remote: false,
+    });
+    rt.save_and_apply_config(updated.clone()).unwrap();
+    assert_eq!(rt.current_config().style, updated.style);
+    assert!(!rt.current_config().polish.unwrap().enabled);
+
+    // Next dictation must bypass polish (returns Layer 1 text directly) and keep endpoint saved.
+    assert_eq!(rt.handle_ipc(IpcRequest::Discard).exit_code, EXIT_OK);
+    let len_before = sink.all().len();
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    let mut saw_layer1 = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if sink.all()[len_before..].iter().any(|s| {
+            matches!(s, UiSnapshot::ExpandedDraftBar { text, .. } if text == "不要把这段原文写进统计")
+        }) {
+            saw_layer1 = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_layer1, "disabling polish must fall back to Layer 1");
+    assert_eq!(rt.current_stats().total_sessions(), 2);
+
+    // 3. ReloadConfig IPC picks up external config edits.
+    let mut ext = Config::from_toml_file(&cfg_path).unwrap();
+    ext.style.tone = Tone::Casual;
+    miaotype_core::save_config_to_toml_file(&cfg_path, &ext).unwrap();
+    let reload = rt.handle_ipc(IpcRequest::ReloadConfig);
+    assert_eq!(reload.exit_code, EXIT_OK);
+    assert_eq!(rt.current_config().style.tone, Tone::Casual);
+
+    // 4. OpenSettings IPC responds cleanly.
+    let open = rt.handle_ipc(IpcRequest::OpenSettings);
+    assert_eq!(open.exit_code, EXIT_OK);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

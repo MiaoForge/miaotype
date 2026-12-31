@@ -409,6 +409,10 @@ impl SessionStateMachine {
         }
     }
 
+    pub fn update_config(&mut self, config: StateMachineConfig) {
+        self.config = config;
+    }
+
     pub fn phase(&self) -> SessionPhase {
         match &self.state {
             InternalState::Idle => SessionPhase::Idle,

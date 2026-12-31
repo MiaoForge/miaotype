@@ -186,6 +186,7 @@ fn evaluate(args: &CliArgs) -> Result<EvalSummary, String> {
     let openai_provider = if args.mode == EvalMode::OpenAi {
         let polish_cfg = match (&args.endpoint, &args.model) {
             (Some(endpoint), Some(model)) => PolishConfig {
+                enabled: true,
                 endpoint: endpoint.clone(),
                 model: model.clone(),
                 api_key_env: args.api_key_env.clone(),
@@ -203,6 +204,7 @@ fn evaluate(args: &CliArgs) -> Result<EvalSummary, String> {
         config
             .polish
             .as_ref()
+            .filter(|pc| pc.enabled)
             .map(OpenAiCompatibleProvider::from_config)
             .transpose()
             .map_err(|e| e.to_string())?

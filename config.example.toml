@@ -28,11 +28,24 @@ asr_num_threads = 6
 # 推荐本地部署：llama-server + Qwen3-4B-Instruct-2507 GGUF（纯指令非思考模型，无 <think> 延迟）。
 # 非 loopback（远端）端点必须显式设置 allow_remote = true。
 # [polish]
+# enabled = true
 # endpoint = "http://127.0.0.1:8080/v1"
 # model = "Qwen3-4B-Instruct-2507"
 # timeout_ms = 8000
 # allow_remote = false
 # api_key_env = "MIAOTYPE_POLISH_API_KEY"
+
+# 整理风格（Layer 2 开启时生效）
+# [style]
+# conciseness = "light"       # verbatim | light | concise
+# tone = "balanced"           # casual | balanced | formal
+# semantic_formatting = true  # 按整段语义自然分段与直接引述加引号
+
+# 扩展功能开关
+# [features]
+# selection_command_enabled = true
+# clipboard_learn_enabled = true
+# offline_quick_ask_enabled = false
 
 # 个人词典：区分规范术语表（用于大小写与热词提示）与显式纠错别名（单次扫描防级联）
 [glossary]

@@ -2,9 +2,9 @@
 
 use std::fmt;
 
-use crate::config::GlossaryConfig;
+use crate::config::{GlossaryConfig, StyleConfig};
 use crate::glossary::apply_layer1;
-use crate::polish::{PolishDegradeReason, PolishProvider, polish_with_fallback};
+use crate::polish::{PolishDegradeReason, PolishProvider, polish_with_fallback_styled};
 use crate::risk::{RiskAssessment, assess_risk};
 
 /// Complete result of running the 3-layer text pipeline on one ASR transcript.
@@ -34,15 +34,25 @@ impl fmt::Debug for PipelineResult {
 
 const MAX_POLISH_TERMS: usize = 32;
 
-/// Run Layer 1 -> Layer 2 (with fallback) -> Layer 3 (ordered-span risk check).
+/// Run Layer 1 -> Layer 2 (default style, with fallback) -> Layer 3 (ordered-span risk check).
 pub fn run_pipeline(
     raw_asr: &str,
     glossary: &GlossaryConfig,
     provider: Option<&dyn PolishProvider>,
 ) -> PipelineResult {
+    run_pipeline_with_style(raw_asr, glossary, provider, &StyleConfig::default())
+}
+
+/// Run Layer 1 -> Layer 2 (with explicit [`StyleConfig`] and fallback) -> Layer 3.
+pub fn run_pipeline_with_style(
+    raw_asr: &str,
+    glossary: &GlossaryConfig,
+    provider: Option<&dyn PolishProvider>,
+    style: &StyleConfig,
+) -> PipelineResult {
     let layer1 = apply_layer1(raw_asr, glossary);
     let polish_terms = build_polish_terms(&layer1.matched_terms, &glossary.terms);
-    let polish = polish_with_fallback(&layer1.text, &polish_terms, provider);
+    let polish = polish_with_fallback_styled(&layer1.text, &polish_terms, provider, style);
     let degrade_reason = polish.degrade_reason();
     let candidate_text = polish.text().to_owned();
     // Compare Layer 2 output against Layer 1 output so explicit user-configured
