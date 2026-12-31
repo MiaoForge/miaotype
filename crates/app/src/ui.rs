@@ -21,6 +21,7 @@ use gtk4::{
 };
 
 use crate::runtime::{UiCommand, UiSink, UiSnapshot};
+use crate::settings_ui::{SettingsBackend, SettingsWindow};
 
 const WAVE_MIN_DB: f32 = -56.0;
 const WAVE_MAX_DB: f32 = -18.0;
@@ -382,12 +383,39 @@ pub fn demo_snapshot(mode: &str) -> Option<UiSnapshot> {
     }
 }
 
+/// Run a standalone read-only preview of the four-page "喵言设置" window (`--demo-ui settings`).
+pub fn run_settings_demo(backend: SettingsBackend, stop_flag: Arc<AtomicBool>) {
+    let app = Application::builder()
+        .application_id("io.github.miaoforge.miaotype.settings-demo")
+        .build();
+    let backend_cell = Rc::new(RefCell::new(Some(backend)));
+    app.connect_activate(move |app| {
+        if let Some(backend) = backend_cell.borrow_mut().take() {
+            let sw = SettingsWindow::build(app, backend);
+            sw.present();
+        }
+        let app_quit = app.clone();
+        let stop_check = Arc::clone(&stop_flag);
+        glib::timeout_add_local(Duration::from_millis(200), move || {
+            if stop_check.load(Ordering::Acquire) {
+                app_quit.quit();
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+    });
+    let _ = app.run_with_args::<&str>(&[]);
+}
+
 /// Start the embedded GTK4 main loop, polling `rx` for snapshots and forwarding UI events.
+#[allow(clippy::too_many_arguments)]
 pub fn run_gtk_loop<F, T>(
     rx: mpsc::Receiver<UiSnapshot>,
     initial_snapshot: Option<UiSnapshot>,
     stop_flag: Arc<AtomicBool>,
     live_rms: Arc<AtomicU32>,
+    open_settings_flag: Arc<AtomicBool>,
+    settings_backend: Option<SettingsBackend>,
     on_command: F,
     on_tick: T,
 ) where
@@ -400,12 +428,18 @@ pub fn run_gtk_loop<F, T>(
 
     let demo_recording = matches!(initial_snapshot, Some(UiSnapshot::CapsuleRecording { .. }));
     let rx_cell = Rc::new(RefCell::new(Some(rx)));
+    let settings_cell = Rc::new(RefCell::new(settings_backend));
     let on_cmd: UiCommandHandler = Rc::new(on_command);
     let on_tick = Rc::new(on_tick);
     let initial = Rc::new(RefCell::new(initial_snapshot));
 
     app.connect_activate(move |app| {
         load_css();
+
+        let settings_window = settings_cell
+            .borrow_mut()
+            .take()
+            .map(|backend| Rc::new(SettingsWindow::build(app, backend)));
 
         // Separate windows so Hyprland can apply `no_initial_focus = true` strictly to
         // `MiaoType Capsule` while allowing `MiaoType Draft` to accept keyboard input.
@@ -544,7 +578,16 @@ pub fn run_gtk_loop<F, T>(
             let anim_widgets = Rc::clone(&rec_widgets);
             let anim_state = Rc::clone(&wave_state);
             let rms_atomic = Arc::clone(&live_rms);
+            let settings_flag = Arc::clone(&open_settings_flag);
+            let settings_win = settings_window.clone();
             glib::timeout_add_local(Duration::from_millis(50), move || {
+                if settings_flag.swap(false, Ordering::AcqRel)
+                    && let Some(sw) = settings_win.as_ref()
+                {
+                    // Opening settings must never disturb active capsules or draft bars.
+                    sw.present();
+                }
+
                 let mut latest = None;
                 while let Ok(snap) = rx.try_recv() {
                     latest = Some(snap);

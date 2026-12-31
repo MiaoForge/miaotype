@@ -900,9 +900,12 @@ fn records_privacy_safe_stats_and_hot_reloads_full_config_and_polish_toggle() {
     assert_eq!(reload.exit_code, EXIT_OK);
     assert_eq!(rt.current_config().style.tone, Tone::Casual);
 
-    // 4. OpenSettings IPC responds cleanly.
+    // 4. OpenSettings IPC responds cleanly and raises the lock-free open flag once.
+    assert!(!rt.take_open_settings_request());
     let open = rt.handle_ipc(IpcRequest::OpenSettings);
     assert_eq!(open.exit_code, EXIT_OK);
+    assert!(rt.take_open_settings_request());
+    assert!(!rt.take_open_settings_request());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

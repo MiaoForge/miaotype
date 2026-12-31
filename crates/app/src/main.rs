@@ -1,9 +1,11 @@
 //! Resident `miaotyped` binary supporting `--config`, `--socket`, `--headless`,
 //! and `--demo-ui <recording|processing|dispatched|pending|draft-normal|draft-multiline|draft-risk>`.
 
+use std::cell::RefCell;
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
@@ -12,12 +14,16 @@ use std::time::Duration;
 use miaotype_app::runtime::{
     DaemonRuntime, NoopUiSink, RuntimeDeps, UiSink, default_monotonic_clock,
 };
-use miaotype_app::ui::{ChannelUiSink, demo_snapshot, run_gtk_loop};
+use miaotype_app::settings_ui::SettingsBackend;
+use miaotype_app::ui::{ChannelUiSink, demo_snapshot, run_gtk_loop, run_settings_demo};
 use miaotype_asr::{
     AsrEngine, AsrError, SherpaQwen3AsrEngine, SherpaQwen3Config, inspect_qwen3_asr_model_dir,
 };
 use miaotype_audio::SystemAudioCapture;
-use miaotype_core::{Config, OpenAiCompatibleProvider, PolishProvider, default_stats_path};
+use miaotype_core::{
+    Config, OpenAiCompatibleProvider, PolishProvider, UsageStats, default_stats_path,
+    today_local_date_string,
+};
 use miaotype_delivery::WaylandDeliveryBackend;
 use miaotype_ipc::default_socket_path;
 use signal_hook::consts::{SIGINT, SIGTERM};
@@ -70,7 +76,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "-h" | "--help" => {
                 return Err(
-                    "usage: miaotyped [--config <path>] [--socket <path>] [--headless] [--demo-ui <recording|processing|dispatched|pending|draft-normal|draft-multiline|draft-risk>]"
+                    "usage: miaotyped [--config <path>] [--socket <path>] [--headless] [--demo-ui <recording|processing|dispatched|pending|draft-normal|draft-multiline|draft-risk|settings>]"
                         .to_owned(),
                 );
             }
@@ -166,16 +172,63 @@ fn main() -> ExitCode {
     };
 
     if let Some(demo_mode) = args.demo_ui {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let _ = flag::register(SIGINT, Arc::clone(&stop_flag));
+        let _ = flag::register(SIGTERM, Arc::clone(&stop_flag));
+
+        if demo_mode == "settings" {
+            let demo_cfg = load_config(args.config).map(|(c, _)| c).unwrap_or_default();
+            let cfg_cell = Rc::new(RefCell::new(demo_cfg));
+            let today = today_local_date_string();
+            let mut stats = UsageStats::default();
+            let sample_days = stats.last_7_days(&today);
+            for (idx, (date, _)) in sample_days.iter().enumerate() {
+                let chars = match idx {
+                    0 => 320,
+                    1 => 180,
+                    2 => 540,
+                    3 => 410,
+                    4 => 620,
+                    5 => 290,
+                    _ => 480,
+                };
+                stats.record_dictation(date, chars, chars * 250);
+            }
+            let load_cfg = Rc::clone(&cfg_cell);
+            let save_cfg = Rc::clone(&cfg_cell);
+            let stats_rc = Rc::new(stats);
+            let backend = SettingsBackend {
+                load_config: Rc::new(move || load_cfg.borrow().clone()),
+                save_config: Rc::new(move |next| {
+                    // Demo mode validates in memory without modifying real config files.
+                    next.validate().map_err(|e| e.to_string())?;
+                    *save_cfg.borrow_mut() = next;
+                    Ok(())
+                }),
+                load_stats: Rc::new(move || (*stats_rc).clone()),
+                is_demo: true,
+            };
+            run_settings_demo(backend, stop_flag);
+            return ExitCode::SUCCESS;
+        }
+
         let Some(snap) = demo_snapshot(&demo_mode) else {
             eprintln!("unknown --demo-ui mode: {demo_mode}");
             return ExitCode::from(2);
         };
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let _ = flag::register(SIGINT, Arc::clone(&stop_flag));
-        let _ = flag::register(SIGTERM, Arc::clone(&stop_flag));
         let (_sink, rx) = ChannelUiSink::pair();
         let demo_rms = Arc::new(AtomicU32::new(0.0f32.to_bits()));
-        run_gtk_loop(rx, Some(snap), stop_flag, demo_rms, |_| {}, || {});
+        let demo_settings_flag = Arc::new(AtomicBool::new(false));
+        run_gtk_loop(
+            rx,
+            Some(snap),
+            stop_flag,
+            demo_rms,
+            demo_settings_flag,
+            None,
+            |_| {},
+            || {},
+        );
         return ExitCode::SUCCESS;
     }
 
@@ -228,12 +281,24 @@ fn main() -> ExitCode {
 
     let cmd_rt = runtime.clone();
     let tick_rt = runtime.clone();
+    let cfg_rt = runtime.clone();
+    let save_rt = runtime.clone();
+    let stats_rt = runtime.clone();
     let live_rms = runtime.live_rms_atomic();
+    let open_settings_flag = runtime.open_settings_flag();
+    let settings_backend = SettingsBackend {
+        load_config: Rc::new(move || cfg_rt.current_config()),
+        save_config: Rc::new(move |next| save_rt.save_and_apply_config(next)),
+        load_stats: Rc::new(move || stats_rt.current_stats()),
+        is_demo: false,
+    };
     run_gtk_loop(
         rx,
         None,
         Arc::clone(&stop_flag),
         live_rms,
+        open_settings_flag,
+        Some(settings_backend),
         move |cmd| cmd_rt.handle_ui_command(cmd),
         move || tick_rt.tick(),
     );

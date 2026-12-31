@@ -199,6 +199,7 @@ pub struct DaemonRuntime {
     ui_sink: Arc<dyn UiSink>,
     clock: ClockFn,
     live_rms_bits: Arc<AtomicU32>,
+    open_settings_requested: Arc<AtomicBool>,
 }
 
 impl DaemonRuntime {
@@ -233,7 +234,18 @@ impl DaemonRuntime {
             ui_sink: deps.ui_sink,
             clock: deps.clock,
             live_rms_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            open_settings_requested: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Share the lock-free flag raised by [`IpcRequest::OpenSettings`].
+    pub fn open_settings_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.open_settings_requested)
+    }
+
+    /// Consume and clear a pending request to open the settings window.
+    pub fn take_open_settings_request(&self) -> bool {
+        self.open_settings_requested.swap(false, Ordering::AcqRel)
     }
 
     /// Return a clone of the currently active [`Config`].
@@ -354,6 +366,7 @@ impl DaemonRuntime {
                 Err(err) => IpcResponse::error(format!("failed to reload config: {err}")),
             },
             IpcRequest::OpenSettings => {
+                self.open_settings_requested.store(true, Ordering::Release);
                 let now = self.now_ms();
                 let status = self.inner.lock().unwrap().state_machine.snapshot(now);
                 IpcResponse {

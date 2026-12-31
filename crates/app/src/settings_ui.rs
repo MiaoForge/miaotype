@@ -1,0 +1,1777 @@
+//! Four-page GTK4 "喵言设置" window (`MiaoType Settings`).
+//!
+//! Decoupled from [`crate::runtime::DaemonRuntime`] via [`SettingsBackend`] so the
+//! same UI can run live against `miaotyped` or read-only via `--demo-ui settings`.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use gtk4::gdk::Texture;
+use gtk4::glib;
+use gtk4::prelude::*;
+use gtk4::{
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry, FlowBox,
+    Image, Label, Orientation, PolicyType, Scale, ScrolledWindow, SelectionMode, Stack,
+    StackTransitionType, Switch,
+};
+use miaotype_asr::{inspect_qwen3_asr_model_dir, probe_sherpa_runtime};
+use miaotype_audio::probe_audio_capability;
+use miaotype_core::{Conciseness, Config, Tone, UsageStats, style_preview_sample};
+use miaotype_delivery::{DeliveryBackend, WaylandDeliveryBackend};
+
+const SYMBOLIC_ICON_SVG: &str = include_str!("../../../assets/icons/miaotype-symbolic.svg");
+
+const SETTINGS_CSS: &str = r#"
+window.miao-settings-window {
+    background-image: none;
+    background-color: #12141E;
+    color: #F8FAFC;
+}
+
+.miao-settings-root {
+    background-image: none;
+    background-color: #12141E;
+    border-top: 1px solid rgba(167, 139, 250, 0.32);
+}
+
+.miao-sidebar {
+    background-image: none;
+    background-color: #151824;
+    border-right: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 18px 12px 14px 12px;
+    min-width: 164px;
+}
+
+.miao-brand-title {
+    color: #F8FAFC;
+    font-size: 14px;
+    font-weight: 700;
+}
+
+.miao-brand-sub {
+    color: #94A3B8;
+    font-size: 11px;
+}
+
+.miao-nav-btn {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 9px;
+    color: #CBD5E1;
+    font-size: 13px;
+    font-weight: 500;
+    padding: 8px 12px;
+    min-height: 32px;
+}
+
+.miao-nav-btn:hover {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.05);
+    color: #F8FAFC;
+}
+
+.miao-nav-active {
+    background-image: none;
+    background-color: rgba(123, 104, 255, 0.18);
+    border: 1px solid rgba(167, 139, 250, 0.34);
+    color: #EDE9FE;
+    font-weight: 600;
+}
+
+.miao-status-pill {
+    background-image: none;
+    background-color: rgba(52, 211, 153, 0.10);
+    border: 1px solid rgba(52, 211, 153, 0.28);
+    border-radius: 999px;
+    color: #6EE7B7;
+    font-size: 11.5px;
+    padding: 5px 10px;
+}
+
+.miao-status-pill-warn {
+    background-image: none;
+    background-color: rgba(251, 191, 36, 0.10);
+    border: 1px solid rgba(251, 191, 36, 0.32);
+    color: #FDE68A;
+}
+
+.miao-page {
+    padding: 22px 24px 18px 24px;
+}
+
+.miao-page-title {
+    color: #F8FAFC;
+    font-size: 18px;
+    font-weight: 700;
+}
+
+.miao-card {
+    background-image: none;
+    background-color: #181B26;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 12px;
+    padding: 14px 16px;
+}
+
+.miao-card-dictation {
+    border-color: rgba(167, 139, 250, 0.36);
+}
+
+.miao-card-command {
+    border-color: rgba(34, 211, 238, 0.32);
+}
+
+.miao-card-clickable {
+    background-image: none;
+    background-color: #181B26;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 12px;
+    padding: 13px 15px;
+}
+
+.miao-card-clickable:hover {
+    background-image: none;
+    background-color: #1E2231;
+    border-color: rgba(167, 139, 250, 0.38);
+}
+
+.miao-card-title {
+    color: #E2E8F0;
+    font-size: 13.5px;
+    font-weight: 600;
+}
+
+.miao-metric-label {
+    color: #94A3B8;
+    font-size: 12px;
+}
+
+.miao-metric-value {
+    color: #F8FAFC;
+    font-size: 24px;
+    font-weight: 700;
+}
+
+.miao-metric-green {
+    color: #34D399;
+}
+
+.miao-metric-amber {
+    color: #FBBF24;
+}
+
+.miao-muted {
+    color: #94A3B8;
+    font-size: 12px;
+}
+
+.miao-subtle {
+    color: #64748B;
+    font-size: 11.5px;
+}
+
+.miao-preview-well {
+    background-image: none;
+    background-color: #10121B;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-left: 3px solid #7B68FF;
+    border-radius: 9px;
+    padding: 11px 14px;
+}
+
+.miao-preview-raw {
+    color: #94A3B8;
+    font-size: 12.5px;
+}
+
+.miao-preview-out {
+    color: #F8FAFC;
+    font-size: 13.5px;
+    font-weight: 500;
+}
+
+.miao-chart-bar {
+    background-image: none;
+    background-color: rgba(148, 163, 184, 0.35);
+    border-radius: 6px;
+    min-width: 28px;
+}
+
+.miao-chart-bar-today {
+    background-image: linear-gradient(180deg, #A78BFA, #5E6AD2);
+}
+
+.miao-badge-green {
+    background-image: none;
+    background-color: rgba(52, 211, 153, 0.14);
+    border: 1px solid rgba(52, 211, 153, 0.36);
+    border-radius: 999px;
+    color: #6EE7B7;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 3px 9px;
+}
+
+.miao-badge-muted {
+    background-image: none;
+    background-color: rgba(148, 163, 184, 0.12);
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    border-radius: 999px;
+    color: #CBD5E1;
+    font-size: 11px;
+    padding: 2px 8px;
+}
+
+.miao-keycap {
+    background-image: none;
+    background-color: #10121B;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 6px;
+    color: #E2E8F0;
+    font-family: "JetBrains Mono", "Fira Code", "Noto Sans Mono", monospace;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 3px 8px;
+}
+
+.miao-dot-ok {
+    background-color: #34D399;
+    border-radius: 999px;
+    min-width: 8px;
+    min-height: 8px;
+}
+
+.miao-dot-warn {
+    background-color: #FBBF24;
+    border-radius: 999px;
+    min-width: 8px;
+    min-height: 8px;
+}
+
+.miao-entry {
+    background-image: none;
+    background-color: #10121B;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 8px;
+    color: #F8FAFC;
+    padding: 4px 10px;
+    min-height: 30px;
+    font-size: 12.5px;
+}
+
+.miao-entry:focus-within {
+    border-color: rgba(167, 139, 250, 0.55);
+}
+
+.miao-btn-accent {
+    background-image: linear-gradient(135deg, #7B68FF, #5E6AD2);
+    border: none;
+    border-radius: 8px;
+    color: #FFFFFF;
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 5px 12px;
+    min-height: 30px;
+}
+
+.miao-btn-secondary {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 8px;
+    color: #E2E8F0;
+    font-size: 12.5px;
+    padding: 4px 11px;
+    min-height: 28px;
+}
+
+.miao-btn-secondary:hover {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.12);
+}
+
+.miao-chip {
+    background-image: none;
+    background-color: rgba(123, 104, 255, 0.14);
+    border: 1px solid rgba(167, 139, 250, 0.28);
+    border-radius: 999px;
+    padding: 2px 6px 2px 10px;
+}
+
+.miao-chip-label {
+    color: #EDE9FE;
+    font-size: 12px;
+}
+
+.miao-chip-remove {
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    color: #94A3B8;
+    font-size: 12px;
+    padding: 0 4px;
+    min-width: 18px;
+    min-height: 18px;
+}
+
+.miao-chip-remove:hover {
+    color: #F8FAFC;
+}
+
+.miao-alias-row {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.03);
+    border-radius: 7px;
+    padding: 5px 10px;
+}
+
+.miao-settings-scale trough {
+    background-color: rgba(255, 255, 255, 0.10);
+    border-radius: 999px;
+    min-height: 6px;
+}
+
+.miao-settings-scale highlight {
+    background-image: linear-gradient(90deg, #7B68FF, #A78BFA);
+    border-radius: 999px;
+}
+
+.miao-settings-scale slider {
+    background-color: #EDE9FE;
+    border: 2px solid #7B68FF;
+    border-radius: 999px;
+    min-width: 16px;
+    min-height: 16px;
+}
+
+.miao-diag-panel {
+    background-image: none;
+    background-color: #10121B;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 9px;
+    padding: 10px 12px;
+}
+
+.miao-error-text {
+    color: #FCA5A5;
+    font-size: 12px;
+}
+"#;
+
+/// Backend callbacks backing the settings window (live daemon or read-only demo).
+pub struct SettingsBackend {
+    pub load_config: Rc<dyn Fn() -> Config>,
+    pub save_config: Rc<dyn Fn(Config) -> Result<(), String>>,
+    pub load_stats: Rc<dyn Fn() -> UsageStats>,
+    pub is_demo: bool,
+}
+
+type RefreshFn = Rc<dyn Fn()>;
+type ConfigRefresh = Rc<dyn Fn(&Config)>;
+type OverviewRefresh = Rc<dyn Fn(&Config, &UsageStats)>;
+
+/// Handle to the lazily shown `MiaoType Settings` window.
+pub struct SettingsWindow {
+    window: ApplicationWindow,
+    refresh: RefreshFn,
+}
+
+impl SettingsWindow {
+    pub fn build(app: &Application, backend: SettingsBackend) -> Self {
+        load_settings_css();
+
+        let window = ApplicationWindow::builder()
+            .application(app)
+            .title("MiaoType Settings")
+            .default_width(780)
+            .default_height(560)
+            .resizable(true)
+            .hide_on_close(!backend.is_demo)
+            .build();
+        window.add_css_class("miao-settings-window");
+
+        let root = GtkBox::new(Orientation::Horizontal, 0);
+        root.add_css_class("miao-settings-root");
+        window.set_child(Some(&root));
+
+        let current_cfg = Rc::new(RefCell::new((backend.load_config)()));
+        let syncing = Rc::new(Cell::new(false));
+        let save_fn = Rc::clone(&backend.save_config);
+        let load_cfg_fn = Rc::clone(&backend.load_config);
+        let load_stats_fn = Rc::clone(&backend.load_stats);
+
+        let stack = Stack::new();
+        stack.set_transition_type(StackTransitionType::Crossfade);
+        stack.set_transition_duration(120);
+        stack.set_hexpand(true);
+        stack.set_vexpand(true);
+
+        // Sidebar
+        let sidebar = GtkBox::new(Orientation::Vertical, 6);
+        sidebar.add_css_class("miao-sidebar");
+
+        let brand = GtkBox::new(Orientation::Horizontal, 8);
+        brand.set_margin_bottom(14);
+        if let Some(icon) = load_symbolic_icon(20) {
+            brand.append(&icon);
+        }
+        let brand_text = GtkBox::new(Orientation::Vertical, 0);
+        let title = Label::new(Some("MiaoType 喵言"));
+        title.add_css_class("miao-brand-title");
+        title.set_halign(Align::Start);
+        let sub = Label::new(Some("本地语音草稿"));
+        sub.add_css_class("miao-brand-sub");
+        sub.set_halign(Align::Start);
+        brand_text.append(&title);
+        brand_text.append(&sub);
+        brand.append(&brand_text);
+        sidebar.append(&brand);
+
+        let nav_specs = [
+            ("overview", "总览"),
+            ("style", "表达风格"),
+            ("shortcuts", "快捷键与指令"),
+            ("models", "模型与词表"),
+        ];
+        let nav_buttons: Rc<Vec<(&'static str, Button)>> = Rc::new(
+            nav_specs
+                .iter()
+                .map(|&(name, label)| {
+                    let btn = Button::with_label(label);
+                    btn.add_css_class("miao-nav-btn");
+                    btn.set_halign(Align::Fill);
+                    if let Some(child) = btn.child() {
+                        child.set_halign(Align::Start);
+                    }
+                    sidebar.append(&btn);
+                    (name, btn)
+                })
+                .collect(),
+        );
+
+        let spacer = GtkBox::new(Orientation::Vertical, 0);
+        spacer.set_vexpand(true);
+        sidebar.append(&spacer);
+
+        let sidebar_status = Label::new(Some("● 本地离线就绪"));
+        sidebar_status.add_css_class("miao-status-pill");
+        sidebar_status.set_halign(Align::Start);
+        sidebar.append(&sidebar_status);
+
+        root.append(&sidebar);
+        root.append(&stack);
+
+        let switch_page: Rc<dyn Fn(&str)> = {
+            let stack = stack.clone();
+            let nav_buttons = Rc::clone(&nav_buttons);
+            Rc::new(move |page: &str| {
+                stack.set_visible_child_name(page);
+                for (name, btn) in nav_buttons.iter() {
+                    if *name == page {
+                        btn.add_css_class("miao-nav-active");
+                    } else {
+                        btn.remove_css_class("miao-nav-active");
+                    }
+                }
+            })
+        };
+
+        for (name, btn) in nav_buttons.iter() {
+            let sw = Rc::clone(&switch_page);
+            let target = *name;
+            btn.connect_clicked(move |_| sw(target));
+        }
+
+        // Global error label (shown on models page footer & updated on save failure)
+        let error_label = Label::new(None);
+        error_label.add_css_class("miao-error-text");
+        error_label.set_halign(Align::Start);
+        error_label.set_wrap(true);
+        error_label.set_visible(false);
+
+        let refresh_cell: Rc<RefCell<Option<RefreshFn>>> = Rc::new(RefCell::new(None));
+
+        let commit_config: Rc<dyn Fn(Config)> = {
+            let current_cfg = Rc::clone(&current_cfg);
+            let save_fn = Rc::clone(&save_fn);
+            let error_label = error_label.clone();
+            let refresh_cell = Rc::clone(&refresh_cell);
+            Rc::new(move |next: Config| match save_fn(next.clone()) {
+                Ok(()) => {
+                    *current_cfg.borrow_mut() = next;
+                    error_label.set_visible(false);
+                    error_label.set_text("");
+                    if let Some(rf) = refresh_cell.borrow().as_ref() {
+                        rf();
+                    }
+                }
+                Err(msg) => {
+                    error_label.set_text(&format!("保存失败：{msg}"));
+                    error_label.set_visible(true);
+                }
+            })
+        };
+
+        // --- Page 1: 总览 ---
+        let (overview_page, refresh_overview) = build_overview_page(Rc::clone(&switch_page));
+        stack.add_named(&overview_page, Some("overview"));
+
+        // --- Page 2: 表达风格 ---
+        let (style_page, refresh_style) = build_style_page(
+            Rc::clone(&current_cfg),
+            Rc::clone(&syncing),
+            Rc::clone(&commit_config),
+        );
+        stack.add_named(&style_page, Some("style"));
+
+        // --- Page 3: 快捷键与指令 ---
+        let (shortcuts_page, refresh_shortcuts) = build_shortcuts_page(
+            Rc::clone(&current_cfg),
+            Rc::clone(&syncing),
+            Rc::clone(&commit_config),
+        );
+        stack.add_named(&shortcuts_page, Some("shortcuts"));
+
+        // --- Page 4: 模型与词表 ---
+        let (models_page, refresh_models) = build_models_page(
+            Rc::clone(&current_cfg),
+            Rc::clone(&syncing),
+            Rc::clone(&commit_config),
+            error_label.clone(),
+        );
+        stack.add_named(&models_page, Some("models"));
+
+        let refresh: Rc<dyn Fn()> = {
+            let current_cfg = Rc::clone(&current_cfg);
+            let syncing = Rc::clone(&syncing);
+            let sidebar_status = sidebar_status.clone();
+            Rc::new(move || {
+                let cfg = load_cfg_fn();
+                let stats = load_stats_fn();
+                *current_cfg.borrow_mut() = cfg.clone();
+
+                let offline = is_fully_offline(&cfg);
+                let model_ready = cfg
+                    .model_dir
+                    .as_deref()
+                    .is_some_and(|p| inspect_qwen3_asr_model_dir(p).valid);
+                if model_ready && offline {
+                    sidebar_status.set_text("● 本地离线就绪");
+                    sidebar_status.remove_css_class("miao-status-pill-warn");
+                } else if !offline {
+                    sidebar_status.set_text("● 已启用远端整理");
+                    sidebar_status.add_css_class("miao-status-pill-warn");
+                } else {
+                    sidebar_status.set_text("● 本地模型待配置");
+                    sidebar_status.add_css_class("miao-status-pill-warn");
+                }
+
+                syncing.set(true);
+                refresh_overview(&cfg, &stats);
+                refresh_style(&cfg);
+                refresh_shortcuts(&cfg);
+                refresh_models(&cfg);
+                syncing.set(false);
+            })
+        };
+
+        *refresh_cell.borrow_mut() = Some(Rc::clone(&refresh));
+        switch_page("overview");
+        refresh();
+
+        Self { window, refresh }
+    }
+
+    /// Refresh live config/stats and bring the settings window to the front.
+    pub fn present(&self) {
+        (self.refresh)();
+        self.window.present();
+    }
+}
+
+fn build_overview_page(switch_page: Rc<dyn Fn(&str)>) -> (GtkBox, OverviewRefresh) {
+    let page = GtkBox::new(Orientation::Vertical, 14);
+    page.add_css_class("miao-page");
+
+    let header = Label::new(Some("总览"));
+    header.add_css_class("miao-page-title");
+    header.set_halign(Align::Start);
+    page.append(&header);
+
+    // Top 3 metric cards
+    let metrics = GtkBox::new(Orientation::Horizontal, 12);
+    metrics.set_homogeneous(true);
+
+    let (today_card, today_val) = metric_card("今日听写", "0 字", None);
+    let (saved_card, saved_val) = metric_card("累计节省", "0 秒", None);
+    let (offline_card, offline_val) = metric_card("本地离线", "100%", Some("miao-metric-green"));
+    metrics.append(&today_card);
+    metrics.append(&saved_card);
+    metrics.append(&offline_card);
+    page.append(&metrics);
+
+    // 7-day chart card
+    let chart_card = GtkBox::new(Orientation::Vertical, 10);
+    chart_card.add_css_class("miao-card");
+    let chart_title = Label::new(Some("最近 7 天听写"));
+    chart_title.add_css_class("miao-card-title");
+    chart_title.set_halign(Align::Start);
+    chart_card.append(&chart_title);
+
+    let bars_row = GtkBox::new(Orientation::Horizontal, 10);
+    bars_row.set_homogeneous(true);
+    bars_row.set_margin_top(6);
+
+    let bar_slots: Rc<Vec<(GtkBox, Label)>> = Rc::new(
+        (0..7)
+            .map(|i| {
+                let col = GtkBox::new(Orientation::Vertical, 6);
+                col.set_halign(Align::Center);
+
+                let bar_area = GtkBox::new(Orientation::Vertical, 0);
+                bar_area.set_size_request(-1, 96);
+                bar_area.set_valign(Align::End);
+
+                let bar = GtkBox::new(Orientation::Vertical, 0);
+                bar.add_css_class("miao-chart-bar");
+                if i == 6 {
+                    bar.add_css_class("miao-chart-bar-today");
+                }
+                bar.set_halign(Align::Center);
+                bar.set_valign(Align::End);
+                bar.set_size_request(28, 8);
+                bar_area.append(&bar);
+
+                let day_label = Label::new(Some("--/--"));
+                day_label.add_css_class("miao-subtle");
+                day_label.set_halign(Align::Center);
+
+                col.append(&bar_area);
+                col.append(&day_label);
+                bars_row.append(&col);
+                (bar, day_label)
+            })
+            .collect(),
+    );
+    chart_card.append(&bars_row);
+    page.append(&chart_card);
+
+    // Bottom 2 quick-jump cards
+    let jumps = GtkBox::new(Orientation::Horizontal, 12);
+    jumps.set_homogeneous(true);
+
+    let (style_jump, style_jump_val) = quick_jump_card("当前风格", "轻度顺句 · 平和适中");
+    {
+        let sw = Rc::clone(&switch_page);
+        style_jump.connect_clicked(move |_| sw("style"));
+    }
+    let (glossary_jump, glossary_jump_val) = quick_jump_card("个人词表", "0 术语 · 0 纠错");
+    {
+        let sw = Rc::clone(&switch_page);
+        glossary_jump.connect_clicked(move |_| sw("models"));
+    }
+    jumps.append(&style_jump);
+    jumps.append(&glossary_jump);
+    page.append(&jumps);
+
+    let spacer = GtkBox::new(Orientation::Vertical, 0);
+    spacer.set_vexpand(true);
+    page.append(&spacer);
+
+    let footer = Label::new(Some("仅本地统计字数与时长，绝不保存任何说话原文"));
+    footer.add_css_class("miao-subtle");
+    footer.set_halign(Align::Start);
+    page.append(&footer);
+
+    let refresh: OverviewRefresh = Rc::new(move |cfg, stats| {
+        let today = miaotype_core::today_local_date_string();
+        today_val.set_text(&format!("{} 字", stats.today_chars(&today)));
+        saved_val.set_text(&format_saved_duration(stats.estimated_saved_secs()));
+
+        if is_fully_offline(cfg) {
+            offline_val.set_text("100%");
+            offline_val.add_css_class("miao-metric-green");
+            offline_val.remove_css_class("miao-metric-amber");
+        } else {
+            offline_val.set_text("含远端");
+            offline_val.remove_css_class("miao-metric-green");
+            offline_val.add_css_class("miao-metric-amber");
+        }
+
+        let days = stats.last_7_days(&today);
+        let values: Vec<u64> = days.iter().map(|(_, c)| *c).collect();
+        let heights = normalize_bar_heights(&values);
+        for (idx, (bar, label)) in bar_slots.iter().enumerate() {
+            let h = heights.get(idx).copied().unwrap_or(8);
+            bar.set_size_request(28, h);
+            if let Some((date, chars)) = days.get(idx) {
+                label.set_text(&short_date_label(date));
+                bar.set_tooltip_text(Some(&format!("{date}：{chars} 字")));
+            }
+        }
+
+        style_jump_val.set_text(&format!(
+            "{} · {}",
+            conciseness_label(cfg.style.conciseness),
+            tone_label(cfg.style.tone)
+        ));
+        glossary_jump_val.set_text(&format!(
+            "{} 术语 · {} 纠错",
+            cfg.glossary.terms.len(),
+            cfg.glossary.aliases.len()
+        ));
+    });
+
+    (page, refresh)
+}
+
+fn metric_card(label: &str, value: &str, value_class: Option<&str>) -> (GtkBox, Label) {
+    let card = GtkBox::new(Orientation::Vertical, 6);
+    card.add_css_class("miao-card");
+    let lbl = Label::new(Some(label));
+    lbl.add_css_class("miao-metric-label");
+    lbl.set_halign(Align::Start);
+    let val = Label::new(Some(value));
+    val.add_css_class("miao-metric-value");
+    if let Some(cls) = value_class {
+        val.add_css_class(cls);
+    }
+    val.set_halign(Align::Start);
+    card.append(&lbl);
+    card.append(&val);
+    (card, val)
+}
+
+fn quick_jump_card(title: &str, subtitle: &str) -> (Button, Label) {
+    let btn = Button::new();
+    btn.add_css_class("miao-card-clickable");
+    let inner = GtkBox::new(Orientation::Vertical, 4);
+    let row = GtkBox::new(Orientation::Horizontal, 6);
+    let t = Label::new(Some(title));
+    t.add_css_class("miao-card-title");
+    t.set_hexpand(true);
+    t.set_halign(Align::Start);
+    let arrow = Label::new(Some("→"));
+    arrow.add_css_class("miao-muted");
+    row.append(&t);
+    row.append(&arrow);
+    let s = Label::new(Some(subtitle));
+    s.add_css_class("miao-muted");
+    s.set_halign(Align::Start);
+    inner.append(&row);
+    inner.append(&s);
+    btn.set_child(Some(&inner));
+    (btn, s)
+}
+
+fn build_style_page(
+    current_cfg: Rc<RefCell<Config>>,
+    syncing: Rc<Cell<bool>>,
+    commit_config: Rc<dyn Fn(Config)>,
+) -> (GtkBox, ConfigRefresh) {
+    let page = GtkBox::new(Orientation::Vertical, 14);
+    page.add_css_class("miao-page");
+
+    let header = Label::new(Some("表达风格"));
+    header.add_css_class("miao-page-title");
+    header.set_halign(Align::Start);
+    page.append(&header);
+
+    let main_card = GtkBox::new(Orientation::Vertical, 12);
+    main_card.add_css_class("miao-card");
+    let card_title = Label::new(Some("表达风格微调"));
+    card_title.add_css_class("miao-card-title");
+    card_title.set_halign(Align::Start);
+    main_card.append(&card_title);
+
+    // Conciseness slider
+    let c_head = GtkBox::new(Orientation::Horizontal, 8);
+    let c_label = Label::new(Some("语言精炼度"));
+    c_label.add_css_class("miao-card-title");
+    c_label.set_hexpand(true);
+    c_label.set_halign(Align::Start);
+    let c_value = Label::new(Some("轻度顺句"));
+    c_value.add_css_class("miao-muted");
+    c_head.append(&c_label);
+    c_head.append(&c_value);
+    main_card.append(&c_head);
+
+    let c_scale = Scale::with_range(Orientation::Horizontal, 0.0, 2.0, 1.0);
+    c_scale.add_css_class("miao-settings-scale");
+    c_scale.set_draw_value(false);
+    c_scale.set_round_digits(0);
+    c_scale.set_increments(1.0, 1.0);
+    main_card.append(&c_scale);
+    main_card.append(&scale_tick_labels(&["原汁原味", "轻度顺句", "干练精简"]));
+
+    // Tone slider
+    let t_head = GtkBox::new(Orientation::Horizontal, 8);
+    t_head.set_margin_top(6);
+    let t_label = Label::new(Some("语气严谨度"));
+    t_label.add_css_class("miao-card-title");
+    t_label.set_hexpand(true);
+    t_label.set_halign(Align::Start);
+    let t_value = Label::new(Some("平和适中"));
+    t_value.add_css_class("miao-muted");
+    t_head.append(&t_label);
+    t_head.append(&t_value);
+    main_card.append(&t_head);
+
+    let t_scale = Scale::with_range(Orientation::Horizontal, 0.0, 2.0, 1.0);
+    t_scale.add_css_class("miao-settings-scale");
+    t_scale.set_draw_value(false);
+    t_scale.set_round_digits(0);
+    t_scale.set_increments(1.0, 1.0);
+    main_card.append(&t_scale);
+    main_card.append(&scale_tick_labels(&["活泼口语", "平和适中", "正式严谨"]));
+
+    // Live 0ms preview inset card
+    let preview = GtkBox::new(Orientation::Vertical, 6);
+    preview.add_css_class("miao-preview-well");
+    preview.set_margin_top(8);
+    let preview_title = Label::new(Some("实时效果预览"));
+    preview_title.add_css_class("miao-subtle");
+    preview_title.set_halign(Align::Start);
+    let preview_raw = Label::new(None);
+    preview_raw.add_css_class("miao-preview-raw");
+    preview_raw.set_halign(Align::Start);
+    preview_raw.set_wrap(true);
+    let preview_out = Label::new(None);
+    preview_out.add_css_class("miao-preview-out");
+    preview_out.set_halign(Align::Start);
+    preview_out.set_wrap(true);
+    preview.append(&preview_title);
+    preview.append(&preview_raw);
+    preview.append(&preview_out);
+    main_card.append(&preview);
+    page.append(&main_card);
+
+    // Natural formatting & safety card
+    let fmt_card = GtkBox::new(Orientation::Vertical, 12);
+    fmt_card.add_css_class("miao-card");
+    let fmt_title = Label::new(Some("自然排版与保护"));
+    fmt_title.add_css_class("miao-card-title");
+    fmt_title.set_halign(Align::Start);
+    fmt_card.append(&fmt_title);
+
+    let (sem_row, sem_switch) = switch_row(
+        "按语义自然分段与引述",
+        Some("长口述自动换段，直接引述与报错自动补中文引号"),
+    );
+    fmt_card.append(&sem_row);
+
+    let guard_row = GtkBox::new(Orientation::Horizontal, 12);
+    let guard_text = GtkBox::new(Orientation::Vertical, 2);
+    guard_text.set_hexpand(true);
+    let guard_title = Label::new(Some("安全风险守护"));
+    guard_title.add_css_class("miao-card-title");
+    guard_title.set_halign(Align::Start);
+    let guard_sub = Label::new(Some("守住否定词、数字与实体配对"));
+    guard_sub.add_css_class("miao-muted");
+    guard_sub.set_halign(Align::Start);
+    guard_text.append(&guard_title);
+    guard_text.append(&guard_sub);
+    let guard_badge = Label::new(Some("始终开启"));
+    guard_badge.add_css_class("miao-badge-green");
+    guard_badge.set_valign(Align::Center);
+    guard_row.append(&guard_text);
+    guard_row.append(&guard_badge);
+    fmt_card.append(&guard_row);
+
+    page.append(&fmt_card);
+
+    let update_preview = {
+        let c_value = c_value.clone();
+        let t_value = t_value.clone();
+        let preview_raw = preview_raw.clone();
+        let preview_out = preview_out.clone();
+        Rc::new(move |style: &miaotype_core::StyleConfig| {
+            c_value.set_text(conciseness_label(style.conciseness));
+            t_value.set_text(tone_label(style.tone));
+            let (raw, out) = style_preview_sample(style);
+            preview_raw.set_text(&format!("口述：{raw}"));
+            preview_out.set_text(&format!("整理：{out}"));
+        })
+    };
+
+    {
+        let cfg_ref = Rc::clone(&current_cfg);
+        let syncing = Rc::clone(&syncing);
+        let commit = Rc::clone(&commit_config);
+        let update_preview = Rc::clone(&update_preview);
+        c_scale.connect_value_changed(move |sc| {
+            if syncing.get() {
+                return;
+            }
+            let mut next = cfg_ref.borrow().clone();
+            let chosen = scale_to_conciseness(sc.value());
+            if next.style.conciseness == chosen {
+                return;
+            }
+            next.style.conciseness = chosen;
+            update_preview(&next.style);
+            commit(next);
+        });
+    }
+
+    {
+        let cfg_ref = Rc::clone(&current_cfg);
+        let syncing = Rc::clone(&syncing);
+        let commit = Rc::clone(&commit_config);
+        let update_preview = Rc::clone(&update_preview);
+        t_scale.connect_value_changed(move |sc| {
+            if syncing.get() {
+                return;
+            }
+            let mut next = cfg_ref.borrow().clone();
+            let chosen = scale_to_tone(sc.value());
+            if next.style.tone == chosen {
+                return;
+            }
+            next.style.tone = chosen;
+            update_preview(&next.style);
+            commit(next);
+        });
+    }
+
+    {
+        let cfg_ref = Rc::clone(&current_cfg);
+        let syncing = Rc::clone(&syncing);
+        let commit = Rc::clone(&commit_config);
+        sem_switch.connect_state_set(move |_, active| {
+            if syncing.get() {
+                return glib::Propagation::Proceed;
+            }
+            let mut next = cfg_ref.borrow().clone();
+            if next.style.semantic_formatting != active {
+                next.style.semantic_formatting = active;
+                commit(next);
+            }
+            glib::Propagation::Proceed
+        });
+    }
+
+    let refresh: Rc<dyn Fn(&Config)> = Rc::new(move |cfg| {
+        c_scale.set_value(conciseness_to_scale(cfg.style.conciseness));
+        t_scale.set_value(tone_to_scale(cfg.style.tone));
+        sem_switch.set_active(cfg.style.semantic_formatting);
+        update_preview(&cfg.style);
+    });
+
+    (page, refresh)
+}
+
+fn scale_tick_labels(labels: &[&str; 3]) -> GtkBox {
+    let row = GtkBox::new(Orientation::Horizontal, 0);
+    let left = Label::new(Some(labels[0]));
+    left.add_css_class("miao-subtle");
+    left.set_halign(Align::Start);
+    left.set_hexpand(true);
+
+    let mid = Label::new(Some(labels[1]));
+    mid.add_css_class("miao-subtle");
+    mid.set_halign(Align::Center);
+    mid.set_hexpand(true);
+
+    let right = Label::new(Some(labels[2]));
+    right.add_css_class("miao-subtle");
+    right.set_halign(Align::End);
+    right.set_hexpand(true);
+
+    row.append(&left);
+    row.append(&mid);
+    row.append(&right);
+    row
+}
+
+fn build_shortcuts_page(
+    current_cfg: Rc<RefCell<Config>>,
+    syncing: Rc<Cell<bool>>,
+    commit_config: Rc<dyn Fn(Config)>,
+) -> (GtkBox, ConfigRefresh) {
+    let page = GtkBox::new(Orientation::Vertical, 14);
+    page.add_css_class("miao-page");
+
+    let header = Label::new(Some("快捷键与指令"));
+    header.add_css_class("miao-page-title");
+    header.set_halign(Align::Start);
+    page.append(&header);
+
+    // Top two mode cards
+    let modes = GtkBox::new(Orientation::Horizontal, 12);
+    modes.set_homogeneous(true);
+
+    let dict_card = GtkBox::new(Orientation::Vertical, 8);
+    dict_card.add_css_class("miao-card");
+    dict_card.add_css_class("miao-card-dictation");
+    let dict_top = GtkBox::new(Orientation::Horizontal, 8);
+    let dict_title = Label::new(Some("纯听写模式"));
+    dict_title.add_css_class("miao-card-title");
+    dict_title.set_hexpand(true);
+    dict_title.set_halign(Align::Start);
+    let dict_badge = Label::new(Some("单击切换"));
+    dict_badge.add_css_class("miao-badge-muted");
+    dict_top.append(&dict_title);
+    dict_top.append(&dict_badge);
+    let dict_key = Label::new(Some("右 Alt"));
+    dict_key.add_css_class("miao-keycap");
+    dict_key.set_halign(Align::Start);
+    let dict_sub = Label::new(Some("语音即文本，直出到光标处"));
+    dict_sub.add_css_class("miao-muted");
+    dict_sub.set_halign(Align::Start);
+    dict_sub.set_wrap(true);
+    dict_card.append(&dict_top);
+    dict_card.append(&dict_key);
+    dict_card.append(&dict_sub);
+
+    let cmd_card = GtkBox::new(Orientation::Vertical, 8);
+    cmd_card.add_css_class("miao-card");
+    cmd_card.add_css_class("miao-card-command");
+    let cmd_top = GtkBox::new(Orientation::Horizontal, 8);
+    let cmd_title = Label::new(Some("划词语音指令"));
+    cmd_title.add_css_class("miao-card-title");
+    cmd_title.set_hexpand(true);
+    cmd_title.set_halign(Align::Start);
+    let cmd_switch = Switch::new();
+    cmd_switch.set_valign(Align::Center);
+    cmd_top.append(&cmd_title);
+    cmd_top.append(&cmd_switch);
+    let cmd_key = Label::new(Some("Super + 右 Alt"));
+    cmd_key.add_css_class("miao-keycap");
+    cmd_key.set_halign(Align::Start);
+    let cmd_sub = Label::new(Some("划选后说“翻译 / 改写 / 解释”"));
+    cmd_sub.add_css_class("miao-muted");
+    cmd_sub.set_halign(Align::Start);
+    cmd_sub.set_wrap(true);
+    cmd_card.append(&cmd_top);
+    cmd_card.append(&cmd_key);
+    cmd_card.append(&cmd_sub);
+
+    modes.append(&dict_card);
+    modes.append(&cmd_card);
+    page.append(&modes);
+
+    // Middle delivery & learning card
+    let deliv_card = GtkBox::new(Orientation::Vertical, 12);
+    deliv_card.add_css_class("miao-card");
+    let deliv_title = Label::new(Some("投递与改词学习"));
+    deliv_title.add_css_class("miao-card-title");
+    deliv_title.set_halign(Align::Start);
+    deliv_card.append(&deliv_title);
+
+    let (qp_row, qp_switch) = switch_row("自动粘贴到输入框", None);
+    let (expand_row, expand_switch) = switch_row("待取时自动展开草稿条", None);
+    let (clip_row, clip_switch) = switch_row(
+        "直出后 10 秒复制改词提示记词",
+        Some("不监控键盘，仅比对主动复制的修正句"),
+    );
+    deliv_card.append(&qp_row);
+    deliv_card.append(&expand_row);
+    deliv_card.append(&clip_row);
+    page.append(&deliv_card);
+
+    // Bottom offline quick-ask card
+    let ask_card = GtkBox::new(Orientation::Horizontal, 12);
+    ask_card.add_css_class("miao-card");
+    let ask_left = GtkBox::new(Orientation::Horizontal, 8);
+    ask_left.set_hexpand(true);
+    ask_left.set_valign(Align::Center);
+    let ask_title = Label::new(Some("本地离线快问"));
+    ask_title.add_css_class("miao-card-title");
+    let ask_badge = Label::new(Some("可选"));
+    ask_badge.add_css_class("miao-badge-muted");
+    ask_left.append(&ask_title);
+    ask_left.append(&ask_badge);
+    let ask_switch = Switch::new();
+    ask_switch.set_valign(Align::Center);
+    ask_card.append(&ask_left);
+    ask_card.append(&ask_switch);
+    page.append(&ask_card);
+
+    bind_bool_switch(
+        &cmd_switch,
+        Rc::clone(&current_cfg),
+        Rc::clone(&syncing),
+        Rc::clone(&commit_config),
+        |c| c.features.selection_command_enabled,
+        |c, v| c.features.selection_command_enabled = v,
+    );
+    bind_bool_switch(
+        &qp_switch,
+        Rc::clone(&current_cfg),
+        Rc::clone(&syncing),
+        Rc::clone(&commit_config),
+        |c| c.quick_paste_enabled,
+        |c, v| c.quick_paste_enabled = v,
+    );
+    bind_bool_switch(
+        &expand_switch,
+        Rc::clone(&current_cfg),
+        Rc::clone(&syncing),
+        Rc::clone(&commit_config),
+        |c| c.auto_expand_draft,
+        |c, v| c.auto_expand_draft = v,
+    );
+    bind_bool_switch(
+        &clip_switch,
+        Rc::clone(&current_cfg),
+        Rc::clone(&syncing),
+        Rc::clone(&commit_config),
+        |c| c.features.clipboard_learn_enabled,
+        |c, v| c.features.clipboard_learn_enabled = v,
+    );
+    bind_bool_switch(
+        &ask_switch,
+        Rc::clone(&current_cfg),
+        Rc::clone(&syncing),
+        Rc::clone(&commit_config),
+        |c| c.features.offline_quick_ask_enabled,
+        |c, v| c.features.offline_quick_ask_enabled = v,
+    );
+
+    let refresh: Rc<dyn Fn(&Config)> = Rc::new(move |cfg| {
+        cmd_switch.set_active(cfg.features.selection_command_enabled);
+        qp_switch.set_active(cfg.quick_paste_enabled);
+        expand_switch.set_active(cfg.auto_expand_draft);
+        clip_switch.set_active(cfg.features.clipboard_learn_enabled);
+        ask_switch.set_active(cfg.features.offline_quick_ask_enabled);
+    });
+
+    (page, refresh)
+}
+
+fn bind_bool_switch(
+    sw: &Switch,
+    cfg_ref: Rc<RefCell<Config>>,
+    syncing: Rc<Cell<bool>>,
+    commit: Rc<dyn Fn(Config)>,
+    getter: fn(&Config) -> bool,
+    setter: fn(&mut Config, bool),
+) {
+    sw.connect_state_set(move |_, active| {
+        if syncing.get() {
+            return glib::Propagation::Proceed;
+        }
+        let mut next = cfg_ref.borrow().clone();
+        if getter(&next) != active {
+            setter(&mut next, active);
+            commit(next);
+        }
+        glib::Propagation::Proceed
+    });
+}
+
+fn switch_row(title: &str, subtitle: Option<&str>) -> (GtkBox, Switch) {
+    let row = GtkBox::new(Orientation::Horizontal, 12);
+    let text_col = GtkBox::new(Orientation::Vertical, 2);
+    text_col.set_hexpand(true);
+    let t = Label::new(Some(title));
+    t.add_css_class("miao-card-title");
+    t.set_halign(Align::Start);
+    text_col.append(&t);
+    if let Some(sub) = subtitle {
+        let s = Label::new(Some(sub));
+        s.add_css_class("miao-muted");
+        s.set_halign(Align::Start);
+        s.set_wrap(true);
+        text_col.append(&s);
+    }
+    let sw = Switch::new();
+    sw.set_valign(Align::Center);
+    row.append(&text_col);
+    row.append(&sw);
+    (row, sw)
+}
+
+fn build_models_page(
+    current_cfg: Rc<RefCell<Config>>,
+    syncing: Rc<Cell<bool>>,
+    commit_config: Rc<dyn Fn(Config)>,
+    error_label: Label,
+) -> (GtkBox, ConfigRefresh) {
+    let page = GtkBox::new(Orientation::Vertical, 12);
+    page.add_css_class("miao-page");
+
+    let header = Label::new(Some("模型与词表"));
+    header.add_css_class("miao-page-title");
+    header.set_halign(Align::Start);
+    page.append(&header);
+
+    // Top card: local engines
+    let engine_card = GtkBox::new(Orientation::Vertical, 10);
+    engine_card.add_css_class("miao-card");
+    let engine_title = Label::new(Some("本地引擎"));
+    engine_title.add_css_class("miao-card-title");
+    engine_title.set_halign(Align::Start);
+    engine_card.append(&engine_title);
+
+    let asr_row = GtkBox::new(Orientation::Horizontal, 10);
+    let asr_dot = GtkBox::new(Orientation::Horizontal, 0);
+    asr_dot.add_css_class("miao-dot-warn");
+    asr_dot.set_valign(Align::Center);
+    let asr_lbl = Label::new(Some("语音识别"));
+    asr_lbl.add_css_class("miao-card-title");
+    let asr_info = Label::new(Some("未配置"));
+    asr_info.add_css_class("miao-muted");
+    asr_info.set_hexpand(true);
+    asr_info.set_halign(Align::End);
+    asr_info.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+    asr_row.append(&asr_dot);
+    asr_row.append(&asr_lbl);
+    asr_row.append(&asr_info);
+    engine_card.append(&asr_row);
+
+    let polish_row = GtkBox::new(Orientation::Horizontal, 10);
+    let polish_dot = GtkBox::new(Orientation::Horizontal, 0);
+    polish_dot.add_css_class("miao-dot-warn");
+    polish_dot.set_valign(Align::Center);
+    let polish_lbl = Label::new(Some("轻度整理"));
+    polish_lbl.add_css_class("miao-card-title");
+    let polish_info = Label::new(Some("未配置"));
+    polish_info.add_css_class("miao-muted");
+    polish_info.set_hexpand(true);
+    polish_info.set_halign(Align::End);
+    polish_info.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+    let polish_switch = Switch::new();
+    polish_switch.set_valign(Align::Center);
+    polish_row.append(&polish_dot);
+    polish_row.append(&polish_lbl);
+    polish_row.append(&polish_info);
+    polish_row.append(&polish_switch);
+    engine_card.append(&polish_row);
+    page.append(&engine_card);
+
+    // Middle card: quick alias add
+    let add_card = GtkBox::new(Orientation::Vertical, 8);
+    add_card.add_css_class("miao-card");
+    let add_title = Label::new(Some("速添错词修正"));
+    add_title.add_css_class("miao-card-title");
+    add_title.set_halign(Align::Start);
+    add_card.append(&add_title);
+
+    let add_row = GtkBox::new(Orientation::Horizontal, 8);
+    let from_entry = Entry::new();
+    from_entry.add_css_class("miao-entry");
+    from_entry.set_placeholder_text(Some("听错词，如 昆山"));
+    from_entry.set_hexpand(true);
+    let arrow = Label::new(Some("→"));
+    arrow.add_css_class("miao-muted");
+    let to_entry = Entry::new();
+    to_entry.add_css_class("miao-entry");
+    to_entry.set_placeholder_text(Some("正确词，如 Qwen3"));
+    to_entry.set_hexpand(true);
+    let add_btn = Button::with_label("+ 添加");
+    add_btn.add_css_class("miao-btn-accent");
+    add_row.append(&from_entry);
+    add_row.append(&arrow);
+    add_row.append(&to_entry);
+    add_row.append(&add_btn);
+    add_card.append(&add_row);
+    page.append(&add_card);
+
+    // Bottom card: terms FlowBox + aliases list
+    let dict_card = GtkBox::new(Orientation::Vertical, 10);
+    dict_card.add_css_class("miao-card");
+    dict_card.set_vexpand(true);
+    let dict_title = Label::new(Some("常用术语与纠错"));
+    dict_title.add_css_class("miao-card-title");
+    dict_title.set_halign(Align::Start);
+    dict_card.append(&dict_title);
+
+    let term_flow = FlowBox::new();
+    term_flow.set_selection_mode(SelectionMode::None);
+    term_flow.set_column_spacing(6);
+    term_flow.set_row_spacing(6);
+    term_flow.set_homogeneous(false);
+    let term_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .min_content_height(48)
+        .max_content_height(92)
+        .child(&term_flow)
+        .build();
+    dict_card.append(&term_scroll);
+
+    let term_entry = Entry::new();
+    term_entry.add_css_class("miao-entry");
+    term_entry.set_placeholder_text(Some("+ 新术语（回车添加）"));
+    dict_card.append(&term_entry);
+
+    let alias_list = GtkBox::new(Orientation::Vertical, 5);
+    let alias_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .vexpand(true)
+        .min_content_height(72)
+        .child(&alias_list)
+        .build();
+    dict_card.append(&alias_scroll);
+    page.append(&dict_card);
+
+    // Inline read-only diagnostics panel (hidden until clicked)
+    let diag_panel = GtkBox::new(Orientation::Vertical, 4);
+    diag_panel.add_css_class("miao-diag-panel");
+    diag_panel.set_visible(false);
+    page.append(&diag_panel);
+
+    page.append(&error_label);
+
+    // Footer
+    let footer = GtkBox::new(Orientation::Horizontal, 10);
+    let hint = Label::new(Some("改完自动保存并即时热生效"));
+    hint.add_css_class("miao-subtle");
+    hint.set_hexpand(true);
+    hint.set_halign(Align::Start);
+    hint.set_valign(Align::Center);
+    let diag_btn = Button::with_label("诊断自检");
+    diag_btn.add_css_class("miao-btn-secondary");
+    footer.append(&hint);
+    footer.append(&diag_btn);
+    page.append(&footer);
+
+    // Polish switch
+    {
+        let cfg_ref = Rc::clone(&current_cfg);
+        let syncing = Rc::clone(&syncing);
+        let commit = Rc::clone(&commit_config);
+        polish_switch.connect_state_set(move |_, active| {
+            if syncing.get() {
+                return glib::Propagation::Proceed;
+            }
+            let mut next = cfg_ref.borrow().clone();
+            if let Some(polish) = &mut next.polish
+                && polish.enabled != active
+            {
+                polish.enabled = active;
+                commit(next);
+            }
+            glib::Propagation::Proceed
+        });
+    }
+
+    // Add alias handler
+    let submit_alias: Rc<dyn Fn()> = {
+        let from_entry = from_entry.clone();
+        let to_entry = to_entry.clone();
+        let cfg_ref = Rc::clone(&current_cfg);
+        let commit = Rc::clone(&commit_config);
+        Rc::new(move || {
+            let from = from_entry.text().trim().to_owned();
+            let to = to_entry.text().trim().to_owned();
+            if from.is_empty() || to.is_empty() || from == to {
+                return;
+            }
+            let mut next = cfg_ref.borrow().clone();
+            next.glossary.aliases.insert(from, to.clone());
+            if !next.glossary.terms.iter().any(|t| t == &to) {
+                next.glossary.terms.push(to);
+            }
+            from_entry.set_text("");
+            to_entry.set_text("");
+            commit(next);
+        })
+    };
+    {
+        let f = Rc::clone(&submit_alias);
+        add_btn.connect_clicked(move |_| f());
+    }
+    {
+        let f = Rc::clone(&submit_alias);
+        from_entry.connect_activate(move |_| f());
+    }
+    {
+        let f = Rc::clone(&submit_alias);
+        to_entry.connect_activate(move |_| f());
+    }
+
+    // Add term handler
+    {
+        let entry = term_entry.clone();
+        let cfg_ref = Rc::clone(&current_cfg);
+        let commit = Rc::clone(&commit_config);
+        entry.connect_activate(move |e| {
+            let term = e.text().trim().to_owned();
+            if term.is_empty() {
+                return;
+            }
+            let mut next = cfg_ref.borrow().clone();
+            if !next.glossary.terms.iter().any(|t| t == &term) {
+                next.glossary.terms.push(term);
+                e.set_text("");
+                commit(next);
+            } else {
+                e.set_text("");
+            }
+        });
+    }
+
+    // Inline read-only diagnostics button (no mic, no network)
+    {
+        let cfg_ref = Rc::clone(&current_cfg);
+        let panel = diag_panel.clone();
+        diag_btn.connect_clicked(move |_| {
+            if panel.is_visible() {
+                panel.set_visible(false);
+                return;
+            }
+            while let Some(child) = panel.first_child() {
+                panel.remove(&child);
+            }
+            let cfg = cfg_ref.borrow().clone();
+            for (name, ok, detail) in run_inline_diagnostics(&cfg) {
+                let row = GtkBox::new(Orientation::Horizontal, 8);
+                let dot = GtkBox::new(Orientation::Horizontal, 0);
+                dot.add_css_class(if ok { "miao-dot-ok" } else { "miao-dot-warn" });
+                dot.set_valign(Align::Center);
+                let lbl = Label::new(Some(&format!("{name}：{detail}")));
+                lbl.add_css_class("miao-muted");
+                lbl.set_halign(Align::Start);
+                lbl.set_wrap(true);
+                row.append(&dot);
+                row.append(&lbl);
+                panel.append(&row);
+            }
+            panel.set_visible(true);
+        });
+    }
+
+    let refresh: Rc<dyn Fn(&Config)> = {
+        let cfg_ref = Rc::clone(&current_cfg);
+        let commit = Rc::clone(&commit_config);
+        Rc::new(move |cfg| {
+            // ASR status
+            match cfg.model_dir.as_deref() {
+                Some(dir) => {
+                    let valid = inspect_qwen3_asr_model_dir(dir).valid;
+                    let name = dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("local-model");
+                    asr_info.set_text(&format!("{name} · {} 线程", cfg.asr_num_threads));
+                    set_dot_state(&asr_dot, valid);
+                }
+                None => {
+                    asr_info.set_text("未配置");
+                    set_dot_state(&asr_dot, false);
+                }
+            }
+
+            // Polish status
+            match &cfg.polish {
+                Some(pc) => {
+                    polish_info.set_text(&format!("{} · {}", pc.model, pc.endpoint));
+                    polish_switch.set_sensitive(true);
+                    polish_switch.set_active(pc.enabled);
+                    set_dot_state(&polish_dot, pc.enabled);
+                }
+                None => {
+                    polish_info.set_text("未配置（纯离线规则模式）");
+                    polish_switch.set_sensitive(false);
+                    polish_switch.set_active(false);
+                    set_dot_state(&polish_dot, false);
+                }
+            }
+
+            // Terms chips
+            while let Some(child) = term_flow.first_child() {
+                term_flow.remove(&child);
+            }
+            for term in &cfg.glossary.terms {
+                let chip = GtkBox::new(Orientation::Horizontal, 2);
+                chip.add_css_class("miao-chip");
+                let lbl = Label::new(Some(term));
+                lbl.add_css_class("miao-chip-label");
+                let rm = Button::with_label("×");
+                rm.add_css_class("miao-chip-remove");
+                rm.set_tooltip_text(Some("删除术语"));
+                let term_owned = term.clone();
+                let cfg_c = Rc::clone(&cfg_ref);
+                let commit_c = Rc::clone(&commit);
+                rm.connect_clicked(move |_| {
+                    let mut next = cfg_c.borrow().clone();
+                    next.glossary.terms.retain(|t| t != &term_owned);
+                    commit_c(next);
+                });
+                chip.append(&lbl);
+                chip.append(&rm);
+                term_flow.insert(&chip, -1);
+            }
+
+            // Alias rows
+            while let Some(child) = alias_list.first_child() {
+                alias_list.remove(&child);
+            }
+            for (from, to) in &cfg.glossary.aliases {
+                let row = GtkBox::new(Orientation::Horizontal, 8);
+                row.add_css_class("miao-alias-row");
+                let txt = Label::new(Some(&format!("{from} → {to}")));
+                txt.add_css_class("miao-muted");
+                txt.set_hexpand(true);
+                txt.set_halign(Align::Start);
+                let rm = Button::with_label("×");
+                rm.add_css_class("miao-chip-remove");
+                rm.set_tooltip_text(Some("删除纠错"));
+                let from_owned = from.clone();
+                let cfg_c = Rc::clone(&cfg_ref);
+                let commit_c = Rc::clone(&commit);
+                rm.connect_clicked(move |_| {
+                    let mut next = cfg_c.borrow().clone();
+                    next.glossary.aliases.remove(&from_owned);
+                    commit_c(next);
+                });
+                row.append(&txt);
+                row.append(&rm);
+                alias_list.append(&row);
+            }
+        })
+    };
+
+    (page, refresh)
+}
+
+fn set_dot_state(dot: &GtkBox, ok: bool) {
+    if ok {
+        dot.add_css_class("miao-dot-ok");
+        dot.remove_css_class("miao-dot-warn");
+    } else {
+        dot.add_css_class("miao-dot-warn");
+        dot.remove_css_class("miao-dot-ok");
+    }
+}
+
+fn load_settings_css() {
+    let provider = CssProvider::new();
+    provider.load_from_string(SETTINGS_CSS);
+    if let Some(display) = gtk4::gdk::Display::default() {
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+}
+
+fn load_symbolic_icon(size: i32) -> Option<Image> {
+    let tinted = SYMBOLIC_ICON_SVG.replace("currentColor", "#C4B5FD");
+    let bytes = glib::Bytes::from_owned(tinted.into_bytes());
+    let texture = Texture::from_bytes(&bytes).ok()?;
+    let img = Image::from_paintable(Some(&texture));
+    img.set_pixel_size(size);
+    img.set_valign(Align::Center);
+    Some(img)
+}
+
+/// Run a non-intrusive read-only diagnostic check (no microphone, no network).
+pub fn run_inline_diagnostics(config: &Config) -> Vec<(&'static str, bool, String)> {
+    let mut rows = Vec::new();
+
+    match config.model_dir.as_deref() {
+        Some(dir) => {
+            let report = inspect_qwen3_asr_model_dir(dir);
+            if report.valid {
+                rows.push(("ASR 模型", true, "目录完整（只读校验通过）".to_owned()));
+            } else {
+                rows.push((
+                    "ASR 模型",
+                    false,
+                    format!("缺失文件：{}", report.missing.join(", ")),
+                ));
+            }
+        }
+        None => rows.push(("ASR 模型", false, "未配置 model_dir".to_owned())),
+    }
+
+    let rt_probe = probe_sherpa_runtime(config.asr_runtime_lib.as_deref());
+    rows.push(("ASR 运行库", rt_probe.available, rt_probe.detail));
+
+    let audio_probe = probe_audio_capability();
+    rows.push((
+        "音频工具",
+        audio_probe.backend.is_some(),
+        format!(
+            "pw-record={}, parecord={}（未开麦实测）",
+            audio_probe.pw_record_available, audio_probe.parecord_available
+        ),
+    ));
+
+    let caps = WaylandDeliveryBackend::new().probe_capabilities();
+    rows.push((
+        "剪贴板",
+        caps.wl_copy_available && caps.wl_paste_available,
+        format!(
+            "wl-copy={}, wl-paste={}, hyprctl={}",
+            caps.wl_copy_available, caps.wl_paste_available, caps.hyprctl_available
+        ),
+    ));
+
+    match &config.polish {
+        Some(pc) if pc.enabled => rows.push((
+            "整理端点",
+            !pc.is_remote(),
+            format!("已配置 {}（未联网探测）", pc.model),
+        )),
+        Some(_) => rows.push(("整理端点", true, "已暂停（当前走纯离线规则）".to_owned())),
+        None => rows.push(("整理端点", true, "未启用（纯离线规则模式）".to_owned())),
+    }
+
+    rows
+}
+
+/// Map [`Conciseness`] onto discrete slider position (`0.0`, `1.0`, `2.0`).
+pub fn conciseness_to_scale(c: Conciseness) -> f64 {
+    match c {
+        Conciseness::Verbatim => 0.0,
+        Conciseness::Light => 1.0,
+        Conciseness::Concise => 2.0,
+    }
+}
+
+/// Map a slider value onto the nearest [`Conciseness`].
+pub fn scale_to_conciseness(v: f64) -> Conciseness {
+    match v.round() as i32 {
+        i32::MIN..=0 => Conciseness::Verbatim,
+        1 => Conciseness::Light,
+        _ => Conciseness::Concise,
+    }
+}
+
+/// Map [`Tone`] onto discrete slider position (`0.0`, `1.0`, `2.0`).
+pub fn tone_to_scale(t: Tone) -> f64 {
+    match t {
+        Tone::Casual => 0.0,
+        Tone::Balanced => 1.0,
+        Tone::Formal => 2.0,
+    }
+}
+
+/// Map a slider value onto the nearest [`Tone`].
+pub fn scale_to_tone(v: f64) -> Tone {
+    match v.round() as i32 {
+        i32::MIN..=0 => Tone::Casual,
+        1 => Tone::Balanced,
+        _ => Tone::Formal,
+    }
+}
+
+pub fn conciseness_label(c: Conciseness) -> &'static str {
+    match c {
+        Conciseness::Verbatim => "原汁原味",
+        Conciseness::Light => "轻度顺句",
+        Conciseness::Concise => "干练精简",
+    }
+}
+
+pub fn tone_label(t: Tone) -> &'static str {
+    match t {
+        Tone::Casual => "活泼口语",
+        Tone::Balanced => "平和适中",
+        Tone::Formal => "正式严谨",
+    }
+}
+
+/// Normalize daily counts into vertical chart bar heights in `[8, 92]` px.
+pub fn normalize_bar_heights(values: &[u64]) -> Vec<i32> {
+    const MIN_H: i32 = 8;
+    const MAX_H: i32 = 92;
+    let max_val = values.iter().copied().max().unwrap_or(0);
+    if max_val == 0 {
+        return vec![MIN_H; values.len()];
+    }
+    values
+        .iter()
+        .map(|&v| {
+            let ratio = (v as f64 / max_val as f64).clamp(0.0, 1.0);
+            let h = MIN_H as f64 + ratio * (MAX_H - MIN_H) as f64;
+            (h.round() as i32).clamp(MIN_H, MAX_H)
+        })
+        .collect()
+}
+
+/// Format saved seconds (`< 60s` in seconds, otherwise whole minutes).
+pub fn format_saved_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} 秒")
+    } else {
+        format!("{} 分钟", secs / 60)
+    }
+}
+
+/// Shorten `YYYY-MM-DD` to `MM/DD` for compact chart axis labels.
+pub fn short_date_label(ymd: &str) -> String {
+    let mut parts = ymd.split('-');
+    let _y = parts.next();
+    match (parts.next(), parts.next()) {
+        (Some(m), Some(d)) => format!("{m}/{d}"),
+        _ => ymd.to_owned(),
+    }
+}
+
+/// Return `true` when no remote (non-loopback) polish endpoint is actively enabled.
+pub fn is_fully_offline(config: &Config) -> bool {
+    match &config.polish {
+        Some(pc) if pc.enabled => !pc.is_remote(),
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use miaotype_core::PolishConfig;
+
+    #[test]
+    fn slider_and_style_enum_mappings_roundtrip() {
+        for c in [
+            Conciseness::Verbatim,
+            Conciseness::Light,
+            Conciseness::Concise,
+        ] {
+            assert_eq!(scale_to_conciseness(conciseness_to_scale(c)), c);
+        }
+        assert_eq!(scale_to_conciseness(-1.0), Conciseness::Verbatim);
+        assert_eq!(scale_to_conciseness(1.4), Conciseness::Light);
+        assert_eq!(scale_to_conciseness(9.0), Conciseness::Concise);
+
+        for t in [Tone::Casual, Tone::Balanced, Tone::Formal] {
+            assert_eq!(scale_to_tone(tone_to_scale(t)), t);
+        }
+        assert_eq!(scale_to_tone(-2.0), Tone::Casual);
+        assert_eq!(scale_to_tone(0.6), Tone::Balanced);
+        assert_eq!(scale_to_tone(5.0), Tone::Formal);
+    }
+
+    #[test]
+    fn normalize_bar_heights_handles_zero_and_clamps_to_8_92() {
+        assert_eq!(normalize_bar_heights(&[0, 0, 0]), vec![8, 8, 8]);
+        let h = normalize_bar_heights(&[0, 50, 100]);
+        assert_eq!(h[0], 8);
+        assert_eq!(h[1], 50);
+        assert_eq!(h[2], 92);
+        assert!(h.iter().all(|&v| (8..=92).contains(&v)));
+    }
+
+    #[test]
+    fn saved_duration_short_date_and_offline_status_format_cleanly() {
+        assert_eq!(format_saved_duration(0), "0 秒");
+        assert_eq!(format_saved_duration(59), "59 秒");
+        assert_eq!(format_saved_duration(60), "1 分钟");
+        assert_eq!(format_saved_duration(185), "3 分钟");
+        assert_eq!(short_date_label("2026-12-31"), "12/31");
+
+        let mut cfg = Config::default();
+        assert!(is_fully_offline(&cfg));
+        cfg.polish = Some(PolishConfig {
+            enabled: true,
+            endpoint: "https://api.example.com/v1".to_owned(),
+            model: "remote".to_owned(),
+            api_key_env: None,
+            api_key: None,
+            timeout_ms: 5000,
+            allow_remote: true,
+        });
+        assert!(!is_fully_offline(&cfg));
+        cfg.polish.as_mut().unwrap().enabled = false;
+        assert!(is_fully_offline(&cfg));
+    }
+}

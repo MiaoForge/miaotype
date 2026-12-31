@@ -45,6 +45,7 @@ fn cli_roundtrips_all_commands_and_exit_codes_against_mock_server() {
         IpcRequest::Show,
         IpcRequest::Paste,
         IpcRequest::Discard,
+        IpcRequest::OpenSettings,
         IpcRequest::Start, // returns EXIT_BLOCKED
     ];
     let count = expected_requests.len();
@@ -96,6 +97,7 @@ fn cli_roundtrips_all_commands_and_exit_codes_against_mock_server() {
         vec!["show"],
         vec!["paste"],
         vec!["discard"],
+        vec!["settings"],
     ] {
         let out = Command::new(bin_path())
             .env("MIAOTYPE_SOCKET", &sock)
@@ -222,4 +224,19 @@ fn cli_glossary_add_alias_list_updates_config_and_handles_offline_daemon() {
     assert!(stdout.contains("Typelise -> Typeless"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_settings_supports_socket_override_and_reports_offline() {
+    let missing_sock = unique_sock_path("settings-offline");
+    let out = Command::new(bin_path())
+        .args(["settings", "--socket", missing_sock.to_str().unwrap()])
+        .output()
+        .expect("run settings offline");
+    assert_eq!(out.status.code(), Some(EXIT_DAEMON_OFFLINE));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("offline"),
+        "expected clear offline hint, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

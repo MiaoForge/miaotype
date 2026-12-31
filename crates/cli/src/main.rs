@@ -334,7 +334,15 @@ fn print_doctor_table(report: &DoctorReport) {
 }
 
 fn dispatch_ipc(request: IpcRequest, json_output: bool) -> ExitCode {
-    let sock = default_socket_path();
+    dispatch_ipc_to(None, request, json_output)
+}
+
+fn dispatch_ipc_to(
+    socket_override: Option<PathBuf>,
+    request: IpcRequest,
+    json_output: bool,
+) -> ExitCode {
+    let sock = socket_override.unwrap_or_else(default_socket_path);
     match send_request(&sock, request) {
         Ok(resp) => {
             print_ipc_response(&resp, json_output);
@@ -406,8 +414,21 @@ fn exit_code_from_i32(code: i32) -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: miaotype <start|stop|toggle|cancel|status [--json]|show|paste|discard|doctor [--config <path>] [--json]|glossary <add <term>|alias <from> <to>|list> [--config <path>] [--socket <path>]>"
+        "usage: miaotype <start|stop|toggle|cancel|status [--json]|show|paste|discard|settings [--socket <path>]|doctor [--config <path>] [--json]|glossary <add <term>|alias <from> <to>|list> [--config <path>] [--socket <path>]>"
     );
+}
+
+fn parse_socket_flag(args: &[String]) -> Result<Option<PathBuf>, String> {
+    match args {
+        [] => Ok(None),
+        [flag, value] if flag == "--socket" => {
+            if value.trim().is_empty() {
+                return Err("--socket requires a non-empty path".to_owned());
+            }
+            Ok(Some(PathBuf::from(value)))
+        }
+        _ => Err("usage: miaotype settings [--socket <path>]".to_owned()),
+    }
 }
 
 enum GlossarySubcmd {
@@ -646,6 +667,14 @@ fn main() -> ExitCode {
         "show" if rest.is_empty() => dispatch_ipc(IpcRequest::Show, false),
         "paste" if rest.is_empty() => dispatch_ipc(IpcRequest::Paste, false),
         "discard" if rest.is_empty() => dispatch_ipc(IpcRequest::Discard, false),
+        "settings" => match parse_socket_flag(rest) {
+            Ok(sock_override) => dispatch_ipc_to(sock_override, IpcRequest::OpenSettings, false),
+            Err(msg) => {
+                eprintln!("{msg}");
+                print_usage();
+                exit_code_from_i32(EXIT_USAGE)
+            }
+        },
         "status" => match rest {
             [] => dispatch_ipc(IpcRequest::Status, false),
             [flag] if flag == "--json" => dispatch_ipc(IpcRequest::Status, true),
