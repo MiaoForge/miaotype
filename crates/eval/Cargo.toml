@@ -1,0 +1,17 @@
+[package]
+name = "miaotype-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Internal Stage 0 offline evaluation harness for MiaoType text pipeline."
+publish = false
+
+[[bin]]
+name = "miaotype-eval"
+path = "src/main.rs"
+
+[dependencies]
+miaotype-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,31 @@
+# Build artifacts
+/target
+**/*.rs.bk
+
+# Local private configs and credentials
+/.config
+*.local.toml
+miaotype.local.toml
+.env
+.env.*
+
+# Recordings, local ASR models, and temporary evaluation data
+/models
+/recordings
+*.wav
+*.pcm
+*.flac
+*.mp3
+*.ogg
+*.m4a
+*.onnx
+*.bin
+*.gguf
+eval-local/
+*.local.jsonl
+
+# Editor / OS noise
+.DS_Store
+*.swp
+*.swo
+*~

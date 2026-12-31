@@ -1,0 +1,869 @@
+//! Layer 1: Personal glossary replacement and no-LLM text cleanup.
+//!
+//! Guarantees:
+//! - Longest-match-first, single-pass alias replacement (no cascading rewrites).
+//! - Protects URLs, file paths, compound code identifiers (`snake_case`,
+//!   `camelCase`, `PascalCase`), pure numbers, and version strings (`v2.5.0`).
+//! - Performs basic CJK/ASCII spacing and punctuation normalization.
+//! - Never attempts to parse or resolve spoken semantic corrections with regex.
+
+use std::fmt;
+
+use crate::config::GlossaryConfig;
+
+/// Result of running Layer 1 over an ASR transcript.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Layer1Output {
+    pub text: String,
+    /// Canonical glossary terms matched in the transcript (for minimal Layer 2 hints).
+    pub matched_terms: Vec<String>,
+    pub applied_aliases: usize,
+}
+
+impl fmt::Debug for Layer1Output {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Layer1Output")
+            .field("text_chars", &self.text.chars().count())
+            .field("matched_terms_count", &self.matched_terms.len())
+            .field("applied_aliases", &self.applied_aliases)
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SegmentKind {
+    Plain,
+    Protected,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Segment {
+    kind: SegmentKind,
+    text: String,
+}
+
+/// Apply personal alias replacements and basic spacing/punctuation cleanup.
+pub fn apply_layer1(input: &str, glossary: &GlossaryConfig) -> Layer1Output {
+    let mut sorted_aliases: Vec<(&str, &str)> = glossary
+        .aliases
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    sorted_aliases.sort_by(|a, b| {
+        b.0.chars()
+            .count()
+            .cmp(&a.0.chars().count())
+            .then_with(|| b.0.len().cmp(&a.0.len()))
+            .then_with(|| a.0.cmp(b.0))
+    });
+
+    let mut applied_aliases = 0usize;
+    let mut segments = Vec::new();
+    let mut line_iter = input.split('\n').peekable();
+    while let Some(line) = line_iter.next() {
+        let protected = find_protected_spans(line);
+        let replaced_segments =
+            replace_aliases_in_line(line, &protected, &sorted_aliases, &mut applied_aliases);
+        segments.extend(replaced_segments);
+        if line_iter.peek().is_some() {
+            segments.push(Segment {
+                kind: SegmentKind::Plain,
+                text: "\n".to_owned(),
+            });
+        }
+    }
+
+    let normalized = normalize_segments(&segments);
+    let matched_terms = find_matched_terms(&normalized, &glossary.terms);
+
+    Layer1Output {
+        text: normalized,
+        matched_terms,
+        applied_aliases,
+    }
+}
+
+/// Find non-overlapping protected byte ranges `[start, end)` inside a single line.
+fn find_protected_spans(line: &str) -> Vec<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let rest = &line[i..];
+
+        // 1. URLs: http://... or https://...
+        if rest.starts_with("https://") || rest.starts_with("http://") {
+            let end = scan_url_end(line, i);
+            if end > i {
+                spans.push((i, end));
+                i = end;
+                continue;
+            }
+        }
+
+        // 2. File paths starting with ~/, ./, ../, or /
+        if (rest.starts_with("~/")
+            || rest.starts_with("./")
+            || rest.starts_with("../")
+            || (rest.starts_with('/') && rest.len() > 1))
+            && is_path_start_boundary(line, i)
+            && let Some(end) = scan_path_end(line, i)
+        {
+            spans.push((i, end));
+            i = end;
+            continue;
+        }
+
+        // 3. ASCII token (relative path, version, number, or code identifier)
+        let ch = rest.chars().next().unwrap();
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            if let Some(end) = scan_relative_path(line, i) {
+                spans.push((i, end));
+                i = end;
+                continue;
+            }
+
+            let token_end = scan_version_or_number_or_ident(line, i);
+            let token = &line[i..token_end];
+            if is_protected_ascii_token(token) {
+                spans.push((i, token_end));
+                i = token_end;
+                continue;
+            }
+            i = token_end;
+            continue;
+        }
+
+        i += ch.len_utf8();
+    }
+
+    spans
+}
+
+fn is_path_start_boundary(line: &str, start: usize) -> bool {
+    if start == 0 {
+        return true;
+    }
+    match line[..start].chars().next_back() {
+        None => true,
+        Some(prev) => {
+            prev.is_whitespace()
+                || is_cjk(prev)
+                || matches!(
+                    prev,
+                    '(' | '['
+                        | '{'
+                        | '"'
+                        | '\''
+                        | '`'
+                        | ','
+                        | ':'
+                        | ';'
+                        | '，'
+                        | '：'
+                        | '（'
+                        | '「'
+                )
+        }
+    }
+}
+
+fn scan_url_end(line: &str, start: usize) -> usize {
+    let mut end = start;
+    for ch in line[start..].chars() {
+        if ch.is_whitespace()
+            || is_cjk(ch)
+            || matches!(
+                ch,
+                '，' | '。'
+                    | '；'
+                    | '！'
+                    | '？'
+                    | '、'
+                    | '）'
+                    | '】'
+                    | '」'
+                    | '』'
+                    | '"'
+                    | '\''
+                    | '`'
+                    | '<'
+                    | '>'
+            )
+        {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    // Trim common trailing ASCII sentence punctuation outside balanced parens.
+    while end > start {
+        let last = line[start..end].chars().next_back().unwrap();
+        if matches!(last, '.' | ',' | ';' | '!' | '?') {
+            end -= last.len_utf8();
+        } else if last == ')' {
+            let slice = &line[start..end];
+            let opens = slice.chars().filter(|&c| c == '(').count();
+            let closes = slice.chars().filter(|&c| c == ')').count();
+            if closes > opens {
+                end -= 1;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+fn scan_path_end(line: &str, start: usize) -> Option<usize> {
+    let mut end = start;
+    let mut saw_slash = false;
+    let mut saw_segment_char = false;
+
+    for ch in line[start..].chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-' | '~' | '+') {
+            if ch == '/' {
+                saw_slash = true;
+            } else if saw_slash && (ch.is_ascii_alphanumeric() || ch == '_' || ch == '.') {
+                saw_segment_char = true;
+            }
+            end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    // Strip trailing sentence punctuation like `.`
+    while end > start && line[start..end].ends_with('.') {
+        end -= 1;
+    }
+
+    if saw_slash && saw_segment_char && end > start + 1 {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+fn scan_relative_path(line: &str, start: usize) -> Option<usize> {
+    if !is_path_start_boundary(line, start) {
+        return None;
+    }
+    let mut end = start;
+    let mut saw_slash = false;
+    let mut seg_before_slash = false;
+    let mut seg_after_slash = false;
+
+    for ch in line[start..].chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+            if saw_slash {
+                seg_after_slash = true;
+            } else {
+                seg_before_slash = true;
+            }
+            end += ch.len_utf8();
+        } else if ch == '/' && seg_before_slash {
+            saw_slash = true;
+            end += 1;
+        } else {
+            break;
+        }
+    }
+
+    while end > start && line[start..end].ends_with('.') {
+        end -= 1;
+    }
+
+    if saw_slash && seg_before_slash && seg_after_slash {
+        let candidate = &line[start..end];
+        // Require either multiple slashes (`a/b/c`) or a file extension (`src/main.rs`)
+        // to avoid confusing ratios like `15/50` or prose slashes if ambiguous.
+        let slash_count = candidate.bytes().filter(|&b| b == b'/').count();
+        let last_seg = candidate.rsplit('/').next().unwrap_or("");
+        let has_ext = last_seg.contains('.') && !last_seg.ends_with('.');
+        let is_ratio = candidate
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'/' || b == b'.');
+        if !is_ratio && (slash_count >= 2 || has_ext || last_seg.contains('_')) {
+            return Some(end);
+        }
+    }
+    None
+}
+
+fn scan_version_or_number_or_ident(line: &str, start: usize) -> usize {
+    let bytes = line.as_bytes();
+    let mut i = start;
+
+    // Check version strings like v2.5.0 or v1.0.0-rc.1
+    if (bytes[i] == b'v' || bytes[i] == b'V')
+        && i + 1 < bytes.len()
+        && bytes[i + 1].is_ascii_digit()
+    {
+        let mut j = i + 1;
+        let mut saw_dot = false;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if b.is_ascii_digit() {
+                j += 1;
+            } else if b == b'.' && j + 1 < bytes.len() && bytes[j + 1].is_ascii_alphanumeric() {
+                saw_dot = true;
+                j += 1;
+            } else if (b == b'-' || b == b'+')
+                && saw_dot
+                && j + 1 < bytes.len()
+                && bytes[j + 1].is_ascii_alphanumeric()
+            {
+                j += 1;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'.' | b'-' | b'_'))
+                {
+                    j += 1;
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+        if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+            // Fall through to full identifier scan (e.g., v2beta_handler).
+        } else if saw_dot {
+            return j;
+        }
+    }
+
+    // Check numbers / dotted numeric versions like 2.5.0, 3.14, 1,000, 42
+    if bytes[i].is_ascii_digit() {
+        let mut j = i;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if b.is_ascii_digit()
+                || ((b == b'.' || b == b',')
+                    && j + 1 < bytes.len()
+                    && bytes[j + 1].is_ascii_digit())
+            {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        // Only stop if not immediately glued into an identifier (like `32bit` or `2fa`).
+        if j >= bytes.len() || !(bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+            return j;
+        }
+    }
+
+    // General ASCII identifier token
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    i
+}
+
+fn is_protected_ascii_token(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    // Pure number or dotted version/number (e.g. `42`, `3.14`, `2.5.0`, `v2.5.0`)
+    if token
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b','))
+    {
+        return true;
+    }
+    if (token.starts_with('v') || token.starts_with('V'))
+        && token.contains('.')
+        && token[1..]
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    // snake_case / SCREAMING_SNAKE_CASE
+    if token.contains('_') {
+        return true;
+    }
+    // camelCase / PascalCase (internal lower -> upper transition, or upper -> upper -> lower like HTTPClient)
+    let chars: Vec<char> = token.chars().collect();
+    for w in chars.windows(2) {
+        if w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase() {
+            return true;
+        }
+    }
+    for w in chars.windows(3) {
+        if w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase() && w[2].is_ascii_lowercase() {
+            return true;
+        }
+    }
+    false
+}
+
+fn replace_aliases_in_line(
+    line: &str,
+    protected: &[(usize, usize)],
+    sorted_aliases: &[(&str, &str)],
+    applied_aliases: &mut usize,
+) -> Vec<Segment> {
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut plain_buf = String::new();
+    let mut cursor = 0usize;
+    let mut prot_idx = 0usize;
+
+    while cursor < line.len() {
+        if prot_idx < protected.len() {
+            let (p_start, p_end) = protected[prot_idx];
+            if cursor == p_start {
+                if !plain_buf.is_empty() {
+                    segments.push(Segment {
+                        kind: SegmentKind::Plain,
+                        text: std::mem::take(&mut plain_buf),
+                    });
+                }
+                segments.push(Segment {
+                    kind: SegmentKind::Protected,
+                    text: line[p_start..p_end].to_owned(),
+                });
+                cursor = p_end;
+                prot_idx += 1;
+                continue;
+            }
+        }
+
+        let limit = protected
+            .get(prot_idx)
+            .map(|(s, _)| *s)
+            .unwrap_or(line.len());
+
+        // Single-pass, longest-match-first alias replacement within unprotected slice.
+        let mut matched = None;
+        for &(alias, canonical) in sorted_aliases {
+            if let Some(match_len) = match_alias_at(line, cursor, limit, alias) {
+                matched = Some((match_len, canonical));
+                break;
+            }
+        }
+
+        if let Some((match_len, canonical)) = matched {
+            // Emit replacement as Protected? Keep Plain so CJK/ASCII spacing works
+            // around it, and because cursor jumps past `match_len` we never re-scan it.
+            plain_buf.push_str(canonical);
+            cursor += match_len;
+            *applied_aliases += 1;
+        } else {
+            let ch = line[cursor..].chars().next().unwrap();
+            plain_buf.push(ch);
+            cursor += ch.len_utf8();
+        }
+    }
+
+    if !plain_buf.is_empty() {
+        segments.push(Segment {
+            kind: SegmentKind::Plain,
+            text: plain_buf,
+        });
+    }
+
+    segments
+}
+
+fn match_alias_at(line: &str, start: usize, limit: usize, alias: &str) -> Option<usize> {
+    if alias.is_empty() || start + alias.len() > limit {
+        return None;
+    }
+
+    let first_alias = alias.chars().next()?;
+    let last_alias = alias.chars().next_back()?;
+
+    // Enforce ASCII identifier boundary on whichever end is ASCII alphanumeric or `_`.
+    if is_ascii_ident_char(first_alias)
+        && let Some(prev) = line[..start].chars().next_back()
+        && is_ascii_ident_char(prev)
+    {
+        return None;
+    }
+
+    let slice = &line[start..limit];
+    let matched_len = if alias.is_ascii() {
+        let candidate = slice.get(..alias.len())?;
+        if candidate.eq_ignore_ascii_case(alias) {
+            alias.len()
+        } else {
+            return None;
+        }
+    } else if starts_with_ascii_ci(slice, alias) {
+        alias.len()
+    } else {
+        return None;
+    };
+
+    if is_ascii_ident_char(last_alias)
+        && let Some(next) = line[start + matched_len..].chars().next()
+        && is_ascii_ident_char(next)
+    {
+        return None;
+    }
+
+    Some(matched_len)
+}
+
+fn starts_with_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let mut h = haystack.chars();
+    for n in needle.chars() {
+        match h.next() {
+            Some(c) if c == n || (c.is_ascii() && n.is_ascii() && c.eq_ignore_ascii_case(&n)) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn is_ascii_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{4E00}'..='\u{9FFF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{3000}'..='\u{303F}'
+            | '\u{F900}'..='\u{FAFF}'
+    ) && !is_cjk_punct(ch)
+}
+
+fn is_cjk_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '、'
+            | '（'
+            | '）'
+            | '【'
+            | '】'
+            | '「'
+            | '」'
+            | '『'
+            | '』'
+            | '《'
+            | '》'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+    )
+}
+
+fn normalize_segments(segments: &[Segment]) -> String {
+    let mut out = String::new();
+    let mut prev_kind: Option<SegmentKind> = None;
+
+    for seg in segments {
+        if seg.kind == SegmentKind::Protected {
+            if let Some(prev_ch) = out.chars().next_back()
+                && let Some(first_ch) = seg.text.chars().next()
+                && (needs_space_between(prev_ch, first_ch)
+                    || (is_cjk(prev_ch) && matches!(first_ch, '~' | '/' | '.')))
+            {
+                out.push(' ');
+            }
+            out.push_str(&seg.text);
+            prev_kind = Some(SegmentKind::Protected);
+            continue;
+        }
+
+        // Normalize plain text segment (preserving newlines).
+        let text = normalize_plain_text(&seg.text, prev_kind == Some(SegmentKind::Protected));
+        if let Some(prev_ch) = out.chars().next_back()
+            && let Some(first_ch) = text.chars().next()
+            && needs_space_between(prev_ch, first_ch)
+        {
+            out.push(' ');
+        }
+        // Avoid doubled spaces across segment boundaries.
+        let trimmed_start = if out.ends_with(' ') {
+            text.trim_start_matches(' ')
+        } else {
+            text.as_str()
+        };
+        out.push_str(trimmed_start);
+        prev_kind = Some(SegmentKind::Plain);
+    }
+
+    // Final line-level trim of horizontal whitespace.
+    out.split('\n')
+        .map(|l| l.trim_matches(|c: char| c == ' ' || c == '\t'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn normalize_plain_text(text: &str, preceded_by_protected: bool) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\n' {
+            while out.ends_with(' ') || out.ends_with('\t') {
+                out.pop();
+            }
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+
+        // Collapse horizontal whitespace
+        if ch == ' ' || ch == '\t' {
+            let prev = out.chars().next_back();
+            let next = chars[i..].iter().copied().find(|&c| c != ' ' && c != '\t');
+            // Skip spaces before/after CJK punctuation or newlines, or after opening CJK brackets.
+            if (next.is_none() && !preceded_by_protected && prev.is_none())
+                || matches!(next, Some('\n'))
+                || next.is_some_and(is_closing_or_pause_cjk_punct)
+                || prev.is_some_and(is_closing_or_pause_cjk_punct)
+                || prev.is_some_and(is_opening_cjk_punct)
+                || prev == Some('\n')
+            {
+                while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
+                    i += 1;
+                }
+                continue;
+            }
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Normalize ASCII punctuation adjacent to CJK chars.
+        let normalized_ch = match ch {
+            ',' | ';' | ':' | '!' | '?' => {
+                let prev_is_cjk = out
+                    .chars()
+                    .rev()
+                    .find(|&c| c != ' ')
+                    .is_some_and(|c| is_cjk(c) || is_cjk_punct(c));
+                let next_is_cjk = chars[i + 1..]
+                    .iter()
+                    .copied()
+                    .find(|&c| c != ' ')
+                    .is_some_and(is_cjk);
+                let prev_is_digit = out.chars().next_back().is_some_and(|c| c.is_ascii_digit());
+                let next_is_digit = chars.get(i + 1).is_some_and(|c| c.is_ascii_digit());
+                if (ch == ':' || ch == ',') && prev_is_digit && next_is_digit {
+                    ch
+                } else if prev_is_cjk || next_is_cjk {
+                    match ch {
+                        ',' => '，',
+                        ';' => '；',
+                        ':' => '：',
+                        '!' => '！',
+                        '?' => '？',
+                        _ => ch,
+                    }
+                } else {
+                    ch
+                }
+            }
+            _ => ch,
+        };
+
+        // Remove horizontal space immediately before CJK pause/closing punctuation.
+        if is_closing_or_pause_cjk_punct(normalized_ch) {
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            // Collapse duplicate Chinese punctuation like `，，` or `。。`.
+            if matches!(normalized_ch, '，' | '。' | '！' | '？' | '；')
+                && out.ends_with(normalized_ch)
+            {
+                i += 1;
+                continue;
+            }
+        }
+
+        if let Some(prev_ch) = out.chars().next_back()
+            && needs_space_between(prev_ch, normalized_ch)
+        {
+            out.push(' ');
+        }
+
+        out.push(normalized_ch);
+        i += 1;
+    }
+
+    out
+}
+
+fn is_closing_or_pause_cjk_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '、'
+            | '）'
+            | '】'
+            | '」'
+            | '』'
+            | '》'
+            | '”'
+            | '’'
+    )
+}
+
+fn is_opening_cjk_punct(ch: char) -> bool {
+    matches!(ch, '（' | '【' | '「' | '『' | '《' | '“' | '‘')
+}
+
+fn needs_space_between(prev: char, next: char) -> bool {
+    (is_cjk(prev) && next.is_ascii_alphanumeric()) || (prev.is_ascii_alphanumeric() && is_cjk(next))
+}
+
+fn find_matched_terms(text: &str, terms: &[String]) -> Vec<String> {
+    let mut matched = Vec::new();
+    for term in terms {
+        if term.is_empty() {
+            continue;
+        }
+        if contains_term_with_boundary(text, term) && !matched.iter().any(|t| t == term) {
+            matched.push(term.clone());
+        }
+    }
+    matched
+}
+
+fn contains_term_with_boundary(text: &str, term: &str) -> bool {
+    let first_is_ident = term.chars().next().is_some_and(is_ascii_ident_char);
+    let last_is_ident = term.chars().next_back().is_some_and(is_ascii_ident_char);
+
+    let lower_text = text.to_ascii_lowercase();
+    let lower_term = term.to_ascii_lowercase();
+    let mut search_from = 0usize;
+
+    while let Some(rel) = lower_text[search_from..].find(&lower_term) {
+        let start = search_from + rel;
+        let end = start + lower_term.len();
+        let left_ok = !first_is_ident
+            || lower_text[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_ascii_ident_char(c));
+        let right_ok = !last_is_ident
+            || lower_text[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !is_ascii_ident_char(c));
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = lower_text[start..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+        search_from = start + step;
+    }
+
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_glossary() -> GlossaryConfig {
+        let mut g = GlossaryConfig {
+            terms: vec![
+                "SystemVerilog".to_owned(),
+                "Vivado".to_owned(),
+                "XDC".to_owned(),
+                "T3 Code".to_owned(),
+                "staging".to_owned(),
+                "prod".to_owned(),
+            ],
+            aliases: Default::default(),
+        };
+        g.aliases
+            .insert("system verilog".to_owned(), "SystemVerilog".to_owned());
+        g.aliases.insert("verilog".to_owned(), "Verilog".to_owned());
+        g.aliases.insert("维瓦多".to_owned(), "Vivado".to_owned());
+        g.aliases.insert("xdc".to_owned(), "XDC".to_owned());
+        g.aliases.insert("foo".to_owned(), "BAR".to_owned());
+        g.aliases.insert("BAR".to_owned(), "BAZ".to_owned());
+        g
+    }
+
+    #[test]
+    fn longest_match_and_no_cascading_replacement() {
+        let g = sample_glossary();
+        let out = apply_layer1("先用system verilog再用foo", &g);
+        assert_eq!(out.text, "先用 SystemVerilog 再用 BAR");
+        assert_eq!(out.applied_aliases, 2);
+        assert!(out.matched_terms.contains(&"SystemVerilog".to_owned()));
+    }
+
+    #[test]
+    fn protects_urls_paths_versions_and_code_identifiers() {
+        let mut g = sample_glossary();
+        g.aliases.insert("main".to_owned(), "MAIN".to_owned());
+        g.aliases.insert("xdc".to_owned(), "XDC".to_owned());
+        g.aliases.insert("v2".to_owned(), "V2".to_owned());
+
+        let input = "查看https://example.com/foo/xdc?main=1 和src/main.rs 以及~/foo_xdc.toml，版本v2.5.0，保留foo_bar和camelCaseFoo和PascalFoo";
+        let out = apply_layer1(input, &g);
+        assert!(out.text.contains("https://example.com/foo/xdc?main=1"));
+        assert!(out.text.contains("src/main.rs"));
+        assert!(out.text.contains("~/foo_xdc.toml"));
+        assert!(out.text.contains("v2.5.0"));
+        assert!(out.text.contains("foo_bar"));
+        assert!(out.text.contains("camelCaseFoo"));
+        assert!(out.text.contains("PascalFoo"));
+        assert_eq!(out.applied_aliases, 0);
+    }
+
+    #[test]
+    fn normalizes_spacing_and_cjk_punctuation() {
+        let g = sample_glossary();
+        let input = "先把超时改成15秒, 不要碰prod!检查一下xdc?  谢谢。。";
+        let out = apply_layer1(input, &g);
+        assert_eq!(
+            out.text,
+            "先把超时改成 15 秒，不要碰 prod！检查一下 XDC？谢谢。"
+        );
+    }
+
+    #[test]
+    fn does_not_rewrite_semantic_corrections_in_layer1() {
+        let g = sample_glossary();
+        let input = "改成 15 秒，不，50 秒";
+        let out = apply_layer1(input, &g);
+        assert_eq!(out.text, "改成 15 秒，不，50 秒");
+    }
+
+    #[test]
+    fn preserves_numeric_times_and_thousands_separators() {
+        let g = GlossaryConfig::default();
+        let out = apply_layer1("时间12:30，预算1,000元", &g);
+        assert_eq!(out.text, "时间 12:30，预算 1,000 元");
+    }
+
+    #[test]
+    fn debug_output_does_not_leak_transcript() {
+        let out = apply_layer1("secret-transcript-text", &GlossaryConfig::default());
+        let dbg = format!("{out:?}");
+        assert!(!dbg.contains("secret-transcript-text"));
+    }
+}
