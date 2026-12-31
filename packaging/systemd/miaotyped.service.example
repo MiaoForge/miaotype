@@ -1,0 +1,17 @@
+# Copy to ~/.config/systemd/user/miaotyped.service and adjust ExecStart if needed.
+# Enable with: systemctl --user daemon-reload && systemctl --user enable --now miaotyped.service
+
+[Unit]
+Description=MiaoType resident voice dictation daemon
+After=graphical-session.target pipewire.service miaotype-llm.service
+Wants=miaotype-llm.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/miaotyped
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

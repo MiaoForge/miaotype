@@ -1,0 +1,15 @@
+# Copy to ~/.config/systemd/user/miaotype-llm.service and adjust model/binary paths.
+# Enable with: systemctl --user daemon-reload && systemctl --user enable --now miaotype-llm.service
+
+[Unit]
+Description=MiaoType local OpenAI-compatible polish LLM server (llama-server)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/llama-server --model %h/.local/share/miaotype/models/Qwen3-4B-Instruct-2507.gguf --host 127.0.0.1 --port 18080 --ctx-size 4096
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

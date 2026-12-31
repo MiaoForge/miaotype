@@ -6,6 +6,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use crate::autostart::{is_autostart_available, is_autostart_enabled, set_autostart_enabled};
 use gtk4::gdk::Texture;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -533,6 +534,7 @@ impl SettingsWindow {
             Rc::clone(&current_cfg),
             Rc::clone(&syncing),
             Rc::clone(&commit_config),
+            backend.is_demo,
         );
         stack.add_named(&shortcuts_page, Some("shortcuts"));
 
@@ -992,6 +994,7 @@ fn build_shortcuts_page(
     current_cfg: Rc<RefCell<Config>>,
     syncing: Rc<Cell<bool>>,
     commit_config: Rc<dyn Fn(Config)>,
+    is_demo: bool,
 ) -> (GtkBox, ConfigRefresh) {
     let page = GtkBox::new(Orientation::Vertical, 14);
     page.add_css_class("miao-page");
@@ -1063,10 +1066,10 @@ fn build_shortcuts_page(
     modes.append(&cmd_card);
     page.append(&modes);
 
-    // Middle delivery & learning card
+    // Middle delivery & system card
     let deliv_card = GtkBox::new(Orientation::Vertical, 12);
     deliv_card.add_css_class("miao-card");
-    let deliv_title = Label::new(Some("投递与改词学习"));
+    let deliv_title = Label::new(Some("投递与系统"));
     deliv_title.add_css_class("miao-card-title");
     deliv_title.set_halign(Align::Start);
     deliv_card.append(&deliv_title);
@@ -1077,9 +1080,20 @@ fn build_shortcuts_page(
         "直出后 10 秒复制改词提示记词",
         Some("不监控键盘，仅比对主动复制的修正句"),
     );
+    let (autostart_row, autostart_switch) = switch_row(
+        "开机自动启动",
+        Some("登录桌面后自动常驻，并同步启动本地整理模型"),
+    );
+    let autostart_err = Label::new(None);
+    autostart_err.add_css_class("miao-error-text");
+    autostart_err.set_halign(Align::Start);
+    autostart_err.set_wrap(true);
+    autostart_err.set_visible(false);
     deliv_card.append(&qp_row);
     deliv_card.append(&expand_row);
     deliv_card.append(&clip_row);
+    deliv_card.append(&autostart_row);
+    deliv_card.append(&autostart_err);
     page.append(&deliv_card);
 
     // Bottom offline quick-ask card
@@ -1141,12 +1155,45 @@ fn build_shortcuts_page(
         |c, v| c.features.offline_quick_ask_enabled = v,
     );
 
-    let refresh: Rc<dyn Fn(&Config)> = Rc::new(move |cfg| {
+    {
+        let syncing = Rc::clone(&syncing);
+        let err_lbl = autostart_err.clone();
+        autostart_switch.connect_state_set(move |sw, active| {
+            if syncing.get() || is_demo {
+                return glib::Propagation::Proceed;
+            }
+            match set_autostart_enabled(active) {
+                Ok(()) => {
+                    err_lbl.set_visible(false);
+                    err_lbl.set_text("");
+                    glib::Propagation::Proceed
+                }
+                Err(msg) => {
+                    syncing.set(true);
+                    sw.set_active(!active);
+                    syncing.set(false);
+                    err_lbl.set_text(&format!("设置开机自启失败：{msg}"));
+                    err_lbl.set_visible(true);
+                    glib::Propagation::Stop
+                }
+            }
+        });
+    }
+
+    let refresh: ConfigRefresh = Rc::new(move |cfg| {
         cmd_switch.set_active(cfg.features.selection_command_enabled);
         qp_switch.set_active(cfg.quick_paste_enabled);
         expand_switch.set_active(cfg.auto_expand_draft);
         clip_switch.set_active(cfg.features.clipboard_learn_enabled);
         ask_switch.set_active(cfg.features.offline_quick_ask_enabled);
+        if is_demo {
+            autostart_switch.set_sensitive(false);
+            autostart_switch.set_active(false);
+        } else {
+            let available = is_autostart_available();
+            autostart_switch.set_sensitive(available);
+            autostart_switch.set_active(available && is_autostart_enabled());
+        }
     });
 
     (page, refresh)
