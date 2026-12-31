@@ -74,10 +74,18 @@ pub fn apply_layer1(input: &str, glossary: &GlossaryConfig) -> Layer1Output {
     }
 
     let normalized = normalize_segments(&segments);
-    let matched_terms = find_matched_terms(&normalized, &glossary.terms);
+    let cleaned = normalized
+        .split('\n')
+        .map(|line| {
+            let no_fillers = strip_standalone_fillers_line(line);
+            format_explicit_lists_line(&no_fillers)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let matched_terms = find_matched_terms(&cleaned, &glossary.terms);
 
     Layer1Output {
-        text: normalized,
+        text: cleaned,
         matched_terms,
         applied_aliases,
     }
@@ -732,6 +740,288 @@ fn needs_space_between(prev: char, next: char) -> bool {
     (is_cjk(prev) && next.is_ascii_alphanumeric()) || (prev.is_ascii_alphanumeric() && is_cjk(next))
 }
 
+fn is_cjk_or_ascii_substantive(ch: char) -> bool {
+    ch.is_alphanumeric() || is_cjk(ch)
+}
+
+fn has_substantive_content(text: &str) -> bool {
+    text.chars().any(is_cjk_or_ascii_substantive)
+}
+
+fn is_filler_char(ch: char) -> bool {
+    matches!(ch, '呃' | '嗯' | '额')
+}
+
+fn is_clause_boundary_before_marker(line: &str, start: usize) -> bool {
+    match line[..start].chars().rev().find(|&c| c != ' ' && c != '\t') {
+        None => true,
+        Some(prev) => matches!(
+            prev,
+            '，' | '。' | '；' | '！' | '？' | '：' | '、' | ',' | '.' | ';' | '!' | '?' | ':'
+        ),
+    }
+}
+
+fn is_list_boundary_before_marker(line: &str, start: usize) -> bool {
+    match line[..start].chars().next_back() {
+        None => true,
+        Some(prev) => matches!(
+            prev,
+            ' ' | '\t' | '，' | '。' | '；' | '！' | '？' | '：' | ',' | ';' | '!' | '?' | ':'
+        ),
+    }
+}
+
+fn is_in_protected_span(pos: usize, protected: &[(usize, usize)]) -> bool {
+    protected.iter().any(|&(s, e)| pos >= s && pos < e)
+}
+
+fn is_filler_pause_sep(ch: char) -> bool {
+    matches!(ch, '，' | '、' | ',' | ' ' | '\t')
+}
+
+fn is_list_sep(ch: char) -> bool {
+    matches!(ch, '，' | '、' | '：' | ':' | ' ' | '\t')
+}
+
+/// Remove standalone hesitation fillers (`呃`/`嗯`/`额` followed by pause separator)
+/// only at line start or immediately after clause punctuation, and only when substantive
+/// content follows. Never removes `呃不`, standalone `嗯。`, or words like `那个`/`就是`.
+fn strip_standalone_fillers_line(line: &str) -> String {
+    if line.is_empty() {
+        return String::new();
+    }
+    let protected = find_protected_spans(line);
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut changed = false;
+
+    while i < line.len() {
+        if is_in_protected_span(i, &protected) {
+            let &(p_start, p_end) = protected.iter().find(|&&(s, e)| i >= s && i < e).unwrap();
+            let _ = p_start;
+            out.push_str(&line[i..p_end]);
+            i = p_end;
+            continue;
+        }
+
+        let ch = line[i..].chars().next().unwrap();
+        if is_filler_char(ch) && is_clause_boundary_before_marker(line, i) {
+            let mut end = i + ch.len_utf8();
+            let sep_start = end;
+            while end < line.len() {
+                let next = line[end..].chars().next().unwrap();
+                if is_filler_pause_sep(next) {
+                    end += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if end > sep_start && has_substantive_content(&line[end..]) {
+                i = end;
+                changed = true;
+                continue;
+            }
+        }
+
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if !changed {
+        return line.to_owned();
+    }
+    let trimmed = out.trim_matches(|c: char| c == ' ' || c == '\t');
+    if !has_substantive_content(trimmed) {
+        line.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ListMarker {
+    start: usize,
+    end: usize,
+    rank: usize,
+}
+
+/// Format explicit paired enumerations into clean multiline lists:
+/// - `第一` + `第二` [+ `第三`..`第九`] -> `1. ...` / `2. ...`
+/// - `首先` + `其次` [+ `再次` / `最后`] -> `- ...` (avoids inventing numbers for Layer 3)
+fn format_explicit_lists_line(line: &str) -> String {
+    if line.is_empty() {
+        return String::new();
+    }
+    let protected = find_protected_spans(line);
+
+    if let Some(formatted) = try_format_numbered_list(line, &protected) {
+        return formatted;
+    }
+    if let Some(formatted) = try_format_bullet_list(line, &protected) {
+        return formatted;
+    }
+    line.to_owned()
+}
+
+fn try_format_numbered_list(line: &str, protected: &[(usize, usize)]) -> Option<String> {
+    const ORD_DIGITS: [char; 9] = ['一', '二', '三', '四', '五', '六', '七', '八', '九'];
+    let mut all_markers = Vec::new();
+    let mut i = 0usize;
+
+    while i < line.len() {
+        if is_in_protected_span(i, protected) {
+            let &(_, p_end) = protected.iter().find(|&&(s, e)| i >= s && i < e).unwrap();
+            i = p_end;
+            continue;
+        }
+        let rest = &line[i..];
+        let ch = rest.chars().next().unwrap();
+        if ch == '第' && is_list_boundary_before_marker(line, i) {
+            let after_di = i + ch.len_utf8();
+            if let Some(digit) = line[after_di..].chars().next()
+                && let Some(pos) = ORD_DIGITS.iter().position(|&d| d == digit)
+            {
+                let mut end = after_di + digit.len_utf8();
+                if let Some(clf) = line[end..].chars().next()
+                    && matches!(clf, '点' | '条' | '步' | '个')
+                {
+                    end += clf.len_utf8();
+                }
+                let sep_start = end;
+                while end < line.len() {
+                    let sep = line[end..].chars().next().unwrap();
+                    if is_list_sep(sep) {
+                        end += sep.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if end > sep_start {
+                    all_markers.push(ListMarker {
+                        start: i,
+                        end,
+                        rank: pos + 1,
+                    });
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += ch.len_utf8();
+    }
+
+    // Require consecutive ordinal run starting at 1 (`第一`, `第二`, ...), length >= 2.
+    let mut run = Vec::new();
+    let mut expected_rank = 1usize;
+    for marker in all_markers {
+        if marker.rank == expected_rank {
+            run.push(marker);
+            expected_rank += 1;
+        } else if !run.is_empty() {
+            break;
+        }
+    }
+    if run.len() < 2 {
+        return None;
+    }
+
+    render_list(line, &run, |idx| format!("{}. ", idx + 1))
+}
+
+fn try_format_bullet_list(line: &str, protected: &[(usize, usize)]) -> Option<String> {
+    const WORDS: [(&str, usize); 4] = [("首先", 1), ("其次", 2), ("再次", 3), ("最后", 4)];
+    let mut all_markers = Vec::new();
+    let mut i = 0usize;
+
+    while i < line.len() {
+        if is_in_protected_span(i, protected) {
+            let &(_, p_end) = protected.iter().find(|&&(s, e)| i >= s && i < e).unwrap();
+            i = p_end;
+            continue;
+        }
+        let rest = &line[i..];
+        let mut matched = None;
+        if is_list_boundary_before_marker(line, i) {
+            for &(word, rank) in &WORDS {
+                if rest.starts_with(word) {
+                    let mut end = i + word.len();
+                    let sep_start = end;
+                    while end < line.len() {
+                        let sep = line[end..].chars().next().unwrap();
+                        if is_list_sep(sep) {
+                            end += sep.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    if end > sep_start {
+                        matched = Some(ListMarker {
+                            start: i,
+                            end,
+                            rank,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(m) = matched {
+            all_markers.push(m);
+            i = m.end;
+        } else {
+            i += rest.chars().next().unwrap().len_utf8();
+        }
+    }
+
+    // Require at least `首先` (1) followed by `其次` (2), then optional strictly increasing `再次` (3) / `最后` (4).
+    let mut run: Vec<ListMarker> = Vec::new();
+    for m in all_markers {
+        if run.is_empty() {
+            if m.rank == 1 {
+                run.push(m);
+            }
+        } else if run.len() == 1 {
+            if m.rank == 2 {
+                run.push(m);
+            }
+        } else if m.rank > run.last().unwrap().rank {
+            run.push(m);
+        }
+    }
+    if run.len() < 2 || run[0].rank != 1 || run[1].rank != 2 {
+        return None;
+    }
+
+    render_list(line, &run, |_| "- ".to_owned())
+}
+
+fn render_list<F>(line: &str, markers: &[ListMarker], prefix: F) -> Option<String>
+where
+    F: Fn(usize) -> String,
+{
+    let lead = line[..markers[0].start].trim_matches(|c: char| c == ' ' || c == '\t');
+    let mut out_lines = Vec::new();
+    if !lead.is_empty() {
+        out_lines.push(lead.to_owned());
+    }
+
+    for (idx, m) in markers.iter().enumerate() {
+        let next_start = markers.get(idx + 1).map_or(line.len(), |n| n.start);
+        let mut body = line[m.end..next_start].trim_matches(|c: char| c == ' ' || c == '\t');
+        if idx + 1 < markers.len() {
+            body = body.trim_end_matches(['，', '、', '；', ',', ';']);
+            body = body.trim_end_matches([' ', '\t']);
+        }
+        if !has_substantive_content(body) {
+            return None;
+        }
+        out_lines.push(format!("{}{}", prefix(idx), body));
+    }
+
+    Some(out_lines.join("\n"))
+}
+
 fn find_matched_terms(text: &str, terms: &[String]) -> Vec<String> {
     let mut matched = Vec::new();
     for term in terms {
@@ -865,5 +1155,71 @@ mod tests {
         let out = apply_layer1("secret-transcript-text", &GlossaryConfig::default());
         let dbg = format!("{out:?}");
         assert!(!dbg.contains("secret-transcript-text"));
+    }
+
+    #[test]
+    fn strips_standalone_hesitation_fillers_conservatively() {
+        let g = GlossaryConfig::default();
+        assert_eq!(
+            apply_layer1("呃，我感觉现在确实好很多。", &g).text,
+            "我感觉现在确实好很多。"
+        );
+        assert_eq!(
+            apply_layer1("没问题。呃，之前是不是这样？", &g).text,
+            "没问题。之前是不是这样？"
+        );
+        assert_eq!(apply_layer1("嗯，开始吧", &g).text, "开始吧");
+        assert_eq!(apply_layer1("额、等一下", &g).text, "等一下");
+
+        // Must preserve standalone utterances with no substantive remainder.
+        assert_eq!(apply_layer1("嗯", &g).text, "嗯");
+        assert_eq!(apply_layer1("嗯。", &g).text, "嗯。");
+        assert_eq!(apply_layer1("呃？", &g).text, "呃？");
+        assert_eq!(apply_layer1("嗯，。", &g).text, "嗯，。");
+
+        // Must preserve correction signals and ambiguous/meaningful words.
+        assert_eq!(
+            apply_layer1("改成 15 秒，呃不，50 秒", &g).text,
+            "改成 15 秒，呃不，50 秒"
+        );
+        assert_eq!(
+            apply_layer1("15 秒还是 50 秒，先不定", &g).text,
+            "15 秒还是 50 秒，先不定"
+        );
+        assert_eq!(
+            apply_layer1("那个，就是，然后，啊，哦，吧，不", &g).text,
+            "那个，就是，然后，啊，哦，吧，不"
+        );
+    }
+
+    #[test]
+    fn formats_explicit_numbered_and_bullet_lists_conservatively() {
+        let g = GlossaryConfig::default();
+        assert_eq!(
+            apply_layer1("有两点：第一，检查日志。第二，别改配置。", &g).text,
+            "有两点：\n1. 检查日志。\n2. 别改配置。"
+        );
+        assert_eq!(
+            apply_layer1(
+                "第一点，看 src/main.rs。第二点，改 config。第三点，跑测试。",
+                &g
+            )
+            .text,
+            "1. 看 src/main.rs。\n2. 改 config。\n3. 跑测试。"
+        );
+        assert_eq!(
+            apply_layer1("首先，检查日志。其次，别改配置。最后，跑测试。", &g).text,
+            "- 检查日志。\n- 别改配置。\n- 跑测试。"
+        );
+
+        // Must NOT trigger on mid-sentence ordinal nouns or single markers.
+        assert_eq!(
+            apply_layer1("先把第一条改成 15 秒，第二条改成 50 秒", &g).text,
+            "先把第一条改成 15 秒，第二条改成 50 秒"
+        );
+        assert_eq!(
+            apply_layer1("首先我想说一下，但没有第二点", &g).text,
+            "首先我想说一下，但没有第二点"
+        );
     }
 }

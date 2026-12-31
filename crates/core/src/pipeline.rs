@@ -56,3 +56,44 @@ pub fn run_pipeline(
         risk,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer1_filler_and_list_formatting_preserve_original_and_pass_risk_clear() {
+        let g = GlossaryConfig::default();
+
+        let numbered = run_pipeline("有两点：第一，检查日志。第二，别改配置。", &g, None);
+        assert_eq!(
+            numbered.original_text,
+            "有两点：第一，检查日志。第二，别改配置。"
+        );
+        assert_eq!(
+            numbered.candidate_text,
+            "有两点：\n1. 检查日志。\n2. 别改配置。"
+        );
+        assert_eq!(numbered.risk, RiskAssessment::Clear);
+
+        let bullets = run_pipeline("首先，检查日志。其次，别改配置。最后，跑测试。", &g, None);
+        assert_eq!(
+            bullets.candidate_text,
+            "- 检查日志。\n- 别改配置。\n- 跑测试。"
+        );
+        assert_eq!(bullets.risk, RiskAssessment::Clear);
+
+        let filler = run_pipeline("呃，我感觉现在确实好很多。", &g, None);
+        assert_eq!(filler.original_text, "呃，我感觉现在确实好很多。");
+        assert_eq!(filler.candidate_text, "我感觉现在确实好很多。");
+        assert_eq!(filler.risk, RiskAssessment::Clear);
+
+        let corr = run_pipeline("改成 15 秒，呃不，50 秒", &g, None);
+        assert_eq!(corr.candidate_text, "改成 15 秒，呃不，50 秒");
+        assert_eq!(corr.risk, RiskAssessment::Clear);
+
+        let alt = run_pipeline("15 秒还是 50 秒，先不定", &g, None);
+        assert_eq!(alt.candidate_text, "15 秒还是 50 秒，先不定");
+        assert_eq!(alt.risk, RiskAssessment::Clear);
+    }
+}
