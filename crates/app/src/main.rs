@@ -76,7 +76,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "-h" | "--help" => {
                 return Err(
-                    "usage: miaotyped [--config <path>] [--socket <path>] [--headless] [--demo-ui <recording|processing|dispatched|pending|draft-normal|draft-multiline|draft-risk|draft-risk-long|settings|settings-style|settings-shortcuts|settings-glossary|settings-models>]"
+                    "usage: miaotyped [--config <path>] [--socket <path>] [--headless] [--demo-ui <recording|processing|dispatched|pending|draft-normal|draft-multiline|draft-risk|draft-risk-long|settings|settings-style|settings-shortcuts|settings-glossary|settings-models|settings-general>]"
                         .to_owned(),
                 );
             }
@@ -182,6 +182,7 @@ fn main() -> ExitCode {
             "settings-shortcuts" => Some("shortcuts"),
             "settings-glossary" => Some("glossary"),
             "settings-models" => Some("models"),
+            "settings-general" => Some("general"),
             _ => None,
         };
         if let Some(initial_page) = settings_page {

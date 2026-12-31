@@ -152,6 +152,32 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
     }
 }
 
+/// Check whether `miaotyped.service` is currently active in `systemd --user`.
+pub fn is_daemon_systemd_active() -> bool {
+    if !is_autostart_available() {
+        return false;
+    }
+    Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", MIAOTYPED_UNIT])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Restart `miaotyped.service` non-blockingly when running under `systemd --user`.
+///
+/// Returns `Ok(true)` if a restart was dispatched, or `Ok(false)` when not managed
+/// by an active `systemd --user` service (so the UI can ask the user to restart manually).
+pub fn restart_daemon_if_systemd() -> Result<bool, String> {
+    if !is_daemon_systemd_active() {
+        return Ok(false);
+    }
+    run_systemctl(&["--user", "restart", "--no-block", MIAOTYPED_UNIT])?;
+    Ok(true)
+}
+
 fn run_systemctl(args: &[&str]) -> Result<(), String> {
     let out = Command::new("systemctl")
         .args(args)

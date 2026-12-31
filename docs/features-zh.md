@@ -5,8 +5,8 @@
 
 > **当前交付状态声明**
 > - **方案与视觉**：产品/架构草案及图标、胶囊/草稿条 SVG 已定稿（见 [设计总览](assets/miaotype-design-spec.svg)），面向用户的文档入口见 [文档总索引](README.md)。
-> - **代码与离线自动化验证**：核心工作区已实现并通过 **`cargo test --workspace`（124 tests：123 passed，1 `#[ignore]` 实机 WAV 测试）、`clippy -D warnings`、`fmt --check`**。
-> - **实机已验证范围**：**CachyOS + Hyprland 0.57.2 + PipeWire + `Qwen3-ASR 0.6B INT8` + `Qwen3-4B-Instruct-2507` (Vulkan `llama-server`)**——已打通真机录音、动态声波、Hyprland 原生 `send_shortcut` 单次 `Ctrl+v` 快投、双窗焦点隔离、草稿条键盘操作、5 页设置窗截图验收、一键记词与热加载。
+> - **代码与离线自动化验证**：核心工作区已实现并通过 **`cargo test --workspace`（132 tests：131 passed，1 `#[ignore]` 实机 WAV 测试）、`clippy -D warnings`、`fmt --check`**。
+> - **实机已验证范围**：**CachyOS + Hyprland 0.57.2 + PipeWire + `Qwen3-ASR 0.6B INT8` + `Qwen3-4B-Instruct-2507` (Vulkan `llama-server`)**——已打通真机录音、动态声波、Hyprland 原生 `send_shortcut` 单次 `Ctrl+v` 快投、双窗焦点隔离、草稿条键盘操作、6 页设置窗截图验收、一键记词与热加载。
 > - **尚未实机验证范围**：**GNOME / Sway / KDE 等其他桌面环境**、XDG `GlobalShortcuts` Portal、可选 `gtk4-layer-shell` feature、桌面锁屏事件监听（`systemd-logind` / Wayland 锁屏协议）、真实联网模型下载链路及会议模式等远期项。
 
 ---
@@ -64,7 +64,7 @@
 | 无焦点状态胶囊（录音 / 整理中 / 已发出粘贴 / 待取 / 记词提示） | 已实测 | GTK4 双独立窗口（`MiaoType Capsule` 永不抢焦点）；可选 `layer-shell` feature | 本机无 `gtk4-layer-shell` 时自动降级为无边框浮窗；录音态 20 FPS 对数声波条与呼吸红点原地更新；`Dispatched` 4s 自动收起 | CachyOS + Hyprland 0.57.2 实机验收通过 |
 | 方案 B 自适应底部停靠草稿条（`MiaoType Draft`） | 已实测 | `auto_expand_draft` 自动展开或 `miaotype show` | 短句紧凑单行，多行向上增高超 ~5 行内部滚动；窗口级 `Capture` 绑定 `Enter` / `Shift+Enter` / `Tab` / `Ctrl+C` / `Esc`；风险态上方滑出琥珀抽屉 | CachyOS + Hyprland 0.57.2 实机验收通过 |
 | 草稿条复制语义与 60s TTL 编辑暂停 | 已实测 | 草稿条聚焦 | 有选区 `Ctrl+C` 仅复制选区不清草稿；整条复制成功才清草稿、失败保留；编辑中暂停 TTL，锁屏仍立即清空 | 离线单测与实机验证通过 |
-| 5 页原生 GTK4「喵言设置」窗口（`miaotype settings`） | 已实测（视觉与单测） | 常驻进程在线或 `miaotyped --demo-ui settings*` | 关闭只隐藏不退出守护进程；弹出不干扰活跃胶囊或草稿条；含 **总览 / 表达风格 / 快捷键与指令 / 个人词表（独立高密度可搜索字典视图）/ 本地模型（含按需下载与自检）** | 5 页实机截图见 [日常使用手册](usage.md)，纯逻辑单测（含 `build_glossary_rows`）全绿 |
+| 6 页原生 GTK4「喵言设置」窗口（`miaotype settings`） | 已实测（视觉与单测） | 常驻进程在线或 `miaotyped --demo-ui settings*` | 关闭只隐藏不退出守护进程；弹出不干扰活跃胶囊或草稿条；含 **总览 / 表达风格 / 快捷键与指令 / 个人词表 / 本地模型 / 通用（开机自启、时长上限、SHA-256 校验更新与自检）** | 6 页实机截图见 [日常使用手册](usage.md)，纯逻辑与离线更新器单测全绿 |
 | 独立快捷键划词语音指令（`miaotype command`） | 已实现 | 开启 `selection_command_enabled` 且**本地回环**整理模型就绪（远端端点双重校验阻断） | 只读 `PRIMARY` 选区（绝不写 `PRIMARY`），结果一律以草稿条展开（`Tab` 对照原选区，`Enter` 单次延时替换），绝不盲目覆盖 | 离线集成测试通过（含远端阻断与会话校验）；待各应用选区实测 |
 | 可选本地离线快问（`offline_quick_ask_enabled`） | 已实现 | 无选区时按 `miaotype command` 且**本地回环**整理模型就绪 | 回答默认主打 `^C` 复制（避免误粘长回答），遇实时联网问题明确说明当前为离线模式 | 离线集成测试通过 |
 | 托盘单色图标与 Waybar JSON 状态流 | v0.2+ | 桌面支持托盘或状态栏订阅 | 无托盘环境静默降级 | 尚未实现 |

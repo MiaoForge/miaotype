@@ -9,6 +9,7 @@ pub mod polish;
 pub mod risk;
 pub mod state;
 pub mod stats;
+pub mod updater;
 
 pub use config::{
     Conciseness, Config, ConfigError, FeaturesConfig, GlossaryConfig, PolishConfig, RedactedSecret,
@@ -37,4 +38,10 @@ pub use state::{
 pub use stats::{
     BASELINE_TYPING_CHARS_PER_MIN, DailyStat, UsageStats, default_stats_path,
     today_local_date_string,
+};
+pub use updater::{
+    AppliedUpdate, DEFAULT_RELEASES_API_URL, GITHUB_REPO_URL, ReleaseAssetInfo, ReleaseInfo,
+    UpdateCheckResult, UpdateProgress, check_latest_release, default_install_dir,
+    default_update_staging_root, download_and_install_update, is_newer_version, parse_semver,
+    parse_sha256_for_asset, target_archive_name, validate_download_url, validate_tar_listing,
 };

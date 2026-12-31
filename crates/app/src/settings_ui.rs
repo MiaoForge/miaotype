@@ -1,4 +1,4 @@
-//! Four-page GTK4 "喵言设置" window (`MiaoType Settings`).
+//! Six-page GTK4 "喵言设置" window (`MiaoType Settings`).
 //!
 //! Decoupled from [`crate::runtime::DaemonRuntime`] via [`SettingsBackend`] so the
 //! same UI can run live against `miaotyped` or read-only via `--demo-ui settings`.
@@ -11,7 +11,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use crate::autostart::{is_autostart_available, is_autostart_enabled, set_autostart_enabled};
+use crate::autostart::{
+    is_autostart_available, is_autostart_enabled, restart_daemon_if_systemd, set_autostart_enabled,
+};
 use gtk4::gdk::Texture;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -23,8 +25,10 @@ use gtk4::{
 use miaotype_asr::{inspect_qwen3_asr_model_dir, probe_sherpa_runtime};
 use miaotype_audio::probe_audio_capability;
 use miaotype_core::{
-    Conciseness, Config, DownloadProgress, ModelKind, Tone, UsageStats, builtin_model_catalog,
-    default_models_dir, download_model, format_bytes_human, is_model_installed,
+    Conciseness, Config, DEFAULT_RELEASES_API_URL, DownloadProgress, GITHUB_REPO_URL, ModelKind,
+    ReleaseInfo, Tone, UpdateCheckResult, UpdateProgress, UsageStats, builtin_model_catalog,
+    check_latest_release, default_install_dir, default_models_dir, default_update_staging_root,
+    download_and_install_update, download_model, format_bytes_human, is_model_installed,
     style_preview_sample,
 };
 use miaotype_delivery::{DeliveryBackend, WaylandDeliveryBackend};
@@ -779,6 +783,7 @@ impl SettingsWindow {
             ("shortcuts", "⌘  快捷键与指令"),
             ("glossary", "◫  个人词表"),
             ("models", "◎  本地模型"),
+            ("general", "⚙  通用"),
         ];
         let nav_buttons: Rc<Vec<(&'static str, Button)>> = Rc::new(
             nav_specs
@@ -843,7 +848,17 @@ impl SettingsWindow {
         models_error_label.set_wrap(true);
         models_error_label.set_visible(false);
 
-        let error_labels = [glossary_error_label.clone(), models_error_label.clone()];
+        let general_error_label = Label::new(None);
+        general_error_label.add_css_class("miao-error-text");
+        general_error_label.set_halign(Align::Start);
+        general_error_label.set_wrap(true);
+        general_error_label.set_visible(false);
+
+        let error_labels = [
+            glossary_error_label.clone(),
+            models_error_label.clone(),
+            general_error_label.clone(),
+        ];
         let refresh_cell: Rc<RefCell<Option<RefreshFn>>> = Rc::new(RefCell::new(None));
 
         let commit_config: Rc<dyn Fn(Config)> = {
@@ -888,7 +903,6 @@ impl SettingsWindow {
             Rc::clone(&current_cfg),
             Rc::clone(&syncing),
             Rc::clone(&commit_config),
-            backend.is_demo,
         );
         stack.add_named(&wrap_page_scroll(&shortcuts_page), Some("shortcuts"));
 
@@ -908,6 +922,16 @@ impl SettingsWindow {
             models_error_label,
         );
         stack.add_named(&wrap_page_scroll(&models_page), Some("models"));
+
+        // --- Page 6: 通用 ---
+        let (general_page, refresh_general) = build_general_page(
+            Rc::clone(&current_cfg),
+            Rc::clone(&syncing),
+            Rc::clone(&commit_config),
+            general_error_label,
+            backend.is_demo,
+        );
+        stack.add_named(&wrap_page_scroll(&general_page), Some("general"));
 
         let refresh: Rc<dyn Fn()> = {
             let current_cfg = Rc::clone(&current_cfg);
@@ -940,6 +964,7 @@ impl SettingsWindow {
                 refresh_shortcuts(&cfg);
                 refresh_glossary(&cfg);
                 refresh_models(&cfg);
+                refresh_general(&cfg);
                 syncing.set(false);
             })
         };
@@ -1385,7 +1410,6 @@ fn build_shortcuts_page(
     current_cfg: Rc<RefCell<Config>>,
     syncing: Rc<Cell<bool>>,
     commit_config: Rc<dyn Fn(Config)>,
-    is_demo: bool,
 ) -> (GtkBox, ConfigRefresh) {
     let page = GtkBox::new(Orientation::Vertical, 14);
     page.add_css_class("miao-page");
@@ -1449,10 +1473,10 @@ fn build_shortcuts_page(
     modes.append(&cmd_card);
     page.append(&modes);
 
-    // Middle delivery & system card
+    // Middle delivery card
     let deliv_card = GtkBox::new(Orientation::Vertical, 12);
     deliv_card.add_css_class("miao-card");
-    let deliv_title = Label::new(Some("投递与系统"));
+    let deliv_title = Label::new(Some("投递行为"));
     deliv_title.add_css_class("miao-card-title");
     deliv_title.set_halign(Align::Start);
     deliv_card.append(&deliv_title);
@@ -1461,21 +1485,11 @@ fn build_shortcuts_page(
     let (expand_row, expand_switch) = switch_row("待取时自动展开草稿条", None);
     let (clip_row, clip_switch) = switch_row("复制改词提示记词", None);
     clip_row.set_tooltip_text(Some("直出后 10 秒内，不监控键盘，仅比对主动复制的修正句"));
-    let (autostart_row, autostart_switch) = switch_row("开机自动启动", None);
-    autostart_row.set_tooltip_text(Some("登录桌面后自动常驻，并同步启动本地整理模型"));
-    let autostart_err = Label::new(None);
-    autostart_err.add_css_class("miao-error-text");
-    autostart_err.set_halign(Align::Start);
-    autostart_err.set_wrap(true);
-    autostart_err.set_visible(false);
     deliv_card.append(&qp_row);
     deliv_card.append(&row_divider());
     deliv_card.append(&expand_row);
     deliv_card.append(&row_divider());
     deliv_card.append(&clip_row);
-    deliv_card.append(&row_divider());
-    deliv_card.append(&autostart_row);
-    deliv_card.append(&autostart_err);
     page.append(&deliv_card);
 
     // Bottom offline quick-ask card
@@ -1534,68 +1548,12 @@ fn build_shortcuts_page(
         |c, v| c.features.offline_quick_ask_enabled = v,
     );
 
-    {
-        let syncing = Rc::clone(&syncing);
-        let err_lbl = autostart_err.clone();
-        autostart_switch.connect_state_set(move |sw, active| {
-            if syncing.get() || is_demo {
-                return glib::Propagation::Proceed;
-            }
-            sw.set_sensitive(false);
-            err_lbl.set_visible(false);
-            err_lbl.set_text("");
-
-            let (tx, rx) = mpsc::channel::<Result<(), String>>();
-            thread::spawn(move || {
-                let _ = tx.send(set_autostart_enabled(active));
-            });
-
-            let sw_poll = sw.clone();
-            let syncing_poll = Rc::clone(&syncing);
-            let err_poll = err_lbl.clone();
-            glib::timeout_add_local(Duration::from_millis(50), move || match rx.try_recv() {
-                Ok(Ok(())) => {
-                    sw_poll.set_sensitive(true);
-                    glib::ControlFlow::Break
-                }
-                Ok(Err(msg)) => {
-                    syncing_poll.set(true);
-                    sw_poll.set_active(!active);
-                    syncing_poll.set(false);
-                    sw_poll.set_sensitive(true);
-                    err_poll.set_text(&format!("设置开机自启失败：{msg}"));
-                    err_poll.set_visible(true);
-                    glib::ControlFlow::Break
-                }
-                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    syncing_poll.set(true);
-                    sw_poll.set_active(!active);
-                    syncing_poll.set(false);
-                    sw_poll.set_sensitive(true);
-                    err_poll.set_text("设置开机自启失败：后台任务异常中断");
-                    err_poll.set_visible(true);
-                    glib::ControlFlow::Break
-                }
-            });
-            glib::Propagation::Proceed
-        });
-    }
-
     let refresh: ConfigRefresh = Rc::new(move |cfg| {
         cmd_switch.set_active(cfg.features.selection_command_enabled);
         qp_switch.set_active(cfg.quick_paste_enabled);
         expand_switch.set_active(cfg.auto_expand_draft);
         clip_switch.set_active(cfg.features.clipboard_learn_enabled);
         ask_switch.set_active(cfg.features.offline_quick_ask_enabled);
-        if is_demo {
-            autostart_switch.set_sensitive(false);
-            autostart_switch.set_active(false);
-        } else {
-            let available = is_autostart_available();
-            autostart_switch.set_sensitive(available);
-            autostart_switch.set_active(available && is_autostart_enabled());
-        }
     });
 
     (page, refresh)
@@ -2415,23 +2373,7 @@ fn build_models_page(
             .collect(),
     );
     page.append(&catalog_card);
-
-    // Inline read-only diagnostics panel (hidden until clicked)
-    let diag_panel = GtkBox::new(Orientation::Vertical, 4);
-    diag_panel.add_css_class("miao-diag-panel");
-    diag_panel.set_visible(false);
-    page.append(&diag_panel);
-
     page.append(&error_label);
-
-    // Footer
-    let footer = GtkBox::new(Orientation::Horizontal, 0);
-    let diag_btn = Button::with_label("诊断自检");
-    diag_btn.add_css_class("miao-btn-secondary");
-    diag_btn.set_hexpand(true);
-    diag_btn.set_halign(Align::End);
-    footer.append(&diag_btn);
-    page.append(&footer);
 
     // Polish switch
     {
@@ -2450,36 +2392,6 @@ fn build_models_page(
                 commit(next);
             }
             glib::Propagation::Proceed
-        });
-    }
-
-    // Inline read-only diagnostics button (no mic, no network)
-    {
-        let cfg_ref = Rc::clone(&current_cfg);
-        let panel = diag_panel.clone();
-        diag_btn.connect_clicked(move |_| {
-            if panel.is_visible() {
-                panel.set_visible(false);
-                return;
-            }
-            while let Some(child) = panel.first_child() {
-                panel.remove(&child);
-            }
-            let cfg = cfg_ref.borrow().clone();
-            for (name, ok, detail) in run_inline_diagnostics(&cfg) {
-                let row = GtkBox::new(Orientation::Horizontal, 8);
-                let dot = GtkBox::new(Orientation::Horizontal, 0);
-                dot.add_css_class(if ok { "miao-dot-ok" } else { "miao-dot-warn" });
-                dot.set_valign(Align::Center);
-                let lbl = Label::new(Some(&format!("{name}：{detail}")));
-                lbl.add_css_class("miao-muted");
-                lbl.set_halign(Align::Start);
-                lbl.set_wrap(true);
-                row.append(&dot);
-                row.append(&lbl);
-                panel.append(&row);
-            }
-            panel.set_visible(true);
         });
     }
 
@@ -2573,6 +2485,556 @@ fn load_symbolic_icon(size: i32) -> Option<Image> {
     img.set_pixel_size(size);
     img.set_valign(Align::Center);
     Some(img)
+}
+
+fn default_config_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("miaotype");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        return PathBuf::from(home).join(".config").join("miaotype");
+    }
+    PathBuf::from(".config").join("miaotype")
+}
+
+fn open_external_target(target: String) {
+    thread::spawn(move || {
+        let _ = std::process::Command::new("xdg-open")
+            .arg(&target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    });
+}
+
+fn build_duration_seg_row(
+    title: &str,
+    options: &[u64; 3],
+    cfg_ref: Rc<RefCell<Config>>,
+    commit: Rc<dyn Fn(Config)>,
+    getter: fn(&Config) -> u64,
+    setter: fn(&mut Config, u64),
+) -> (GtkBox, Rc<Vec<(u64, Button)>>) {
+    let row = GtkBox::new(Orientation::Horizontal, 12);
+    let lbl = Label::new(Some(title));
+    lbl.add_css_class("miao-card-title");
+    lbl.set_hexpand(true);
+    lbl.set_halign(Align::Start);
+    lbl.set_valign(Align::Center);
+    row.append(&lbl);
+
+    let seg_group = GtkBox::new(Orientation::Horizontal, 2);
+    seg_group.add_css_class("miao-seg-group");
+    seg_group.set_valign(Align::Center);
+    let buttons: Rc<Vec<(u64, Button)>> = Rc::new(
+        options
+            .iter()
+            .map(|&secs| {
+                let btn = Button::with_label(&format!("{secs}s"));
+                btn.add_css_class("miao-seg-btn");
+                seg_group.append(&btn);
+                (secs, btn)
+            })
+            .collect(),
+    );
+    for &(secs, ref btn) in buttons.iter() {
+        let cfg_c = Rc::clone(&cfg_ref);
+        let commit_c = Rc::clone(&commit);
+        btn.connect_clicked(move |_| {
+            let mut next = cfg_c.borrow().clone();
+            if getter(&next) != secs {
+                setter(&mut next, secs);
+                commit_c(next);
+            }
+        });
+    }
+    row.append(&seg_group);
+    (row, buttons)
+}
+
+fn sync_duration_seg(buttons: &[(u64, Button)], active_secs: u64) {
+    for (secs, btn) in buttons {
+        if *secs == active_secs {
+            btn.add_css_class("miao-seg-active");
+        } else {
+            btn.remove_css_class("miao-seg-active");
+        }
+    }
+}
+
+enum UpdateCheckMsg {
+    Done(Result<UpdateCheckResult, String>),
+}
+
+enum UpdateInstallMsg {
+    Progress(UpdateProgress),
+    Done(Result<(String, bool), String>),
+}
+
+fn build_general_page(
+    current_cfg: Rc<RefCell<Config>>,
+    syncing: Rc<Cell<bool>>,
+    commit_config: Rc<dyn Fn(Config)>,
+    error_label: Label,
+    is_demo: bool,
+) -> (GtkBox, ConfigRefresh) {
+    let page = GtkBox::new(Orientation::Vertical, 14);
+    page.add_css_class("miao-page");
+
+    let header = Label::new(Some("通用"));
+    header.add_css_class("miao-page-title");
+    header.set_halign(Align::Start);
+    page.append(&header);
+
+    // Card 1: 系统
+    let sys_card = GtkBox::new(Orientation::Vertical, 12);
+    sys_card.add_css_class("miao-card");
+    let sys_title = Label::new(Some("系统"));
+    sys_title.add_css_class("miao-card-title");
+    sys_title.set_halign(Align::Start);
+    sys_card.append(&sys_title);
+
+    let (autostart_row, autostart_switch) = switch_row("开机自动启动", None);
+    autostart_row.set_tooltip_text(Some("登录桌面后自动常驻，并同步启动本地整理模型"));
+    let autostart_err = Label::new(None);
+    autostart_err.add_css_class("miao-error-text");
+    autostart_err.set_halign(Align::Start);
+    autostart_err.set_wrap(true);
+    autostart_err.set_visible(false);
+
+    let (rec_row, rec_buttons) = build_duration_seg_row(
+        "录音时长上限",
+        &[30, 60, 120],
+        Rc::clone(&current_cfg),
+        Rc::clone(&commit_config),
+        |c| c.recording_max_secs,
+        |c, v| c.recording_max_secs = v,
+    );
+    let (ttl_row, ttl_buttons) = build_duration_seg_row(
+        "草稿保留时长",
+        &[30, 60, 120],
+        Rc::clone(&current_cfg),
+        Rc::clone(&commit_config),
+        |c| c.draft_ttl_secs,
+        |c, v| c.draft_ttl_secs = v,
+    );
+
+    let cfg_dir = default_config_dir();
+    let cfg_dir_str = cfg_dir.to_string_lossy().to_string();
+    let cfg_dir_row = GtkBox::new(Orientation::Horizontal, 12);
+    let cfg_dir_lbl = Label::new(Some("配置目录"));
+    cfg_dir_lbl.add_css_class("miao-card-title");
+    cfg_dir_lbl.set_hexpand(true);
+    cfg_dir_lbl.set_halign(Align::Start);
+    cfg_dir_lbl.set_valign(Align::Center);
+    let open_dir_btn = Button::with_label("打开目录");
+    open_dir_btn.add_css_class("miao-btn-secondary");
+    open_dir_btn.set_tooltip_text(Some(&cfg_dir_str));
+    open_dir_btn.set_valign(Align::Center);
+    {
+        let target = cfg_dir_str.clone();
+        open_dir_btn.connect_clicked(move |_| {
+            let _ = std::fs::create_dir_all(&target);
+            open_external_target(target.clone());
+        });
+    }
+    cfg_dir_row.append(&cfg_dir_lbl);
+    cfg_dir_row.append(&open_dir_btn);
+
+    sys_card.append(&autostart_row);
+    sys_card.append(&autostart_err);
+    sys_card.append(&row_divider());
+    sys_card.append(&rec_row);
+    sys_card.append(&row_divider());
+    sys_card.append(&ttl_row);
+    sys_card.append(&row_divider());
+    sys_card.append(&cfg_dir_row);
+    page.append(&sys_card);
+
+    // Card 2: 版本与更新
+    let update_card = GtkBox::new(Orientation::Vertical, 10);
+    update_card.add_css_class("miao-card");
+    let update_title = Label::new(Some("版本与更新"));
+    update_title.add_css_class("miao-card-title");
+    update_title.set_halign(Align::Start);
+    update_card.append(&update_title);
+
+    let update_row = GtkBox::new(Orientation::Horizontal, 10);
+    let ver_left = GtkBox::new(Orientation::Horizontal, 8);
+    ver_left.set_hexpand(true);
+    ver_left.set_valign(Align::Center);
+    let cur_lbl = Label::new(Some("当前版本"));
+    cur_lbl.add_css_class("miao-card-title");
+    let ver_badge = Label::new(Some(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+    ver_badge.add_css_class("miao-badge-muted");
+    ver_badge.set_valign(Align::Center);
+    let update_status = Label::new(None);
+    update_status.add_css_class("miao-subtle");
+    update_status.set_halign(Align::Start);
+    update_status.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    update_status.set_visible(false);
+    ver_left.append(&cur_lbl);
+    ver_left.append(&ver_badge);
+    ver_left.append(&update_status);
+
+    let update_btns = GtkBox::new(Orientation::Horizontal, 7);
+    update_btns.set_halign(Align::End);
+    update_btns.set_valign(Align::Center);
+    let check_btn = Button::with_label("检查更新");
+    check_btn.add_css_class("miao-btn-secondary");
+    check_btn.set_valign(Align::Center);
+    let install_btn = Button::with_label("立即更新");
+    install_btn.add_css_class("miao-btn-accent");
+    install_btn.set_valign(Align::Center);
+    install_btn.set_visible(false);
+    let release_page_btn = Button::with_label("打开发布页");
+    release_page_btn.add_css_class("miao-btn-secondary");
+    release_page_btn.set_valign(Align::Center);
+    release_page_btn.set_visible(false);
+    update_btns.append(&check_btn);
+    update_btns.append(&install_btn);
+    update_btns.append(&release_page_btn);
+
+    update_row.append(&ver_left);
+    update_row.append(&update_btns);
+    update_card.append(&update_row);
+
+    let update_progress = ProgressBar::new();
+    update_progress.add_css_class("miao-model-progress");
+    update_progress.set_visible(false);
+    update_card.append(&update_progress);
+    page.append(&update_card);
+
+    // Card 3: 诊断与关于
+    let about_card = GtkBox::new(Orientation::Vertical, 10);
+    about_card.add_css_class("miao-card");
+    let about_row = GtkBox::new(Orientation::Horizontal, 8);
+    let about_title = Label::new(Some("诊断与关于"));
+    about_title.add_css_class("miao-card-title");
+    about_title.set_hexpand(true);
+    about_title.set_halign(Align::Start);
+    about_title.set_valign(Align::Center);
+    let github_btn = Button::with_label("GitHub");
+    github_btn.add_css_class("miao-btn-secondary");
+    github_btn.set_tooltip_text(Some(GITHUB_REPO_URL));
+    github_btn.set_valign(Align::Center);
+    github_btn.connect_clicked(|_| open_external_target(GITHUB_REPO_URL.to_owned()));
+    let diag_btn = Button::with_label("诊断自检");
+    diag_btn.add_css_class("miao-btn-secondary");
+    diag_btn.set_valign(Align::Center);
+    about_row.append(&about_title);
+    about_row.append(&github_btn);
+    about_row.append(&diag_btn);
+    about_card.append(&about_row);
+
+    let diag_panel = GtkBox::new(Orientation::Vertical, 4);
+    diag_panel.add_css_class("miao-diag-panel");
+    diag_panel.set_visible(false);
+    about_card.append(&diag_panel);
+    page.append(&about_card);
+
+    page.append(&error_label);
+
+    // Autostart async toggle
+    {
+        let syncing = Rc::clone(&syncing);
+        let err_lbl = autostart_err.clone();
+        autostart_switch.connect_state_set(move |sw, active| {
+            if syncing.get() || is_demo {
+                return glib::Propagation::Proceed;
+            }
+            sw.set_sensitive(false);
+            err_lbl.set_visible(false);
+            err_lbl.set_text("");
+
+            let (tx, rx) = mpsc::channel::<Result<(), String>>();
+            thread::spawn(move || {
+                let _ = tx.send(set_autostart_enabled(active));
+            });
+
+            let sw_poll = sw.clone();
+            let syncing_poll = Rc::clone(&syncing);
+            let err_poll = err_lbl.clone();
+            glib::timeout_add_local(Duration::from_millis(50), move || match rx.try_recv() {
+                Ok(Ok(())) => {
+                    sw_poll.set_sensitive(true);
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(msg)) => {
+                    syncing_poll.set(true);
+                    sw_poll.set_active(!active);
+                    syncing_poll.set(false);
+                    sw_poll.set_sensitive(true);
+                    err_poll.set_text(&format!("设置开机自启失败：{msg}"));
+                    err_poll.set_visible(true);
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    syncing_poll.set(true);
+                    sw_poll.set_active(!active);
+                    syncing_poll.set(false);
+                    sw_poll.set_sensitive(true);
+                    err_poll.set_text("设置开机自启失败：后台任务异常中断");
+                    err_poll.set_visible(true);
+                    glib::ControlFlow::Break
+                }
+            });
+            glib::Propagation::Proceed
+        });
+    }
+
+    // Update check / install state
+    let pending_release: Rc<RefCell<Option<ReleaseInfo>>> = Rc::new(RefCell::new(None));
+    let checking_flag = Rc::new(Cell::new(false));
+    let installing_flag = Rc::new(Cell::new(false));
+
+    {
+        let checking = Rc::clone(&checking_flag);
+        let installing = Rc::clone(&installing_flag);
+        let pending = Rc::clone(&pending_release);
+        let status_lbl = update_status.clone();
+        let install_b = install_btn.clone();
+        let release_b = release_page_btn.clone();
+        check_btn.clone().connect_clicked(move |btn| {
+            if checking.get() || installing.get() {
+                return;
+            }
+            checking.set(true);
+            btn.set_sensitive(false);
+            install_b.set_visible(false);
+            release_b.set_visible(false);
+            *pending.borrow_mut() = None;
+            status_lbl.remove_css_class("miao-error-text");
+            status_lbl.set_text("检查中…");
+            status_lbl.set_tooltip_text(None);
+            status_lbl.set_visible(true);
+
+            let (tx, rx) = mpsc::channel::<UpdateCheckMsg>();
+            thread::spawn(move || {
+                let res = check_latest_release(env!("CARGO_PKG_VERSION"), DEFAULT_RELEASES_API_URL);
+                let _ = tx.send(UpdateCheckMsg::Done(res));
+            });
+
+            let checking_poll = Rc::clone(&checking);
+            let btn_poll = btn.clone();
+            let pending_poll = Rc::clone(&pending);
+            let status_poll = status_lbl.clone();
+            let install_poll = install_b.clone();
+            let release_poll = release_b.clone();
+            glib::timeout_add_local(Duration::from_millis(80), move || match rx.try_recv() {
+                Ok(UpdateCheckMsg::Done(Ok(UpdateCheckResult::UpToDate { .. }))) => {
+                    checking_poll.set(false);
+                    btn_poll.set_sensitive(true);
+                    status_poll.set_text("已是最新");
+                    glib::ControlFlow::Break
+                }
+                Ok(UpdateCheckMsg::Done(Ok(UpdateCheckResult::NoReleasePublished { .. }))) => {
+                    checking_poll.set(false);
+                    btn_poll.set_sensitive(true);
+                    status_poll.set_text("暂无发布版");
+                    glib::ControlFlow::Break
+                }
+                Ok(UpdateCheckMsg::Done(Ok(UpdateCheckResult::UpdateAvailable {
+                    release,
+                    ..
+                }))) => {
+                    checking_poll.set(false);
+                    btn_poll.set_sensitive(true);
+                    let has_verified_asset = release
+                        .asset
+                        .as_ref()
+                        .is_some_and(|a| a.checksum_url.is_some());
+                    status_poll.set_text(&format!("发现 v{}", release.version));
+                    if has_verified_asset {
+                        install_poll.set_visible(true);
+                        release_poll.set_visible(false);
+                    } else {
+                        install_poll.set_visible(false);
+                        release_poll.set_visible(true);
+                    }
+                    *pending_poll.borrow_mut() = Some(release);
+                    glib::ControlFlow::Break
+                }
+                Ok(UpdateCheckMsg::Done(Err(err))) => {
+                    checking_poll.set(false);
+                    btn_poll.set_sensitive(true);
+                    status_poll.add_css_class("miao-error-text");
+                    status_poll.set_text("检查失败");
+                    status_poll.set_tooltip_text(Some(&err));
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    checking_poll.set(false);
+                    btn_poll.set_sensitive(true);
+                    status_poll.add_css_class("miao-error-text");
+                    status_poll.set_text("检查失败");
+                    glib::ControlFlow::Break
+                }
+            });
+        });
+    }
+
+    {
+        let pending = Rc::clone(&pending_release);
+        release_page_btn.connect_clicked(move |_| {
+            let url = pending
+                .borrow()
+                .as_ref()
+                .map(|r| r.html_url.clone())
+                .unwrap_or_else(|| format!("{GITHUB_REPO_URL}/releases"));
+            open_external_target(url);
+        });
+    }
+
+    {
+        let installing = Rc::clone(&installing_flag);
+        let pending = Rc::clone(&pending_release);
+        let check_b = check_btn.clone();
+        let status_lbl = update_status.clone();
+        let bar = update_progress.clone();
+        install_btn.clone().connect_clicked(move |btn| {
+            if installing.get() {
+                return;
+            }
+            if is_demo {
+                status_lbl.remove_css_class("miao-error-text");
+                status_lbl.set_text("演示模式不写盘");
+                status_lbl.set_visible(true);
+                return;
+            }
+            let Some(release) = pending.borrow().clone() else {
+                return;
+            };
+            installing.set(true);
+            btn.set_sensitive(false);
+            check_b.set_sensitive(false);
+            bar.set_fraction(0.0);
+            bar.set_visible(true);
+            status_lbl.remove_css_class("miao-error-text");
+            status_lbl.set_text("准备更新…");
+            status_lbl.set_tooltip_text(None);
+            status_lbl.set_visible(true);
+
+            let (tx, rx) = mpsc::channel::<UpdateInstallMsg>();
+            let install_dir = default_install_dir();
+            let staging_root = default_update_staging_root();
+            thread::spawn(move || {
+                let tx_prog = tx.clone();
+                let res =
+                    download_and_install_update(&release, &install_dir, &staging_root, move |p| {
+                        let _ = tx_prog.send(UpdateInstallMsg::Progress(p));
+                    })
+                    .and_then(|applied| {
+                        let restarted = restart_daemon_if_systemd()?;
+                        Ok((applied.version, restarted))
+                    });
+                let _ = tx.send(UpdateInstallMsg::Done(res));
+            });
+
+            let installing_poll = Rc::clone(&installing);
+            let btn_poll = btn.clone();
+            let check_poll = check_b.clone();
+            let status_poll = status_lbl.clone();
+            let bar_poll = bar.clone();
+            let badge_poll = ver_badge.clone();
+            glib::timeout_add_local(Duration::from_millis(80), move || {
+                while let Ok(msg) = rx.try_recv() {
+                    match msg {
+                        UpdateInstallMsg::Progress(p) => {
+                            if let Some(total) = p.total_bytes
+                                && total > 0
+                            {
+                                let frac =
+                                    (p.downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0);
+                                bar_poll.set_fraction(frac);
+                                status_poll.set_text(&format!(
+                                    "{} · {:.0}%",
+                                    p.stage,
+                                    frac * 100.0
+                                ));
+                            } else {
+                                bar_poll.pulse();
+                                status_poll.set_text(p.stage);
+                            }
+                        }
+                        UpdateInstallMsg::Done(Ok((ver, restarted))) => {
+                            installing_poll.set(false);
+                            bar_poll.set_visible(false);
+                            btn_poll.set_visible(false);
+                            btn_poll.set_sensitive(true);
+                            check_poll.set_sensitive(true);
+                            badge_poll.set_text(&format!("v{ver}"));
+                            if restarted {
+                                status_poll.set_text(&format!("已更新至 v{ver}，正在重启…"));
+                            } else {
+                                status_poll.set_text(&format!("已更新至 v{ver}，请重启应用"));
+                            }
+                            return glib::ControlFlow::Break;
+                        }
+                        UpdateInstallMsg::Done(Err(err)) => {
+                            installing_poll.set(false);
+                            bar_poll.set_visible(false);
+                            btn_poll.set_sensitive(true);
+                            check_poll.set_sensitive(true);
+                            status_poll.add_css_class("miao-error-text");
+                            status_poll.set_text("更新失败");
+                            status_poll.set_tooltip_text(Some(&err));
+                            return glib::ControlFlow::Break;
+                        }
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
+        });
+    }
+
+    // Inline read-only diagnostics button (no mic, no network)
+    {
+        let cfg_ref = Rc::clone(&current_cfg);
+        let panel = diag_panel.clone();
+        diag_btn.connect_clicked(move |_| {
+            if panel.is_visible() {
+                panel.set_visible(false);
+                return;
+            }
+            while let Some(child) = panel.first_child() {
+                panel.remove(&child);
+            }
+            let cfg = cfg_ref.borrow().clone();
+            for (name, ok, detail) in run_inline_diagnostics(&cfg) {
+                let row = GtkBox::new(Orientation::Horizontal, 8);
+                let dot = GtkBox::new(Orientation::Horizontal, 0);
+                dot.add_css_class(if ok { "miao-dot-ok" } else { "miao-dot-warn" });
+                dot.set_valign(Align::Center);
+                let lbl = Label::new(Some(&format!("{name}：{detail}")));
+                lbl.add_css_class("miao-muted");
+                lbl.set_halign(Align::Start);
+                lbl.set_wrap(true);
+                row.append(&dot);
+                row.append(&lbl);
+                panel.append(&row);
+            }
+            panel.set_visible(true);
+        });
+    }
+
+    let refresh: ConfigRefresh = Rc::new(move |cfg| {
+        sync_duration_seg(&rec_buttons, cfg.recording_max_secs);
+        sync_duration_seg(&ttl_buttons, cfg.draft_ttl_secs);
+        if is_demo {
+            autostart_switch.set_sensitive(false);
+            autostart_switch.set_active(false);
+        } else {
+            let available = is_autostart_available();
+            autostart_switch.set_sensitive(available);
+            autostart_switch.set_active(available && is_autostart_enabled());
+        }
+    });
+
+    (page, refresh)
 }
 
 /// Run a non-intrusive read-only diagnostic check (no microphone, no network).

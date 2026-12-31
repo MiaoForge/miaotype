@@ -116,7 +116,7 @@ miaotype doctor
 ```bash
 miaotyped --demo-ui settings
 # 可选：recording | processing | dispatched | pending | draft-normal | draft-multiline | draft-risk
-# 设置页直达：settings | settings-style | settings-shortcuts | settings-glossary | settings-models
+# 设置页直达：settings | settings-style | settings-shortcuts | settings-glossary | settings-models | settings-general
 ```
 
 ---
