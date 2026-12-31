@@ -434,17 +434,35 @@ button.miao-btn-secondary:hover {
     background-color: rgba(255, 255, 255, 0.12);
 }
 
+flowbox,
+flowboxchild {
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    padding: 0;
+    margin: 0;
+}
+
 .miao-chip {
     background-image: none;
-    background-color: rgba(123, 104, 255, 0.14);
-    border: 1px solid rgba(167, 139, 250, 0.28);
+    background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 999px;
-    padding: 2px 6px 2px 10px;
+    padding: 3px 6px 3px 11px;
+    transition: all 140ms ease;
+}
+
+.miao-chip:hover {
+    background-color: rgba(123, 104, 255, 0.09);
+    border-color: rgba(167, 139, 250, 0.45);
 }
 
 .miao-chip-label {
-    color: #EDE9FE;
-    font-size: 12px;
+    color: #F1F5F9;
+    font-size: 12.5px;
+    font-weight: 500;
 }
 
 button.miao-chip-remove {
@@ -463,15 +481,55 @@ button.miao-chip-remove {
 }
 
 button.miao-chip-remove:hover {
-    color: #F8FAFC;
+    color: #FCA5A5;
 }
 
-.miao-alias-row {
+.miao-alias-item {
+    padding: 7px 4px;
+}
+
+.miao-alias-from {
     background-image: none;
-    background-color: rgba(255, 255, 255, 0.03);
-    border: 1px solid rgba(255, 255, 255, 0.05);
-    border-radius: 7px;
-    padding: 5px 10px;
+    background-color: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 6px;
+    color: #94A3B8;
+    font-size: 12.5px;
+    padding: 2px 8px;
+}
+
+.miao-alias-arrow {
+    color: #A78BFA;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.miao-alias-to {
+    color: #F8FAFC;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.miao-count-badge {
+    background-image: none;
+    background-color: rgba(148, 163, 184, 0.12);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 999px;
+    color: #CBD5E1;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 8px;
+}
+
+.miao-empty-hint {
+    color: #64748B;
+    font-size: 12.5px;
+    padding: 8px 2px;
+}
+
+button.miao-btn-download {
+    min-height: 28px;
+    padding: 3px 14px;
 }
 
 scale.miao-settings-scale {
@@ -635,7 +693,8 @@ impl SettingsWindow {
             ("overview", "◈  总览"),
             ("style", "✦  表达风格"),
             ("shortcuts", "⌘  快捷键与指令"),
-            ("models", "◎  模型与词表"),
+            ("glossary", "◫  个人词表"),
+            ("models", "◎  本地模型"),
         ];
         let nav_buttons: Rc<Vec<(&'static str, Button)>> = Rc::new(
             nav_specs
@@ -687,32 +746,43 @@ impl SettingsWindow {
             btn.connect_clicked(move |_| sw(target));
         }
 
-        // Global error label (shown on models page footer & updated on save failure)
-        let error_label = Label::new(None);
-        error_label.add_css_class("miao-error-text");
-        error_label.set_halign(Align::Start);
-        error_label.set_wrap(true);
-        error_label.set_visible(false);
+        // Per-page error labels (synced so whichever page triggers a save error displays it).
+        let glossary_error_label = Label::new(None);
+        glossary_error_label.add_css_class("miao-error-text");
+        glossary_error_label.set_halign(Align::Start);
+        glossary_error_label.set_wrap(true);
+        glossary_error_label.set_visible(false);
 
+        let models_error_label = Label::new(None);
+        models_error_label.add_css_class("miao-error-text");
+        models_error_label.set_halign(Align::Start);
+        models_error_label.set_wrap(true);
+        models_error_label.set_visible(false);
+
+        let error_labels = [glossary_error_label.clone(), models_error_label.clone()];
         let refresh_cell: Rc<RefCell<Option<RefreshFn>>> = Rc::new(RefCell::new(None));
 
         let commit_config: Rc<dyn Fn(Config)> = {
             let current_cfg = Rc::clone(&current_cfg);
             let save_fn = Rc::clone(&save_fn);
-            let error_label = error_label.clone();
             let refresh_cell = Rc::clone(&refresh_cell);
             Rc::new(move |next: Config| match save_fn(next.clone()) {
                 Ok(()) => {
                     *current_cfg.borrow_mut() = next;
-                    error_label.set_visible(false);
-                    error_label.set_text("");
+                    for lbl in &error_labels {
+                        lbl.set_visible(false);
+                        lbl.set_text("");
+                    }
                     if let Some(rf) = refresh_cell.borrow().as_ref() {
                         rf();
                     }
                 }
                 Err(msg) => {
-                    error_label.set_text(&format!("保存失败：{msg}"));
-                    error_label.set_visible(true);
+                    let text = format!("保存失败：{msg}");
+                    for lbl in &error_labels {
+                        lbl.set_text(&text);
+                        lbl.set_visible(true);
+                    }
                 }
             })
         };
@@ -738,12 +808,20 @@ impl SettingsWindow {
         );
         stack.add_named(&wrap_page_scroll(&shortcuts_page), Some("shortcuts"));
 
-        // --- Page 4: 模型与词表 ---
+        // --- Page 4: 个人词表 ---
+        let (glossary_page, refresh_glossary) = build_glossary_page(
+            Rc::clone(&current_cfg),
+            Rc::clone(&commit_config),
+            glossary_error_label,
+        );
+        stack.add_named(&wrap_page_scroll(&glossary_page), Some("glossary"));
+
+        // --- Page 5: 本地模型 ---
         let (models_page, refresh_models) = build_models_page(
             Rc::clone(&current_cfg),
             Rc::clone(&syncing),
             Rc::clone(&commit_config),
-            error_label.clone(),
+            models_error_label,
         );
         stack.add_named(&wrap_page_scroll(&models_page), Some("models"));
 
@@ -776,6 +854,7 @@ impl SettingsWindow {
                 refresh_overview(&cfg, &stats);
                 refresh_style(&cfg);
                 refresh_shortcuts(&cfg);
+                refresh_glossary(&cfg);
                 refresh_models(&cfg);
                 syncing.set(false);
             })
@@ -798,7 +877,7 @@ impl SettingsWindow {
         self.window.present();
     }
 
-    /// Refresh, switch to `page` (`overview` | `style` | `shortcuts` | `models`), and present.
+    /// Refresh, switch to `page` (`overview` | `style` | `shortcuts` | `glossary` | `models`), and present.
     pub fn present_page(&self, page: &str) {
         (self.switch_page)(page);
         (self.refresh)();
@@ -911,7 +990,7 @@ fn build_overview_page(switch_page: Rc<dyn Fn(&str)>) -> (GtkBox, OverviewRefres
     let (glossary_jump, glossary_jump_val) = quick_jump_card("个人词表", "0 术语 · 0 纠错");
     {
         let sw = Rc::clone(&switch_page);
-        glossary_jump.connect_clicked(move |_| sw("models"));
+        glossary_jump.connect_clicked(move |_| sw("glossary"));
     }
     jumps.append(&style_jump);
     jumps.append(&glossary_jump);
@@ -1559,16 +1638,307 @@ fn switch_row(title: &str, subtitle: Option<&str>) -> (GtkBox, Switch) {
     (row, sw)
 }
 
+fn build_glossary_page(
+    current_cfg: Rc<RefCell<Config>>,
+    commit_config: Rc<dyn Fn(Config)>,
+    error_label: Label,
+) -> (GtkBox, ConfigRefresh) {
+    let page = GtkBox::new(Orientation::Vertical, 14);
+    page.add_css_class("miao-page");
+
+    let header = Label::new(Some("个人词表"));
+    header.add_css_class("miao-page-title");
+    header.set_halign(Align::Start);
+    page.append(&header);
+
+    // Card 1: quick add alias
+    let add_card = GtkBox::new(Orientation::Vertical, 9);
+    add_card.add_css_class("miao-card");
+    let add_title = Label::new(Some("快速添加错词修正"));
+    add_title.add_css_class("miao-card-title");
+    add_title.set_halign(Align::Start);
+    add_card.append(&add_title);
+
+    let add_row = GtkBox::new(Orientation::Horizontal, 8);
+    let from_entry = Entry::new();
+    from_entry.add_css_class("miao-entry");
+    from_entry.set_placeholder_text(Some("听错词，如 昆山"));
+    from_entry.set_hexpand(true);
+    let arrow = Label::new(Some("→"));
+    arrow.add_css_class("miao-alias-arrow");
+    let to_entry = Entry::new();
+    to_entry.add_css_class("miao-entry");
+    to_entry.set_placeholder_text(Some("正确词，如 Qwen3"));
+    to_entry.set_hexpand(true);
+    let add_alias_btn = Button::with_label("+ 添加");
+    add_alias_btn.add_css_class("miao-btn-accent");
+    add_row.append(&from_entry);
+    add_row.append(&arrow);
+    add_row.append(&to_entry);
+    add_row.append(&add_alias_btn);
+    add_card.append(&add_row);
+
+    let add_hint = Label::new(Some(
+        "识别到左边错词时自动替换，同时增强右边术语的听写准确度",
+    ));
+    add_hint.add_css_class("miao-subtle");
+    add_hint.set_halign(Align::Start);
+    add_card.append(&add_hint);
+    page.append(&add_card);
+
+    // Card 2: canonical terms flow wall (no nested ScrolledWindow)
+    let terms_card = GtkBox::new(Orientation::Vertical, 10);
+    terms_card.add_css_class("miao-card");
+
+    let terms_head = GtkBox::new(Orientation::Horizontal, 8);
+    let terms_title_group = GtkBox::new(Orientation::Horizontal, 7);
+    terms_title_group.set_hexpand(true);
+    terms_title_group.set_valign(Align::Center);
+    let terms_title = Label::new(Some("常用术语"));
+    terms_title.add_css_class("miao-card-title");
+    let terms_count = Label::new(Some("0"));
+    terms_count.add_css_class("miao-count-badge");
+    terms_count.set_valign(Align::Center);
+    terms_title_group.append(&terms_title);
+    terms_title_group.append(&terms_count);
+
+    let term_entry = Entry::new();
+    term_entry.add_css_class("miao-entry");
+    term_entry.set_placeholder_text(Some("输入新术语"));
+    term_entry.set_width_chars(16);
+    let add_term_btn = Button::with_label("+ 添加");
+    add_term_btn.add_css_class("miao-btn-secondary");
+    add_term_btn.set_valign(Align::Center);
+
+    terms_head.append(&terms_title_group);
+    terms_head.append(&term_entry);
+    terms_head.append(&add_term_btn);
+    terms_card.append(&terms_head);
+
+    let term_flow = FlowBox::new();
+    term_flow.set_selection_mode(SelectionMode::None);
+    term_flow.set_column_spacing(7);
+    term_flow.set_row_spacing(7);
+    term_flow.set_homogeneous(false);
+    term_flow.set_max_children_per_line(24);
+    term_flow.set_halign(Align::Start);
+    term_flow.set_valign(Align::Start);
+    terms_card.append(&term_flow);
+
+    let terms_empty = Label::new(Some(
+        "还没有常用术语，添加你的专有名词（如 Qwen3、Typeless、Vivado）",
+    ));
+    terms_empty.add_css_class("miao-empty-hint");
+    terms_empty.set_halign(Align::Start);
+    terms_empty.set_wrap(true);
+    terms_card.append(&terms_empty);
+    page.append(&terms_card);
+
+    // Card 3: alias replacement rules (no nested ScrolledWindow)
+    let aliases_card = GtkBox::new(Orientation::Vertical, 10);
+    aliases_card.add_css_class("miao-card");
+
+    let aliases_head = GtkBox::new(Orientation::Horizontal, 7);
+    let aliases_title = Label::new(Some("错词自动修正"));
+    aliases_title.add_css_class("miao-card-title");
+    let aliases_count = Label::new(Some("0"));
+    aliases_count.add_css_class("miao-count-badge");
+    aliases_count.set_valign(Align::Center);
+    aliases_head.append(&aliases_title);
+    aliases_head.append(&aliases_count);
+    aliases_card.append(&aliases_head);
+
+    let alias_list = GtkBox::new(Orientation::Vertical, 0);
+    aliases_card.append(&alias_list);
+
+    let aliases_empty = Label::new(Some(
+        "还没有错词规则，可在上方添加，或在草稿条改词时一键记词",
+    ));
+    aliases_empty.add_css_class("miao-empty-hint");
+    aliases_empty.set_halign(Align::Start);
+    aliases_empty.set_wrap(true);
+    aliases_card.append(&aliases_empty);
+    page.append(&aliases_card);
+
+    page.append(&error_label);
+
+    let footer = Label::new(Some(
+        "草稿条内改词或直出后 10 秒复制也可一键记词 · 改完自动保存并热生效",
+    ));
+    footer.add_css_class("miao-subtle");
+    footer.set_halign(Align::Start);
+    page.append(&footer);
+
+    // Submit alias handler
+    let submit_alias: Rc<dyn Fn()> = {
+        let from_entry = from_entry.clone();
+        let to_entry = to_entry.clone();
+        let cfg_ref = Rc::clone(&current_cfg);
+        let commit = Rc::clone(&commit_config);
+        Rc::new(move || {
+            let from = from_entry.text().trim().to_owned();
+            let to = to_entry.text().trim().to_owned();
+            if from.is_empty() || to.is_empty() || from == to {
+                return;
+            }
+            let mut next = cfg_ref.borrow().clone();
+            next.glossary.aliases.insert(from, to.clone());
+            if !next.glossary.terms.iter().any(|t| t == &to) {
+                next.glossary.terms.push(to);
+            }
+            from_entry.set_text("");
+            to_entry.set_text("");
+            commit(next);
+        })
+    };
+    {
+        let f = Rc::clone(&submit_alias);
+        add_alias_btn.connect_clicked(move |_| f());
+    }
+    {
+        let f = Rc::clone(&submit_alias);
+        from_entry.connect_activate(move |_| f());
+    }
+    {
+        let f = Rc::clone(&submit_alias);
+        to_entry.connect_activate(move |_| f());
+    }
+
+    // Submit term handler
+    let submit_term: Rc<dyn Fn()> = {
+        let entry = term_entry.clone();
+        let cfg_ref = Rc::clone(&current_cfg);
+        let commit = Rc::clone(&commit_config);
+        Rc::new(move || {
+            let term = entry.text().trim().to_owned();
+            if term.is_empty() {
+                return;
+            }
+            let mut next = cfg_ref.borrow().clone();
+            if !next.glossary.terms.iter().any(|t| t == &term) {
+                next.glossary.terms.push(term);
+                entry.set_text("");
+                commit(next);
+            } else {
+                entry.set_text("");
+            }
+        })
+    };
+    {
+        let f = Rc::clone(&submit_term);
+        add_term_btn.connect_clicked(move |_| f());
+    }
+    {
+        let f = Rc::clone(&submit_term);
+        term_entry.connect_activate(move |_| f());
+    }
+
+    let refresh: ConfigRefresh = {
+        let cfg_ref = Rc::clone(&current_cfg);
+        let commit = Rc::clone(&commit_config);
+        Rc::new(move |cfg| {
+            // Terms
+            terms_count.set_text(&cfg.glossary.terms.len().to_string());
+            while let Some(child) = term_flow.first_child() {
+                term_flow.remove(&child);
+            }
+            let has_terms = !cfg.glossary.terms.is_empty();
+            term_flow.set_visible(has_terms);
+            terms_empty.set_visible(!has_terms);
+
+            for term in &cfg.glossary.terms {
+                let chip = GtkBox::new(Orientation::Horizontal, 2);
+                chip.add_css_class("miao-chip");
+                chip.set_halign(Align::Start);
+                let lbl = Label::new(Some(term));
+                lbl.add_css_class("miao-chip-label");
+                let rm = Button::with_label("×");
+                rm.add_css_class("miao-chip-remove");
+                rm.set_tooltip_text(Some("删除术语"));
+                let term_owned = term.clone();
+                let cfg_c = Rc::clone(&cfg_ref);
+                let commit_c = Rc::clone(&commit);
+                rm.connect_clicked(move |_| {
+                    let mut next = cfg_c.borrow().clone();
+                    next.glossary.terms.retain(|t| t != &term_owned);
+                    commit_c(next);
+                });
+                chip.append(&lbl);
+                chip.append(&rm);
+                term_flow.insert(&chip, -1);
+                if let Some(fb_child) = chip.parent() {
+                    fb_child.set_halign(Align::Start);
+                    fb_child.set_valign(Align::Center);
+                    fb_child.set_hexpand(false);
+                }
+            }
+
+            // Aliases
+            aliases_count.set_text(&cfg.glossary.aliases.len().to_string());
+            while let Some(child) = alias_list.first_child() {
+                alias_list.remove(&child);
+            }
+            let has_aliases = !cfg.glossary.aliases.is_empty();
+            alias_list.set_visible(has_aliases);
+            aliases_empty.set_visible(!has_aliases);
+
+            for (idx, (from, to)) in cfg.glossary.aliases.iter().enumerate() {
+                if idx > 0 {
+                    alias_list.append(&row_divider());
+                }
+                let row = GtkBox::new(Orientation::Horizontal, 10);
+                row.add_css_class("miao-alias-item");
+
+                let from_lbl = Label::new(Some(from));
+                from_lbl.add_css_class("miao-alias-from");
+                from_lbl.set_halign(Align::Start);
+                from_lbl.set_valign(Align::Center);
+
+                let arrow_lbl = Label::new(Some("→"));
+                arrow_lbl.add_css_class("miao-alias-arrow");
+                arrow_lbl.set_valign(Align::Center);
+
+                let to_lbl = Label::new(Some(to));
+                to_lbl.add_css_class("miao-alias-to");
+                to_lbl.set_hexpand(true);
+                to_lbl.set_halign(Align::Start);
+                to_lbl.set_valign(Align::Center);
+
+                let rm = Button::with_label("×");
+                rm.add_css_class("miao-chip-remove");
+                rm.set_tooltip_text(Some("删除纠错"));
+                rm.set_valign(Align::Center);
+                let from_owned = from.clone();
+                let cfg_c = Rc::clone(&cfg_ref);
+                let commit_c = Rc::clone(&commit);
+                rm.connect_clicked(move |_| {
+                    let mut next = cfg_c.borrow().clone();
+                    next.glossary.aliases.remove(&from_owned);
+                    commit_c(next);
+                });
+
+                row.append(&from_lbl);
+                row.append(&arrow_lbl);
+                row.append(&to_lbl);
+                row.append(&rm);
+                alias_list.append(&row);
+            }
+        })
+    };
+
+    (page, refresh)
+}
+
 fn build_models_page(
     current_cfg: Rc<RefCell<Config>>,
     syncing: Rc<Cell<bool>>,
     commit_config: Rc<dyn Fn(Config)>,
     error_label: Label,
 ) -> (GtkBox, ConfigRefresh) {
-    let page = GtkBox::new(Orientation::Vertical, 12);
+    let page = GtkBox::new(Orientation::Vertical, 14);
     page.add_css_class("miao-page");
 
-    let header = Label::new(Some("模型与词表"));
+    let header = Label::new(Some("本地模型"));
     header.add_css_class("miao-page-title");
     header.set_halign(Align::Start);
     page.append(&header);
@@ -1681,6 +2051,7 @@ fn build_models_page(
 
                 let download_btn = Button::with_label("下载");
                 download_btn.add_css_class("miao-btn-accent");
+                download_btn.add_css_class("miao-btn-download");
                 download_btn.set_valign(Align::Center);
 
                 top.append(&info_col);
@@ -1810,73 +2181,6 @@ fn build_models_page(
     );
     page.append(&catalog_card);
 
-    // Middle card: quick alias add
-    let add_card = GtkBox::new(Orientation::Vertical, 8);
-    add_card.add_css_class("miao-card");
-    let add_title = Label::new(Some("速添错词修正"));
-    add_title.add_css_class("miao-card-title");
-    add_title.set_halign(Align::Start);
-    add_card.append(&add_title);
-
-    let add_row = GtkBox::new(Orientation::Horizontal, 8);
-    let from_entry = Entry::new();
-    from_entry.add_css_class("miao-entry");
-    from_entry.set_placeholder_text(Some("听错词，如 昆山"));
-    from_entry.set_hexpand(true);
-    let arrow = Label::new(Some("→"));
-    arrow.add_css_class("miao-muted");
-    let to_entry = Entry::new();
-    to_entry.add_css_class("miao-entry");
-    to_entry.set_placeholder_text(Some("正确词，如 Qwen3"));
-    to_entry.set_hexpand(true);
-    let add_btn = Button::with_label("+ 添加");
-    add_btn.add_css_class("miao-btn-accent");
-    add_row.append(&from_entry);
-    add_row.append(&arrow);
-    add_row.append(&to_entry);
-    add_row.append(&add_btn);
-    add_card.append(&add_row);
-    page.append(&add_card);
-
-    // Bottom card: terms FlowBox + aliases list
-    let dict_card = GtkBox::new(Orientation::Vertical, 10);
-    dict_card.add_css_class("miao-card");
-    dict_card.set_vexpand(true);
-    let dict_title = Label::new(Some("常用术语与纠错"));
-    dict_title.add_css_class("miao-card-title");
-    dict_title.set_halign(Align::Start);
-    dict_card.append(&dict_title);
-
-    let term_flow = FlowBox::new();
-    term_flow.set_selection_mode(SelectionMode::None);
-    term_flow.set_column_spacing(6);
-    term_flow.set_row_spacing(6);
-    term_flow.set_homogeneous(false);
-    let term_scroll = ScrolledWindow::builder()
-        .hscrollbar_policy(PolicyType::Never)
-        .vscrollbar_policy(PolicyType::Automatic)
-        .min_content_height(48)
-        .max_content_height(92)
-        .child(&term_flow)
-        .build();
-    dict_card.append(&term_scroll);
-
-    let term_entry = Entry::new();
-    term_entry.add_css_class("miao-entry");
-    term_entry.set_placeholder_text(Some("+ 新术语（回车添加）"));
-    dict_card.append(&term_entry);
-
-    let alias_list = GtkBox::new(Orientation::Vertical, 5);
-    let alias_scroll = ScrolledWindow::builder()
-        .hscrollbar_policy(PolicyType::Never)
-        .vscrollbar_policy(PolicyType::Automatic)
-        .vexpand(true)
-        .min_content_height(72)
-        .child(&alias_list)
-        .build();
-    dict_card.append(&alias_scroll);
-    page.append(&dict_card);
-
     // Inline read-only diagnostics panel (hidden until clicked)
     let diag_panel = GtkBox::new(Orientation::Vertical, 4);
     diag_panel.add_css_class("miao-diag-panel");
@@ -1918,62 +2222,6 @@ fn build_models_page(
         });
     }
 
-    // Add alias handler
-    let submit_alias: Rc<dyn Fn()> = {
-        let from_entry = from_entry.clone();
-        let to_entry = to_entry.clone();
-        let cfg_ref = Rc::clone(&current_cfg);
-        let commit = Rc::clone(&commit_config);
-        Rc::new(move || {
-            let from = from_entry.text().trim().to_owned();
-            let to = to_entry.text().trim().to_owned();
-            if from.is_empty() || to.is_empty() || from == to {
-                return;
-            }
-            let mut next = cfg_ref.borrow().clone();
-            next.glossary.aliases.insert(from, to.clone());
-            if !next.glossary.terms.iter().any(|t| t == &to) {
-                next.glossary.terms.push(to);
-            }
-            from_entry.set_text("");
-            to_entry.set_text("");
-            commit(next);
-        })
-    };
-    {
-        let f = Rc::clone(&submit_alias);
-        add_btn.connect_clicked(move |_| f());
-    }
-    {
-        let f = Rc::clone(&submit_alias);
-        from_entry.connect_activate(move |_| f());
-    }
-    {
-        let f = Rc::clone(&submit_alias);
-        to_entry.connect_activate(move |_| f());
-    }
-
-    // Add term handler
-    {
-        let entry = term_entry.clone();
-        let cfg_ref = Rc::clone(&current_cfg);
-        let commit = Rc::clone(&commit_config);
-        entry.connect_activate(move |e| {
-            let term = e.text().trim().to_owned();
-            if term.is_empty() {
-                return;
-            }
-            let mut next = cfg_ref.borrow().clone();
-            if !next.glossary.terms.iter().any(|t| t == &term) {
-                next.glossary.terms.push(term);
-                e.set_text("");
-                commit(next);
-            } else {
-                e.set_text("");
-            }
-        });
-    }
-
     // Inline read-only diagnostics button (no mic, no network)
     {
         let cfg_ref = Rc::clone(&current_cfg);
@@ -2004,118 +2252,62 @@ fn build_models_page(
         });
     }
 
-    let refresh: Rc<dyn Fn(&Config)> = {
-        let cfg_ref = Rc::clone(&current_cfg);
-        let commit = Rc::clone(&commit_config);
-        Rc::new(move |cfg| {
-            // ASR status
-            match cfg.model_dir.as_deref() {
-                Some(dir) => {
-                    let valid = inspect_qwen3_asr_model_dir(dir).valid;
-                    let name = dir
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("local-model");
-                    asr_info.set_text(&format!("{name} · {} 线程", cfg.asr_num_threads));
-                    set_dot_state(&asr_dot, valid);
-                }
-                None => {
-                    asr_info.set_text("未配置");
-                    set_dot_state(&asr_dot, false);
-                }
+    let refresh: ConfigRefresh = Rc::new(move |cfg| {
+        // ASR status
+        match cfg.model_dir.as_deref() {
+            Some(dir) => {
+                let valid = inspect_qwen3_asr_model_dir(dir).valid;
+                let name = dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("local-model");
+                asr_info.set_text(&format!("{name} · {} 线程", cfg.asr_num_threads));
+                set_dot_state(&asr_dot, valid);
             }
-
-            // Polish status
-            match &cfg.polish {
-                Some(pc) => {
-                    polish_info.set_text(&format!("{} · {}", pc.model, pc.endpoint));
-                    polish_switch.set_sensitive(true);
-                    polish_switch.set_active(pc.enabled);
-                    set_dot_state(&polish_dot, pc.enabled);
-                }
-                None => {
-                    polish_info.set_text("未配置（纯离线规则模式）");
-                    polish_switch.set_sensitive(false);
-                    polish_switch.set_active(false);
-                    set_dot_state(&polish_dot, false);
-                }
+            None => {
+                asr_info.set_text("未配置");
+                set_dot_state(&asr_dot, false);
             }
+        }
 
-            // Built-in model catalog installed status
-            let models_dir = default_models_dir();
-            let custom_asr_ready = cfg
-                .model_dir
+        // Polish status
+        match &cfg.polish {
+            Some(pc) => {
+                polish_info.set_text(&format!("{} · {}", pc.model, pc.endpoint));
+                polish_switch.set_sensitive(true);
+                polish_switch.set_active(pc.enabled);
+                set_dot_state(&polish_dot, pc.enabled);
+            }
+            None => {
+                polish_info.set_text("未配置（纯离线规则模式）");
+                polish_switch.set_sensitive(false);
+                polish_switch.set_active(false);
+                set_dot_state(&polish_dot, false);
+            }
+        }
+
+        // Built-in model catalog installed status
+        let models_dir = default_models_dir();
+        let custom_asr_ready = cfg
+            .model_dir
+            .as_deref()
+            .is_some_and(|d| inspect_qwen3_asr_model_dir(d).valid);
+        for row in catalog_rows.iter() {
+            if row.downloading.get() {
+                continue;
+            }
+            let installed = models_dir
                 .as_deref()
-                .is_some_and(|d| inspect_qwen3_asr_model_dir(d).valid);
-            for row in catalog_rows.iter() {
-                if row.downloading.get() {
-                    continue;
-                }
-                let installed = models_dir
-                    .as_deref()
-                    .is_some_and(|d| is_model_installed(d, row.spec))
-                    || (row.spec.kind == ModelKind::AsrArchive && custom_asr_ready);
-                row.installed_badge.set_visible(installed);
-                row.download_btn.set_visible(!installed);
-                if installed {
-                    row.progress_bar.set_visible(false);
-                    row.status_label.set_visible(false);
-                }
+                .is_some_and(|d| is_model_installed(d, row.spec))
+                || (row.spec.kind == ModelKind::AsrArchive && custom_asr_ready);
+            row.installed_badge.set_visible(installed);
+            row.download_btn.set_visible(!installed);
+            if installed {
+                row.progress_bar.set_visible(false);
+                row.status_label.set_visible(false);
             }
-
-            // Terms chips
-            while let Some(child) = term_flow.first_child() {
-                term_flow.remove(&child);
-            }
-            for term in &cfg.glossary.terms {
-                let chip = GtkBox::new(Orientation::Horizontal, 2);
-                chip.add_css_class("miao-chip");
-                let lbl = Label::new(Some(term));
-                lbl.add_css_class("miao-chip-label");
-                let rm = Button::with_label("×");
-                rm.add_css_class("miao-chip-remove");
-                rm.set_tooltip_text(Some("删除术语"));
-                let term_owned = term.clone();
-                let cfg_c = Rc::clone(&cfg_ref);
-                let commit_c = Rc::clone(&commit);
-                rm.connect_clicked(move |_| {
-                    let mut next = cfg_c.borrow().clone();
-                    next.glossary.terms.retain(|t| t != &term_owned);
-                    commit_c(next);
-                });
-                chip.append(&lbl);
-                chip.append(&rm);
-                term_flow.insert(&chip, -1);
-            }
-
-            // Alias rows
-            while let Some(child) = alias_list.first_child() {
-                alias_list.remove(&child);
-            }
-            for (from, to) in &cfg.glossary.aliases {
-                let row = GtkBox::new(Orientation::Horizontal, 8);
-                row.add_css_class("miao-alias-row");
-                let txt = Label::new(Some(&format!("{from} → {to}")));
-                txt.add_css_class("miao-muted");
-                txt.set_hexpand(true);
-                txt.set_halign(Align::Start);
-                let rm = Button::with_label("×");
-                rm.add_css_class("miao-chip-remove");
-                rm.set_tooltip_text(Some("删除纠错"));
-                let from_owned = from.clone();
-                let cfg_c = Rc::clone(&cfg_ref);
-                let commit_c = Rc::clone(&commit);
-                rm.connect_clicked(move |_| {
-                    let mut next = cfg_c.borrow().clone();
-                    next.glossary.aliases.remove(&from_owned);
-                    commit_c(next);
-                });
-                row.append(&txt);
-                row.append(&rm);
-                alias_list.append(&row);
-            }
-        })
-    };
+        }
+    });
 
     (page, refresh)
 }
