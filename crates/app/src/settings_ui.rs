@@ -4,20 +4,28 @@
 //! same UI can run live against `miaotyped` or read-only via `--demo-ui settings`.
 
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use crate::autostart::{is_autostart_available, is_autostart_enabled, set_autostart_enabled};
 use gtk4::gdk::Texture;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry, FlowBox,
-    Image, Label, Orientation, PolicyType, Scale, ScrolledWindow, SelectionMode, Stack,
-    StackTransitionType, Switch,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, CssProvider, Entry,
+    FlowBox, Image, Label, Orientation, PolicyType, ProgressBar, Scale, ScrolledWindow,
+    SelectionMode, Stack, StackTransitionType, Switch,
 };
 use miaotype_asr::{inspect_qwen3_asr_model_dir, probe_sherpa_runtime};
 use miaotype_audio::probe_audio_capability;
-use miaotype_core::{Conciseness, Config, Tone, UsageStats, style_preview_sample};
+use miaotype_core::{
+    Conciseness, Config, DownloadProgress, ModelKind, Tone, UsageStats, builtin_model_catalog,
+    default_models_dir, download_model, format_bytes_human, is_model_installed,
+    style_preview_sample,
+};
 use miaotype_delivery::{DeliveryBackend, WaylandDeliveryBackend};
 
 const SYMBOLIC_ICON_SVG: &str = include_str!("../../../assets/icons/miaotype-symbolic.svg");
@@ -358,6 +366,26 @@ window.miao-settings-window {
     color: #FCA5A5;
     font-size: 12px;
 }
+
+.miao-model-row {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 9px;
+    padding: 9px 11px;
+}
+
+.miao-model-progress trough {
+    background-color: rgba(255, 255, 255, 0.08);
+    border-radius: 999px;
+    min-height: 5px;
+}
+
+.miao-model-progress progress {
+    background-image: linear-gradient(90deg, #7B68FF, #A78BFA);
+    border-radius: 999px;
+    min-height: 5px;
+}
 "#;
 
 /// Backend callbacks backing the settings window (live daemon or read-only demo).
@@ -545,7 +573,14 @@ impl SettingsWindow {
             Rc::clone(&commit_config),
             error_label.clone(),
         );
-        stack.add_named(&models_page, Some("models"));
+        let models_scroll = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .hexpand(true)
+            .vexpand(true)
+            .child(&models_page)
+            .build();
+        stack.add_named(&models_scroll, Some("models"));
 
         let refresh: Rc<dyn Fn()> = {
             let current_cfg = Rc::clone(&current_cfg);
@@ -1300,6 +1335,197 @@ fn build_models_page(
     engine_card.append(&polish_row);
     page.append(&engine_card);
 
+    // Built-in model catalog (on-demand resumable downloader)
+    let catalog_card = GtkBox::new(Orientation::Vertical, 10);
+    catalog_card.add_css_class("miao-card");
+    let catalog_head = GtkBox::new(Orientation::Horizontal, 8);
+    let catalog_title = Label::new(Some("内置模型库（按需下载）"));
+    catalog_title.add_css_class("miao-card-title");
+    catalog_title.set_hexpand(true);
+    catalog_title.set_halign(Align::Start);
+    let mirror_check = CheckButton::with_label("优先镜像");
+    mirror_check.add_css_class("miao-muted");
+    mirror_check.set_valign(Align::Center);
+    catalog_head.append(&catalog_title);
+    catalog_head.append(&mirror_check);
+    catalog_card.append(&catalog_head);
+
+    enum ModelDownloadMsg {
+        Progress(DownloadProgress),
+        Done(Result<PathBuf, String>),
+    }
+
+    struct CatalogRowWidgets {
+        spec: &'static miaotype_core::ModelSpec,
+        installed_badge: Label,
+        download_btn: Button,
+        progress_bar: ProgressBar,
+        status_label: Label,
+        downloading: Rc<Cell<bool>>,
+    }
+
+    let catalog_rows: Rc<Vec<CatalogRowWidgets>> = Rc::new(
+        builtin_model_catalog()
+            .iter()
+            .map(|spec| {
+                let row_box = GtkBox::new(Orientation::Vertical, 6);
+                row_box.add_css_class("miao-model-row");
+
+                let top = GtkBox::new(Orientation::Horizontal, 10);
+                let info_col = GtkBox::new(Orientation::Vertical, 2);
+                info_col.set_hexpand(true);
+                let title_line = GtkBox::new(Orientation::Horizontal, 6);
+                let name_lbl = Label::new(Some(spec.display_name));
+                name_lbl.add_css_class("miao-card-title");
+                name_lbl.set_halign(Align::Start);
+                let size_badge = Label::new(Some(&format_bytes_human(spec.size_bytes)));
+                size_badge.add_css_class("miao-badge-muted");
+                size_badge.set_valign(Align::Center);
+                title_line.append(&name_lbl);
+                title_line.append(&size_badge);
+                let desc_lbl = Label::new(Some(spec.description));
+                desc_lbl.add_css_class("miao-subtle");
+                desc_lbl.set_halign(Align::Start);
+                desc_lbl.set_wrap(true);
+                info_col.append(&title_line);
+                info_col.append(&desc_lbl);
+
+                let installed_badge = Label::new(Some("✓ 已安装"));
+                installed_badge.add_css_class("miao-badge-green");
+                installed_badge.set_valign(Align::Center);
+                installed_badge.set_visible(false);
+
+                let download_btn = Button::with_label("下载");
+                download_btn.add_css_class("miao-btn-accent");
+                download_btn.set_valign(Align::Center);
+
+                top.append(&info_col);
+                top.append(&installed_badge);
+                top.append(&download_btn);
+                row_box.append(&top);
+
+                let progress_bar = ProgressBar::new();
+                progress_bar.add_css_class("miao-model-progress");
+                progress_bar.set_visible(false);
+                row_box.append(&progress_bar);
+
+                let status_label = Label::new(None);
+                status_label.add_css_class("miao-subtle");
+                status_label.set_halign(Align::Start);
+                status_label.set_wrap(true);
+                status_label.set_visible(false);
+                row_box.append(&status_label);
+
+                let downloading = Rc::new(Cell::new(false));
+                {
+                    let dl_flag = Rc::clone(&downloading);
+                    let btn = download_btn.clone();
+                    let badge = installed_badge.clone();
+                    let bar = progress_bar.clone();
+                    let status = status_label.clone();
+                    let mirror = mirror_check.clone();
+                    let cfg_ref = Rc::clone(&current_cfg);
+                    let commit = Rc::clone(&commit_config);
+                    btn.clone().connect_clicked(move |clicked_btn| {
+                        if dl_flag.get() {
+                            return;
+                        }
+                        let Some(models_dir) = default_models_dir() else {
+                            status.set_text("无法解析默认模型目录（HOME/XDG_DATA_HOME 未设置）");
+                            status.add_css_class("miao-error-text");
+                            status.set_visible(true);
+                            return;
+                        };
+                        dl_flag.set(true);
+                        clicked_btn.set_sensitive(false);
+                        bar.set_fraction(0.0);
+                        bar.set_visible(true);
+                        status.remove_css_class("miao-error-text");
+                        status.set_text("准备下载…");
+                        status.set_visible(true);
+
+                        let (tx, rx) = mpsc::channel::<ModelDownloadMsg>();
+                        let mirror_first = mirror.is_active();
+                        thread::spawn(move || {
+                            let tx_prog = tx.clone();
+                            let res = download_model(spec, &models_dir, mirror_first, move |p| {
+                                let _ = tx_prog.send(ModelDownloadMsg::Progress(p));
+                            });
+                            let _ = tx.send(ModelDownloadMsg::Done(res));
+                        });
+
+                        let dl_flag_poll = Rc::clone(&dl_flag);
+                        let btn_poll = btn.clone();
+                        let badge_poll = badge.clone();
+                        let bar_poll = bar.clone();
+                        let status_poll = status.clone();
+                        let cfg_poll = Rc::clone(&cfg_ref);
+                        let commit_poll = Rc::clone(&commit);
+                        glib::timeout_add_local(Duration::from_millis(100), move || {
+                            while let Ok(msg) = rx.try_recv() {
+                                match msg {
+                                    ModelDownloadMsg::Progress(p) => {
+                                        let frac = if p.total_bytes > 0 {
+                                            (p.downloaded_bytes as f64 / p.total_bytes as f64)
+                                                .clamp(0.0, 1.0)
+                                        } else {
+                                            0.0
+                                        };
+                                        bar_poll.set_fraction(frac);
+                                        status_poll.set_text(&format!(
+                                            "{} · {:.0}% ({}/{})",
+                                            p.stage,
+                                            frac * 100.0,
+                                            format_bytes_human(p.downloaded_bytes),
+                                            format_bytes_human(p.total_bytes)
+                                        ));
+                                    }
+                                    ModelDownloadMsg::Done(Ok(path)) => {
+                                        dl_flag_poll.set(false);
+                                        bar_poll.set_visible(false);
+                                        status_poll.set_visible(false);
+                                        btn_poll.set_visible(false);
+                                        btn_poll.set_sensitive(true);
+                                        badge_poll.set_visible(true);
+                                        if spec.kind == ModelKind::AsrArchive
+                                            && cfg_poll.borrow().model_dir.is_none()
+                                        {
+                                            let mut next = cfg_poll.borrow().clone();
+                                            next.model_dir = Some(path);
+                                            commit_poll(next);
+                                        }
+                                        return glib::ControlFlow::Break;
+                                    }
+                                    ModelDownloadMsg::Done(Err(err)) => {
+                                        dl_flag_poll.set(false);
+                                        bar_poll.set_visible(false);
+                                        btn_poll.set_sensitive(true);
+                                        status_poll.add_css_class("miao-error-text");
+                                        status_poll.set_text(&format!("下载失败：{err}"));
+                                        status_poll.set_visible(true);
+                                        return glib::ControlFlow::Break;
+                                    }
+                                }
+                            }
+                            glib::ControlFlow::Continue
+                        });
+                    });
+                }
+
+                catalog_card.append(&row_box);
+                CatalogRowWidgets {
+                    spec,
+                    installed_badge,
+                    download_btn,
+                    progress_bar,
+                    status_label,
+                    downloading,
+                }
+            })
+            .collect(),
+    );
+    page.append(&catalog_card);
+
     // Middle card: quick alias add
     let add_card = GtkBox::new(Orientation::Vertical, 8);
     add_card.add_css_class("miao-card");
@@ -1528,6 +1754,28 @@ fn build_models_page(
                     polish_switch.set_sensitive(false);
                     polish_switch.set_active(false);
                     set_dot_state(&polish_dot, false);
+                }
+            }
+
+            // Built-in model catalog installed status
+            let models_dir = default_models_dir();
+            let custom_asr_ready = cfg
+                .model_dir
+                .as_deref()
+                .is_some_and(|d| inspect_qwen3_asr_model_dir(d).valid);
+            for row in catalog_rows.iter() {
+                if row.downloading.get() {
+                    continue;
+                }
+                let installed = models_dir
+                    .as_deref()
+                    .is_some_and(|d| is_model_installed(d, row.spec))
+                    || (row.spec.kind == ModelKind::AsrArchive && custom_asr_ready);
+                row.installed_badge.set_visible(installed);
+                row.download_btn.set_visible(!installed);
+                if installed {
+                    row.progress_bar.set_visible(false);
+                    row.status_label.set_visible(false);
                 }
             }
 

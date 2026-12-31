@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod glossary;
+pub mod models;
 pub mod pipeline;
 pub mod polish;
 pub mod risk;
@@ -14,6 +15,10 @@ pub use config::{
     StyleConfig, Tone, save_config_to_toml_file, upsert_glossary_in_toml_file,
 };
 pub use glossary::{Layer1Output, apply_layer1, extract_learned_alias};
+pub use models::{
+    DownloadProgress, ModelKind, ModelSpec, builtin_model_catalog, default_models_dir,
+    download_model, find_model_spec, format_bytes_human, is_model_installed, model_local_path,
+};
 pub use pipeline::{PipelineResult, run_pipeline, run_pipeline_with_style};
 pub use polish::{
     FakePolishProvider, OpenAiCompatibleProvider, PolishDegradeReason, PolishOutcome,

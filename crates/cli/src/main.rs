@@ -9,7 +9,10 @@ use std::process::ExitCode;
 
 use miaotype_asr::{inspect_qwen3_asr_model_dir, probe_sherpa_runtime};
 use miaotype_audio::{AudioProbeStatus, probe_audio_capability};
-use miaotype_core::{Config, upsert_glossary_in_toml_file};
+use miaotype_core::{
+    Config, builtin_model_catalog, default_models_dir, download_model, find_model_spec,
+    format_bytes_human, is_model_installed, upsert_glossary_in_toml_file,
+};
 use miaotype_delivery::{DeliveryBackend, WaylandDeliveryBackend};
 use miaotype_ipc::{
     EXIT_DAEMON_OFFLINE, EXIT_ERROR, EXIT_OK, EXIT_USAGE, IpcError, IpcRequest, IpcResponse,
@@ -414,8 +417,143 @@ fn exit_code_from_i32(code: i32) -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: miaotype <start|stop|toggle|command [--socket <path>]|cancel|status [--json]|show|paste|discard|settings [--socket <path>]|doctor [--config <path>] [--json]|glossary <add <term>|alias <from> <to>|list> [--config <path>] [--socket <path>]>"
+        "usage: miaotype <start|stop|toggle|command [--socket <path>]|cancel|status [--json]|show|paste|discard|settings [--socket <path>]|doctor [--config <path>] [--json]|glossary <add <term>|alias <from> <to>|list> [--config <path>] [--socket <path>]|models <list|download <id> [--mirror]> [--models-dir <dir>]>"
     );
+}
+
+enum ModelsSubcmd {
+    List {
+        models_dir: Option<PathBuf>,
+    },
+    Download {
+        id: String,
+        mirror_first: bool,
+        models_dir: Option<PathBuf>,
+    },
+}
+
+fn parse_models_args(args: &[String]) -> Result<ModelsSubcmd, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err("models requires a subcommand: list | download".to_owned());
+    };
+    let rest = &args[1..];
+    let mut positionals = Vec::new();
+    let mut mirror_first = false;
+    let mut models_dir: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--mirror" => {
+                mirror_first = true;
+                i += 1;
+            }
+            "--models-dir" => {
+                let next = rest.get(i + 1).ok_or("--models-dir requires a path")?;
+                if next.trim().is_empty() {
+                    return Err("--models-dir requires a non-empty path".to_owned());
+                }
+                models_dir = Some(PathBuf::from(next));
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown models flag: {other}"));
+            }
+            val => {
+                positionals.push(val.to_owned());
+                i += 1;
+            }
+        }
+    }
+
+    match sub {
+        "list" => {
+            if !positionals.is_empty() || mirror_first {
+                return Err("usage: miaotype models list [--models-dir <dir>]".to_owned());
+            }
+            Ok(ModelsSubcmd::List { models_dir })
+        }
+        "download" => {
+            if positionals.len() != 1 || positionals[0].trim().is_empty() {
+                return Err(
+                    "usage: miaotype models download <id> [--mirror] [--models-dir <dir>]"
+                        .to_owned(),
+                );
+            }
+            Ok(ModelsSubcmd::Download {
+                id: positionals.remove(0),
+                mirror_first,
+                models_dir,
+            })
+        }
+        other => Err(format!("unknown models subcommand: {other}")),
+    }
+}
+
+fn run_models(subcmd: ModelsSubcmd) -> ExitCode {
+    match subcmd {
+        ModelsSubcmd::List { models_dir } => {
+            let dir = models_dir.or_else(default_models_dir);
+            println!(
+                "{:<30} {:<4} {:<10} {:<10} NAME",
+                "ID", "TYPE", "SIZE", "STATUS"
+            );
+            println!("{}", "-".repeat(86));
+            for spec in builtin_model_catalog() {
+                let installed = dir.as_deref().is_some_and(|d| is_model_installed(d, spec));
+                let status = if installed { "INSTALLED" } else { "MISSING" };
+                println!(
+                    "{:<30} {:<4} {:<10} {:<10} {}",
+                    spec.id,
+                    spec.kind.label(),
+                    format_bytes_human(spec.size_bytes),
+                    status,
+                    spec.display_name
+                );
+            }
+            exit_code_from_i32(EXIT_OK)
+        }
+        ModelsSubcmd::Download {
+            id,
+            mirror_first,
+            models_dir,
+        } => {
+            let Some(spec) = find_model_spec(&id) else {
+                eprintln!("unknown model id: {id}");
+                eprintln!("run `miaotype models list` to view available models");
+                return exit_code_from_i32(EXIT_USAGE);
+            };
+            let Some(dir) = models_dir.or_else(default_models_dir) else {
+                eprintln!("could not resolve models directory; pass --models-dir <dir>");
+                return exit_code_from_i32(EXIT_ERROR);
+            };
+            match download_model(spec, &dir, mirror_first, |progress| {
+                let pct = progress
+                    .downloaded_bytes
+                    .saturating_mul(100)
+                    .checked_div(progress.total_bytes)
+                    .unwrap_or(0)
+                    .min(100);
+                eprint!(
+                    "\r[{}] {}% ({}/{})   ",
+                    progress.stage,
+                    pct,
+                    format_bytes_human(progress.downloaded_bytes),
+                    format_bytes_human(progress.total_bytes)
+                );
+            }) {
+                Ok(path) => {
+                    eprintln!();
+                    println!("{}", path.display());
+                    exit_code_from_i32(EXIT_OK)
+                }
+                Err(err) => {
+                    eprintln!();
+                    eprintln!("download failed: {err}");
+                    exit_code_from_i32(EXIT_ERROR)
+                }
+            }
+        }
+    }
 }
 
 fn parse_socket_flag(args: &[String], usage: &str) -> Result<Option<PathBuf>, String> {
@@ -712,6 +850,14 @@ fn main() -> ExitCode {
         },
         "glossary" => match parse_glossary_args(rest) {
             Ok(subcmd) => run_glossary(subcmd),
+            Err(msg) => {
+                eprintln!("{msg}");
+                print_usage();
+                exit_code_from_i32(EXIT_USAGE)
+            }
+        },
+        "models" => match parse_models_args(rest) {
+            Ok(subcmd) => run_models(subcmd),
             Err(msg) => {
                 eprintln!("{msg}");
                 print_usage();

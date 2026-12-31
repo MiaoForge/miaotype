@@ -229,6 +229,34 @@ fn cli_glossary_add_alias_list_updates_config_and_handles_offline_daemon() {
 }
 
 #[test]
+fn cli_models_list_prints_builtin_catalog_and_status() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "miaotype-cli-models-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Qwen3-1.7B-Q4_K_M.gguf"), b"stub").unwrap();
+
+    let out = Command::new(bin_path())
+        .args(["models", "list", "--models-dir", dir.to_str().unwrap()])
+        .output()
+        .expect("run models list");
+    assert_eq!(out.status.code(), Some(EXIT_OK));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("qwen3-asr-0.6b-int8"));
+    assert!(stdout.contains("qwen3-4b-instruct-2507-q4_k_m"));
+    assert!(stdout.contains("qwen3-1.7b-q4_k_m"));
+    assert!(stdout.contains("INSTALLED"));
+    assert!(stdout.contains("MISSING"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn cli_settings_supports_socket_override_and_reports_offline() {
     let missing_sock = unique_sock_path("settings-offline");
     let out = Command::new(bin_path())
