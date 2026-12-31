@@ -80,7 +80,8 @@ fn parse_args() -> Result<CliArgs, String> {
     Ok(args)
 }
 
-fn load_config(path_override: Option<PathBuf>) -> Result<Config, String> {
+fn load_config(path_override: Option<PathBuf>) -> Result<(Config, Option<PathBuf>), String> {
+    let explicit = path_override.is_some();
     let path = path_override.or_else(|| {
         env::var_os("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
@@ -95,15 +96,19 @@ fn load_config(path_override: Option<PathBuf>) -> Result<Config, String> {
             })
     });
     match path {
-        Some(p) if p.is_file() => Config::from_toml_file(&p).map_err(|e| e.to_string()),
-        Some(_) if env::args().any(|a| a == "--config") => {
-            Err("specified --config file does not exist".to_owned())
-        }
-        _ => Ok(Config::default()),
+        Some(p) if p.is_file() => Config::from_toml_file(&p)
+            .map(|cfg| (cfg, Some(p)))
+            .map_err(|e| e.to_string()),
+        Some(_) if explicit => Err("specified --config file does not exist".to_owned()),
+        other => Ok((Config::default(), other)),
     }
 }
 
-fn build_runtime(config: Config, ui_sink: Arc<dyn UiSink>) -> DaemonRuntime {
+fn build_runtime(
+    config: Config,
+    config_path: Option<PathBuf>,
+    ui_sink: Arc<dyn UiSink>,
+) -> DaemonRuntime {
     let asr: Arc<dyn AsrEngine> = match config.model_dir.clone() {
         None => Arc::new(UnwiredAsrEngine {
             reason: "ASR model_dir is not configured".to_owned(),
@@ -137,6 +142,7 @@ fn build_runtime(config: Config, ui_sink: Arc<dyn UiSink>) -> DaemonRuntime {
 
     DaemonRuntime::new(RuntimeDeps {
         config,
+        config_path,
         audio: Arc::new(SystemAudioCapture::new()),
         asr,
         polish,
@@ -169,7 +175,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let config = match load_config(args.config) {
+    let (config, config_path) = match load_config(args.config) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("config error: {err}");
@@ -182,7 +188,7 @@ fn main() -> ExitCode {
     let _ = flag::register(SIGTERM, Arc::clone(&stop_flag));
 
     if args.headless {
-        let runtime = build_runtime(config, Arc::new(NoopUiSink));
+        let runtime = build_runtime(config, config_path, Arc::new(NoopUiSink));
         let tick_rt = runtime.clone();
         let tick_stop = Arc::clone(&stop_flag);
         let ticker = thread::spawn(move || {
@@ -205,7 +211,7 @@ fn main() -> ExitCode {
     }
 
     let (sink, rx) = ChannelUiSink::pair();
-    let runtime = build_runtime(config, Arc::new(sink));
+    let runtime = build_runtime(config, config_path, Arc::new(sink));
 
     let ipc_rt = runtime.clone();
     let ipc_stop = Arc::clone(&stop_flag);

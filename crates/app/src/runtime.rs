@@ -6,7 +6,7 @@
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -18,7 +18,8 @@ use miaotype_audio::{
 };
 use miaotype_core::{
     Action, BlockedReason, Config, Event, Notice, PolishProvider, SessionError, SessionId,
-    SessionPhase, SessionStateMachine, StateMachineConfig, run_pipeline,
+    SessionPhase, SessionStateMachine, StateMachineConfig, extract_learned_alias, run_pipeline,
+    upsert_glossary_in_toml_file,
 };
 use miaotype_delivery::{DeliveryBackend, WindowRef};
 use miaotype_ipc::{IpcRequest, IpcResponse};
@@ -51,6 +52,7 @@ pub enum UiSnapshot {
         showing_original: bool,
         risk_summaries: Vec<String>,
         pending_hint: Option<String>,
+        suggested_alias: Option<(String, String)>,
         remaining_ttl_secs: u64,
         editing: bool,
         delivery_attempts: u8,
@@ -88,6 +90,7 @@ impl fmt::Debug for UiSnapshot {
                 showing_original,
                 risk_summaries,
                 pending_hint,
+                suggested_alias,
                 remaining_ttl_secs,
                 editing,
                 delivery_attempts,
@@ -98,6 +101,7 @@ impl fmt::Debug for UiSnapshot {
                 .field("showing_original", showing_original)
                 .field("risk_count", &risk_summaries.len())
                 .field("has_pending_hint", &pending_hint.is_some())
+                .field("has_suggested_alias", &suggested_alias.is_some())
                 .field("remaining_ttl_secs", remaining_ttl_secs)
                 .field("editing", editing)
                 .field("delivery_attempts", delivery_attempts)
@@ -140,6 +144,10 @@ pub enum UiCommand {
     UpdateText(String),
     CopySelection,
     CopyFull,
+    LearnAlias {
+        from: String,
+        to: String,
+    },
     SensitiveOrLock,
 }
 
@@ -154,6 +162,7 @@ pub fn default_monotonic_clock() -> ClockFn {
 /// Dependencies bundled to construct a [`DaemonRuntime`].
 pub struct RuntimeDeps {
     pub config: Config,
+    pub config_path: Option<PathBuf>,
     pub audio: Arc<dyn AudioCapture>,
     pub asr: Arc<dyn AsrEngine>,
     pub polish: Option<Arc<dyn PolishProvider>>,
@@ -164,10 +173,12 @@ pub struct RuntimeDeps {
 
 struct RuntimeInner {
     config: Config,
+    config_path: Option<PathBuf>,
     state_machine: SessionStateMachine,
     active_capture: Option<(SessionId, CaptureHandle)>,
     start_window: Option<WindowRef>,
     expanded: bool,
+    draft_initial_candidate: Option<String>,
     transient_notice: Option<(String, u64)>,
     /// Auto-hide deadline for the green `CapsuleDispatched` pill (shorter than 60s `recent_draft` TTL).
     dispatched_capsule_until_ms: Option<u64>,
@@ -195,10 +206,12 @@ impl DaemonRuntime {
         Self {
             inner: Arc::new(Mutex::new(RuntimeInner {
                 config: deps.config,
+                config_path: deps.config_path,
                 state_machine: SessionStateMachine::new(sm_cfg),
                 active_capture: None,
                 start_window: None,
                 expanded: false,
+                draft_initial_candidate: None,
                 transient_notice: None,
                 dispatched_capsule_until_ms: None,
             })),
@@ -254,6 +267,7 @@ impl DaemonRuntime {
             IpcRequest::Show => self.trigger_show(),
             IpcRequest::Paste => self.trigger_paste(),
             IpcRequest::Discard => self.trigger_discard(),
+            IpcRequest::ReloadGlossary => self.trigger_reload_glossary(),
         }
     }
 
@@ -361,6 +375,7 @@ impl DaemonRuntime {
                 self.ui_sink.send(snap);
             }
             UiCommand::CopyFull => self.trigger_copy_full(),
+            UiCommand::LearnAlias { from, to } => self.trigger_learn_alias(&from, &to),
             UiCommand::SensitiveOrLock => self.trigger_sensitive_or_lock(),
         }
     }
@@ -388,6 +403,7 @@ impl DaemonRuntime {
                     Action::ClearMemory => {
                         inner.expanded = false;
                         inner.start_window = None;
+                        inner.draft_initial_candidate = None;
                         inner.dispatched_capsule_until_ms = None;
                     }
                     _ => {}
@@ -430,6 +446,7 @@ impl DaemonRuntime {
             });
             inner.expanded = false;
             inner.start_window = None;
+            inner.draft_initial_candidate = None;
             inner.transient_notice = None;
             inner.dispatched_capsule_until_ms = None;
             inner.active_capture.take().map(|(_, h)| h)
@@ -544,6 +561,7 @@ impl DaemonRuntime {
                 {
                     inner.start_window = win_ref;
                     inner.expanded = false;
+                    inner.draft_initial_candidate = None;
                     inner.transient_notice = None;
                     self.live_rms_bits
                         .store(0.0f32.to_bits(), Ordering::Release);
@@ -706,6 +724,7 @@ impl DaemonRuntime {
             let handle = inner.active_capture.take().map(|(_, h)| h);
             inner.expanded = false;
             inner.start_window = None;
+            inner.draft_initial_candidate = None;
             apply_notice_actions(&mut inner, &actions, now);
             (handle, build_ui_snapshot(&inner, now, 0.0))
         };
@@ -725,6 +744,7 @@ impl DaemonRuntime {
             let handle = inner.active_capture.take().map(|(_, h)| h);
             inner.expanded = false;
             inner.start_window = None;
+            inner.draft_initial_candidate = None;
             inner.transient_notice = None;
             inner.dispatched_capsule_until_ms = None;
             apply_notice_actions(&mut inner, &actions, now);
@@ -741,7 +761,10 @@ impl DaemonRuntime {
         let (resp, snap) = {
             let mut inner = self.inner.lock().unwrap();
             let _ = inner.state_machine.handle(Event::Tick { now_ms: now });
-            if inner.state_machine.pending_draft().is_some() {
+            if let Some(draft) = inner.state_machine.pending_draft() {
+                if inner.draft_initial_candidate.is_none() {
+                    inner.draft_initial_candidate = Some(draft.candidate_text.clone());
+                }
                 inner.expanded = true;
                 inner.transient_notice = None;
                 let snap = build_ui_snapshot(&inner, now, 0.0);
@@ -751,7 +774,8 @@ impl DaemonRuntime {
                 let actions = inner
                     .state_machine
                     .handle(Event::OpenRecentDraft { now_ms: now });
-                if inner.state_machine.pending_draft().is_some() {
+                if let Some(draft) = inner.state_machine.pending_draft() {
+                    inner.draft_initial_candidate = Some(draft.candidate_text.clone());
                     inner.expanded = true;
                     inner.transient_notice = None;
                     let snap = build_ui_snapshot(&inner, now, 0.0);
@@ -804,6 +828,7 @@ impl DaemonRuntime {
                     .handle(Event::DraftDiscard { now_ms: now });
                 inner.expanded = false;
                 inner.start_window = None;
+                inner.draft_initial_candidate = None;
                 apply_notice_actions(&mut inner, &actions, now);
                 let status = inner.state_machine.snapshot(now);
                 let snap = build_ui_snapshot(&inner, now, 0.0);
@@ -843,11 +868,89 @@ impl DaemonRuntime {
             if copy_res.is_ok() {
                 inner.expanded = false;
                 inner.start_window = None;
+                inner.draft_initial_candidate = None;
             }
             apply_notice_actions(&mut inner, &actions, now);
             build_ui_snapshot(&inner, now, 0.0)
         };
         self.ui_sink.send(snap);
+    }
+
+    fn trigger_learn_alias(&self, from: &str, to: &str) {
+        let from_clean = from.trim();
+        let to_clean = to.trim();
+        if from_clean.is_empty() || to_clean.is_empty() || from_clean == to_clean {
+            return;
+        }
+        let now = self.now_ms();
+        let config_path = {
+            let mut inner = self.inner.lock().unwrap();
+            inner
+                .config
+                .glossary
+                .aliases
+                .insert(from_clean.to_owned(), to_clean.to_owned());
+            if !inner.config.glossary.terms.iter().any(|t| t == to_clean) {
+                inner.config.glossary.terms.push(to_clean.to_owned());
+            }
+            inner.config_path.clone()
+        };
+
+        let persist_err = if let Some(path) = config_path.as_deref() {
+            upsert_glossary_in_toml_file(path, Some((from_clean, to_clean)), Some(to_clean)).err()
+        } else {
+            None
+        };
+
+        let snap = {
+            let mut inner = self.inner.lock().unwrap();
+            if persist_err.is_some() {
+                inner.transient_notice = Some((
+                    "记词已生效，但写入配置失败".to_owned(),
+                    now.saturating_add(NOTICE_DURATION_MS),
+                ));
+            }
+            build_ui_snapshot(&inner, now, self.current_rms())
+        };
+        self.ui_sink.send(snap);
+    }
+
+    fn trigger_reload_glossary(&self) -> IpcResponse {
+        let config_path = {
+            let inner = self.inner.lock().unwrap();
+            inner.config_path.clone()
+        };
+        let Some(path) = config_path else {
+            return IpcResponse::error("no config file path configured");
+        };
+        let cfg = match Config::from_toml_file(&path) {
+            Ok(c) => c,
+            Err(err) => {
+                return IpcResponse::error(format!("failed to reload glossary: {err}"));
+            }
+        };
+        let now = self.now_ms();
+        let (status, snap) = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.config.glossary = cfg.glossary;
+            let status = inner.state_machine.snapshot(now);
+            let snap = if inner.expanded {
+                Some(build_ui_snapshot(&inner, now, self.current_rms()))
+            } else {
+                None
+            };
+            (status, snap)
+        };
+        if let Some(s) = snap {
+            self.ui_sink.send(s);
+        }
+        IpcResponse {
+            ok: true,
+            exit_code: miaotype_ipc::EXIT_OK,
+            notice: None,
+            message: Some("glossary reloaded".to_owned()),
+            status: Some(status),
+        }
     }
 
     fn trigger_paste(&self) -> IpcResponse {
@@ -932,6 +1035,7 @@ impl DaemonRuntime {
                 }
                 if inner.state_machine.phase() == SessionPhase::Idle {
                     inner.start_window = None;
+                    inner.draft_initial_candidate = None;
                 }
                 apply_notice_actions(&mut inner, &done_actions, done_now);
                 let final_notice = done_actions.iter().find_map(|a| match a {
@@ -1059,10 +1163,11 @@ impl DaemonRuntime {
                     }
                     _ => None,
                 });
-                if inner.state_machine.phase() == SessionPhase::PendingDraft
-                    && inner.config.auto_expand_draft
-                {
-                    inner.expanded = true;
+                if let Some(draft) = inner.state_machine.pending_draft() {
+                    inner.draft_initial_candidate = Some(draft.candidate_text.clone());
+                    if inner.config.auto_expand_draft {
+                        inner.expanded = true;
+                    }
                 }
                 apply_notice_actions(&mut inner, &actions, done_now);
                 (paste_cmd, build_ui_snapshot(&inner, done_now, 0.0))
@@ -1085,6 +1190,7 @@ impl DaemonRuntime {
                     }
                     if inner.state_machine.phase() == SessionPhase::Idle {
                         inner.start_window = None;
+                        inner.draft_initial_candidate = None;
                     }
                     apply_notice_actions(&mut inner, &actions, fin_now);
                     build_ui_snapshot(&inner, fin_now, 0.0)
@@ -1155,12 +1261,24 @@ fn build_ui_snapshot(inner: &RuntimeInner, now_ms: u64, live_rms: f32) -> UiSnap
         } else {
             None
         };
+        let suggested_alias = if !draft.showing_original {
+            inner
+                .draft_initial_candidate
+                .as_deref()
+                .and_then(|initial| extract_learned_alias(initial, &draft.candidate_text))
+                .filter(|(from, to)| {
+                    inner.config.glossary.aliases.get(from).map(String::as_str) != Some(to.as_str())
+                })
+        } else {
+            None
+        };
         return UiSnapshot::ExpandedDraftBar {
             text: draft.active_text().to_owned(),
             original_text: draft.original_text.clone(),
             showing_original: draft.showing_original,
             risk_summaries,
             pending_hint,
+            suggested_alias,
             remaining_ttl_secs: draft.remaining_ttl_ms.div_ceil(1_000),
             editing: draft.editing,
             delivery_attempts: draft.delivery_attempts,

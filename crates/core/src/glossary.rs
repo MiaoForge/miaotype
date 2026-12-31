@@ -798,6 +798,113 @@ fn is_filler_pause_sep(ch: char) -> bool {
     matches!(ch, '，' | '、' | ',' | ' ' | '\t')
 }
 
+fn is_ascii_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')
+}
+
+/// Extract a single-line word/phrase correction between `before` (initial draft)
+/// and `after` (user-edited draft) suitable for one-click glossary learning.
+///
+/// Expands partial ASCII edits to full `[A-Za-z0-9_-]` word boundaries so edits
+/// like `Typelise` -> `Typeless` never yield fragmented substrings like `is` -> `es`.
+pub fn extract_learned_alias(before: &str, after: &str) -> Option<(String, String)> {
+    if before == after {
+        return None;
+    }
+
+    let b_chars: Vec<char> = before.chars().collect();
+    let a_chars: Vec<char> = after.chars().collect();
+
+    let mut prefix = 0usize;
+    while prefix < b_chars.len() && prefix < a_chars.len() && b_chars[prefix] == a_chars[prefix] {
+        prefix += 1;
+    }
+
+    let mut suffix = 0usize;
+    while suffix < b_chars.len() - prefix
+        && suffix < a_chars.len() - prefix
+        && b_chars[b_chars.len() - 1 - suffix] == a_chars[a_chars.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let mut b_start = prefix;
+    let mut b_end = b_chars.len() - suffix;
+    let mut a_start = prefix;
+    let mut a_end = a_chars.len() - suffix;
+
+    // Reject multi-line edits.
+    if b_chars[b_start..b_end]
+        .iter()
+        .any(|&c| matches!(c, '\n' | '\r'))
+        || a_chars[a_start..a_end]
+            .iter()
+            .any(|&c| matches!(c, '\n' | '\r'))
+    {
+        return None;
+    }
+
+    // Expand left/right to full ASCII identifier boundaries when the edit touches ASCII word chars.
+    let touches_left = (b_start < b_end && is_ascii_word_char(b_chars[b_start]))
+        || (a_start < a_end && is_ascii_word_char(a_chars[a_start]));
+    if touches_left {
+        while b_start > 0 && a_start > 0 && is_ascii_word_char(b_chars[b_start - 1]) {
+            b_start -= 1;
+            a_start -= 1;
+        }
+    }
+
+    let touches_right = (b_end > b_start && is_ascii_word_char(b_chars[b_end - 1]))
+        || (a_end > a_start && is_ascii_word_char(a_chars[a_end - 1]));
+    if touches_right {
+        while b_end < b_chars.len() && a_end < a_chars.len() && is_ascii_word_char(b_chars[b_end]) {
+            b_end += 1;
+            a_end += 1;
+        }
+    }
+
+    let from: String = b_chars[b_start..b_end].iter().collect();
+    let to: String = a_chars[a_start..a_end].iter().collect();
+    let from = from.trim().to_owned();
+    let to = to.trim().to_owned();
+
+    if from.is_empty() || to.is_empty() || from == to {
+        return None;
+    }
+    if from.contains(['\n', '\r']) || to.contains(['\n', '\r']) {
+        return None;
+    }
+
+    let from_len = from.chars().count();
+    let to_len = to.chars().count();
+    if !(2..=20).contains(&from_len) || !(1..=32).contains(&to_len) {
+        return None;
+    }
+
+    // Reject sentence punctuation inside `from`.
+    if from.chars().any(|c| {
+        matches!(
+            c,
+            '，' | '。' | '！' | '？' | '；' | '：' | ',' | '.' | '!' | '?' | ';' | ':'
+        )
+    }) {
+        return None;
+    }
+
+    // Reject pure numbers or pure punctuation/whitespace.
+    if from.chars().all(|c| c.is_ascii_digit() || c.is_numeric()) {
+        return None;
+    }
+    if from
+        .chars()
+        .all(|c| c.is_ascii_punctuation() || is_cjk_punct(c) || c.is_whitespace())
+    {
+        return None;
+    }
+
+    Some((from, to))
+}
+
 fn is_list_sep(ch: char) -> bool {
     matches!(ch, '，' | '、' | '：' | ':' | ' ' | '\t')
 }
@@ -1255,6 +1362,71 @@ mod tests {
         assert_eq!(
             apply_layer1("“不要改”和“别碰”", &g).text,
             "“不要改”和“别碰”"
+        );
+    }
+
+    #[test]
+    fn extract_learned_alias_expands_ascii_boundaries_and_filters_unsafe_edits() {
+        // ASCII word boundary expansion (no fragmented substring like `is` -> `es` or `i` -> `e`).
+        assert_eq!(
+            extract_learned_alias("就比如说 Typelise 很好", "就比如说 Typeless 很好"),
+            Some(("Typelise".to_owned(), "Typeless".to_owned()))
+        );
+        assert_eq!(
+            extract_learned_alias("检查 foo-bar 配置", "检查 foo-baz 配置"),
+            Some(("foo-bar".to_owned(), "foo-baz".to_owned()))
+        );
+        // Pure casing correction is allowed.
+        assert_eq!(
+            extract_learned_alias("不要修改 xdc 文件", "不要修改 XDC 文件"),
+            Some(("xdc".to_owned(), "XDC".to_owned()))
+        );
+        // Multi-char Chinese homophone correction.
+        assert_eq!(
+            extract_learned_alias("打开维瓦多看看", "打开Vivado看看"),
+            Some(("维瓦多".to_owned(), "Vivado".to_owned()))
+        );
+        assert_eq!(
+            extract_learned_alias("用昆山四B跑一下", "用Qwen3-4B跑一下"),
+            Some(("昆山四B".to_owned(), "Qwen3-4B".to_owned()))
+        );
+        // Middle edit inside ASCII word expands on both left and right.
+        assert_eq!(
+            extract_learned_alias("运行 my_servce 吧", "运行 my_service 吧"),
+            Some(("my_servce".to_owned(), "my_service".to_owned()))
+        );
+        // Trailing punctuation or space does not expand into the adjacent word.
+        assert_eq!(extract_learned_alias("用 Vivado", "用 Vivado。"), None);
+        assert_eq!(extract_learned_alias("用 Vivado", "用 Vivado "), None);
+
+        // Identical or cross-line diffs rejected.
+        assert_eq!(extract_learned_alias("相同文本", "相同文本"), None);
+        assert_eq!(
+            extract_learned_alias("第一行\n第二行", "第一行第二行"),
+            None
+        );
+        // Same-line edit on one line of a multiline draft still extracts cleanly.
+        assert_eq!(
+            extract_learned_alias("第一行\n用 Typelise 吧", "第一行\n用 Typeless 吧"),
+            Some(("Typelise".to_owned(), "Typeless".to_owned()))
+        );
+
+        // Single Chinese character edit rejected.
+        assert_eq!(extract_learned_alias("今天吃面", "今天吃饭"), None);
+        // Pure digits or punctuation rejected.
+        assert_eq!(extract_learned_alias("超时 15 秒", "超时 50 秒"), None);
+        assert_eq!(extract_learned_alias("哈哈。。", "哈哈！！"), None);
+        // Sentence punctuation inside `from` rejected.
+        assert_eq!(extract_learned_alias("你好，世界", "再见世界"), None);
+        // Overlong `from` (> 20 chars) rejected.
+        assert_eq!(
+            extract_learned_alias("abcdefghijklmnopqrstuvwxyz", "short"),
+            None
+        );
+        // Overlong `to` (> 32 chars) rejected.
+        assert_eq!(
+            extract_learned_alias("ab", "123456789012345678901234567890123"),
+            None
         );
     }
 }

@@ -8,8 +8,10 @@ pub mod polish;
 pub mod risk;
 pub mod state;
 
-pub use config::{Config, ConfigError, GlossaryConfig, PolishConfig, RedactedSecret};
-pub use glossary::{Layer1Output, apply_layer1};
+pub use config::{
+    Config, ConfigError, GlossaryConfig, PolishConfig, RedactedSecret, upsert_glossary_in_toml_file,
+};
+pub use glossary::{Layer1Output, apply_layer1, extract_learned_alias};
 pub use pipeline::{PipelineResult, run_pipeline};
 pub use polish::{
     FakePolishProvider, OpenAiCompatibleProvider, PolishDegradeReason, PolishOutcome,

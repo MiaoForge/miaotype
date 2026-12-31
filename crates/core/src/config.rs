@@ -333,6 +333,452 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
+/// Safely insert or update a glossary `alias` and/or canonical `term` inside a TOML
+/// config file while preserving comments and unrelated sections.
+///
+/// Validates the resulting document with [`Config::from_toml_str`] before atomically
+/// writing via a same-directory temporary file and `rename`.
+pub fn upsert_glossary_in_toml_file(
+    path: &Path,
+    alias: Option<(&str, &str)>,
+    term: Option<&str>,
+) -> Result<GlossaryConfig, ConfigError> {
+    let alias_clean = match alias {
+        Some((k, v)) => {
+            let kt = k.trim();
+            let vt = v.trim();
+            if kt.is_empty() {
+                return Err(ConfigError::Validation {
+                    field: "glossary.aliases",
+                    reason: "alias key must not be empty".to_owned(),
+                });
+            }
+            if vt.is_empty() {
+                return Err(ConfigError::Validation {
+                    field: "glossary.aliases",
+                    reason: "alias replacement value must not be empty".to_owned(),
+                });
+            }
+            Some((kt, vt))
+        }
+        None => None,
+    };
+    let term_clean = match term {
+        Some(t) => {
+            let tt = t.trim();
+            if tt.is_empty() {
+                return Err(ConfigError::Validation {
+                    field: "glossary.terms",
+                    reason: "term must not be empty".to_owned(),
+                });
+            }
+            Some(tt)
+        }
+        None => None,
+    };
+
+    let existing = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(ConfigError::Io(err)),
+    };
+
+    let existing_cfg = if existing.trim().is_empty() {
+        Config::default()
+    } else {
+        Config::from_toml_str(&existing)?
+    };
+
+    let mut content = existing;
+
+    if let Some(new_term) = term_clean
+        && !existing_cfg.glossary.terms.iter().any(|t| t == new_term)
+    {
+        content = upsert_glossary_term_in_toml(&content, new_term);
+    }
+
+    if let Some((from, to)) = alias_clean {
+        content = upsert_glossary_alias_in_toml(&content, from, to);
+    }
+
+    let updated_cfg = Config::from_toml_str(&content)?;
+    write_file_atomically(path, content.as_bytes())?;
+    Ok(updated_cfg.glossary)
+}
+
+fn format_toml_basic_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_table_header(line: &str) -> Option<&str> {
+    let trimmed = strip_toml_comment(line).trim();
+    if trimmed.starts_with("[[") || !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return None;
+    }
+    Some(trimmed[1..trimmed.len() - 1].trim())
+}
+
+fn find_section_line_range(lines: &[String], target: &str) -> Option<(usize, usize)> {
+    let mut start = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some(header) = parse_table_header(line) {
+            if let Some(s) = start {
+                return Some((s, idx));
+            }
+            if header == target {
+                start = Some(idx);
+            }
+        }
+    }
+    start.map(|s| (s, lines.len()))
+}
+
+fn split_lines_keep_newline_style(content: &str) -> (Vec<String>, bool) {
+    if content.is_empty() {
+        return (Vec::new(), true);
+    }
+    let trailing_nl = content.ends_with('\n');
+    let lines = content.lines().map(str::to_owned).collect();
+    (lines, trailing_nl)
+}
+
+fn join_lines(lines: &[String], trailing_nl: bool) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out = lines.join("\n");
+    if trailing_nl {
+        out.push('\n');
+    }
+    out
+}
+
+fn last_non_blank_line_in_range(lines: &[String], start: usize, end: usize) -> usize {
+    let mut pos = end;
+    while pos > start && lines[pos - 1].trim().is_empty() {
+        pos -= 1;
+    }
+    pos
+}
+
+fn parse_toml_key_prefix(code: &str) -> Option<(&str, usize)> {
+    let trimmed_start = code.len() - code.trim_start().len();
+    let rest = &code[trimmed_start..];
+    if let Some(after_q) = rest.strip_prefix('"') {
+        let mut escaped = false;
+        for (idx, ch) in after_q.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                let raw = &after_q[..idx];
+                return Some((raw, trimmed_start + 1 + idx + 1));
+            }
+        }
+        None
+    } else if let Some(after_q) = rest.strip_prefix('\'') {
+        let end = after_q.find('\'')?;
+        Some((&after_q[..end], trimmed_start + 1 + end + 1))
+    } else {
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .unwrap_or(rest.len());
+        if end == 0 {
+            None
+        } else {
+            Some((&rest[..end], trimmed_start + end))
+        }
+    }
+}
+
+fn unescape_toml_key(line: &str) -> Option<String> {
+    let code = strip_toml_comment(line);
+    let (raw, after_key) = parse_toml_key_prefix(code)?;
+    if !code[after_key..].trim_start().starts_with('=') {
+        return None;
+    }
+    let trimmed_start = code.trim_start();
+    if trimmed_start.starts_with('"') {
+        let mut out = String::with_capacity(raw.len());
+        let mut chars = raw.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next()? {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        Some(out)
+    } else {
+        Some(raw.to_owned())
+    }
+}
+
+fn upsert_glossary_term_in_toml(content: &str, new_term: &str) -> String {
+    let formatted = format_toml_basic_string(new_term);
+    let (mut lines, _) = split_lines_keep_newline_style(content);
+
+    let Some((sec_start, sec_end)) = find_section_line_range(&lines, "glossary") else {
+        if !lines.is_empty() && !lines.last().unwrap().trim().is_empty() {
+            lines.push(String::new());
+        }
+        lines.push("[glossary]".to_owned());
+        lines.push(format!("terms = [{formatted}]"));
+        return join_lines(&lines, true);
+    };
+
+    // Search for `terms = ...` inside `[glossary]`.
+    for idx in (sec_start + 1)..sec_end {
+        let code = strip_toml_comment(&lines[idx]);
+        let Some((key, after_key)) = parse_toml_key_prefix(code) else {
+            continue;
+        };
+        if key != "terms" {
+            continue;
+        }
+        let after_eq = code[after_key..].trim_start();
+        let Some(rhs) = after_eq.strip_prefix('=') else {
+            continue;
+        };
+        let rhs_trim = rhs.trim_start();
+        if !rhs_trim.starts_with('[') {
+            continue;
+        }
+
+        // Single-line array.
+        if let Some(close_rel) = find_closing_bracket(rhs_trim) {
+            let line = &lines[idx];
+            let comment_start = strip_toml_comment(line).len();
+            let code_part = &line[..comment_start];
+            let comment_part = &line[comment_start..];
+            let open_pos = code_part.find('[').unwrap();
+            let close_pos = open_pos + find_closing_bracket(&code_part[open_pos..]).unwrap();
+            let inner = code_part[open_pos + 1..close_pos].trim();
+            let new_inner = if inner.is_empty() {
+                formatted
+            } else if inner.ends_with(',') {
+                format!("{inner} {formatted}")
+            } else {
+                format!("{inner}, {formatted}")
+            };
+            let _ = close_rel;
+            lines[idx] = format!(
+                "{}[{new_inner}]{}{comment_part}",
+                &code_part[..open_pos],
+                &code_part[close_pos + 1..]
+            );
+            return join_lines(&lines, true);
+        }
+
+        // Multi-line array: find closing `]`.
+        let mut close_idx = None;
+        for (scan, scan_line) in lines.iter().enumerate().take(sec_end).skip(idx + 1) {
+            if strip_toml_comment(scan_line).trim_start().starts_with(']') {
+                close_idx = Some(scan);
+                break;
+            }
+        }
+        if let Some(c_idx) = close_idx {
+            // Find previous non-blank non-comment line inside array to ensure trailing comma and reuse indent.
+            let mut indent = "  ".to_owned();
+            let mut prev_item_idx = None;
+            for back in ((idx + 1)..c_idx).rev() {
+                let c = strip_toml_comment(&lines[back]).trim();
+                if !c.is_empty() {
+                    indent = lines[back]
+                        .chars()
+                        .take_while(|ch| *ch == ' ' || *ch == '\t')
+                        .collect();
+                    prev_item_idx = Some(back);
+                    break;
+                }
+            }
+            if let Some(p_idx) = prev_item_idx {
+                let code_len = strip_toml_comment(&lines[p_idx]).len();
+                let code_p = lines[p_idx][..code_len].trim_end();
+                if !code_p.ends_with(',') {
+                    let comment_p = &lines[p_idx][code_len..];
+                    lines[p_idx] = format!("{code_p},{comment_p}");
+                }
+            }
+            lines.insert(c_idx, format!("{indent}{formatted},"));
+            return join_lines(&lines, true);
+        }
+    }
+
+    let insert_at = last_non_blank_line_in_range(&lines, sec_start + 1, sec_end);
+    lines.insert(insert_at, format!("terms = [{formatted}]"));
+    join_lines(&lines, true)
+}
+
+fn find_closing_bracket(s: &str) -> Option<usize> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            ']' => return Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn upsert_glossary_alias_in_toml(content: &str, from: &str, to: &str) -> String {
+    let entry = format!(
+        "{} = {}",
+        format_toml_basic_string(from),
+        format_toml_basic_string(to)
+    );
+    let (mut lines, _) = split_lines_keep_newline_style(content);
+
+    if let Some((sec_start, sec_end)) = find_section_line_range(&lines, "glossary.aliases") {
+        for line in lines.iter_mut().take(sec_end).skip(sec_start + 1) {
+            if unescape_toml_key(line).as_deref() == Some(from) {
+                let code_len = strip_toml_comment(line).len();
+                let comment = &line[code_len..];
+                let trailing_space = if comment.is_empty() { "" } else { " " };
+                let comment_clean = if comment.is_empty() {
+                    String::new()
+                } else {
+                    format!("{trailing_space}{comment}")
+                };
+                *line = format!("{entry}{comment_clean}");
+                return join_lines(&lines, true);
+            }
+        }
+        let insert_at = last_non_blank_line_in_range(&lines, sec_start + 1, sec_end);
+        lines.insert(insert_at, entry);
+        return join_lines(&lines, true);
+    }
+
+    if !lines.is_empty() && !lines.last().unwrap().trim().is_empty() {
+        lines.push(String::new());
+    }
+    lines.push("[glossary.aliases]".to_owned());
+    lines.push(entry);
+    join_lines(&lines, true)
+}
+
+fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ConfigError::Io(err));
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ConfigError::Io(err));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,5 +917,94 @@ api_key = 123456789
         assert!(cfg.polish.is_none());
         assert!(!cfg.glossary.is_empty());
         assert!(!raw.contains("/home/"));
+    }
+
+    #[test]
+    fn upsert_glossary_preserves_comments_and_other_sections() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "miaotype-cfg-upsert-{}-{nanos}",
+            std::process::id()
+        ));
+        let path = dir.join("config.toml");
+
+        let initial = r#"# User config comment
+recording_max_secs = 45
+quick_paste_enabled = true
+
+[polish]
+endpoint = "http://127.0.0.1:18080/v1"
+model = "qwen3"
+
+[glossary]
+# Existing terms comment
+terms = [
+  "SystemVerilog",
+  "Vivado",
+]
+
+[glossary.aliases]
+"维瓦多" = "Vivado"
+"#;
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, initial).unwrap();
+
+        let g =
+            upsert_glossary_in_toml_file(&path, Some(("Typelise", "Typeless")), Some("Typeless"))
+                .expect("upsert succeeds");
+        assert!(g.terms.contains(&"Typeless".to_owned()));
+        assert_eq!(
+            g.aliases.get("Typelise").map(String::as_str),
+            Some("Typeless")
+        );
+
+        // Overwrite existing alias value and deduplicate existing term.
+        let g2 =
+            upsert_glossary_in_toml_file(&path, Some(("Typelise", "TypelessPro")), Some("Vivado"))
+                .expect("second upsert succeeds");
+        assert_eq!(
+            g2.terms.iter().filter(|t| t.as_str() == "Vivado").count(),
+            1
+        );
+        assert_eq!(
+            g2.aliases.get("Typelise").map(String::as_str),
+            Some("TypelessPro")
+        );
+
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("# User config comment"));
+        assert!(saved.contains("# Existing terms comment"));
+        assert!(saved.contains("endpoint = \"http://127.0.0.1:18080/v1\""));
+        let reparsed = Config::from_toml_file(&path).unwrap();
+        assert_eq!(reparsed.recording_max_secs, 45);
+        assert_eq!(reparsed.polish.unwrap().model, "qwen3");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_glossary_creates_new_valid_file() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "miaotype-cfg-create-{}-{nanos}",
+            std::process::id()
+        ));
+        let path = dir.join("nested").join("config.toml");
+
+        let g = upsert_glossary_in_toml_file(&path, Some(("xdc", "XDC")), Some("XDC"))
+            .expect("create succeeds");
+        assert_eq!(g.terms, vec!["XDC".to_owned()]);
+        assert_eq!(g.aliases.get("xdc").map(String::as_str), Some("XDC"));
+
+        let cfg = Config::from_toml_file(&path).expect("created config validates");
+        assert_eq!(cfg.glossary, g);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

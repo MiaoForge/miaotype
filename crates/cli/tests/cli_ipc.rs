@@ -168,3 +168,58 @@ fn cli_doctor_json_never_opens_mic_or_uses_network() {
             .any(|c| c["name"] == "daemon_ipc" && c["status"] == "unavailable")
     );
 }
+
+#[test]
+fn cli_glossary_add_alias_list_updates_config_and_handles_offline_daemon() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "miaotype-cli-glossary-{}-{nanos}",
+        std::process::id()
+    ));
+    let cfg_path = dir.join("config.toml");
+    let missing_sock = unique_sock_path("glossary-offline");
+
+    let add_out = Command::new(bin_path())
+        .args([
+            "glossary",
+            "add",
+            "SystemVerilog",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--socket",
+            missing_sock.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run glossary add");
+    assert_eq!(add_out.status.code(), Some(EXIT_OK));
+
+    let alias_out = Command::new(bin_path())
+        .args([
+            "glossary",
+            "alias",
+            "Typelise",
+            "Typeless",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--socket",
+            missing_sock.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run glossary alias");
+    assert_eq!(alias_out.status.code(), Some(EXIT_OK));
+
+    let list_out = Command::new(bin_path())
+        .args(["glossary", "list", "--config", cfg_path.to_str().unwrap()])
+        .output()
+        .expect("run glossary list");
+    assert_eq!(list_out.status.code(), Some(EXIT_OK));
+    let stdout = String::from_utf8_lossy(&list_out.stdout);
+    assert!(stdout.contains("SystemVerilog"));
+    assert!(stdout.contains("Typeless"));
+    assert!(stdout.contains("Typelise -> Typeless"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

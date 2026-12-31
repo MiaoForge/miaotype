@@ -33,6 +33,7 @@ pub enum IpcRequest {
     Show,
     Paste,
     Discard,
+    ReloadGlossary,
     Ping,
 }
 

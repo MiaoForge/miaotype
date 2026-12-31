@@ -262,6 +262,23 @@ window.miaotype-window {
     min-height: 28px;
 }
 
+.miao-btn-learn {
+    background-image: none;
+    background-color: rgba(123, 104, 255, 0.16);
+    border: 1px solid rgba(167, 139, 250, 0.42);
+    border-radius: 8px;
+    color: #DDD6FE;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 4px 9px;
+    min-height: 28px;
+}
+
+.miao-btn-learn:hover {
+    background-image: none;
+    background-color: rgba(123, 104, 255, 0.28);
+}
+
 .miao-btn-primary {
     background-image: linear-gradient(135deg, #7B68FF, #5E6AD2);
     border: none;
@@ -334,6 +351,7 @@ pub fn demo_snapshot(mode: &str) -> Option<UiSnapshot> {
             showing_original: false,
             risk_summaries: Vec::new(),
             pending_hint: None,
+            suggested_alias: None,
             remaining_ttl_secs: 54,
             editing: false,
             delivery_attempts: 0,
@@ -344,6 +362,7 @@ pub fn demo_snapshot(mode: &str) -> Option<UiSnapshot> {
             showing_original: false,
             risk_summaries: Vec::new(),
             pending_hint: None,
+            suggested_alias: None,
             remaining_ttl_secs: 52,
             editing: false,
             delivery_attempts: 0,
@@ -354,6 +373,7 @@ pub fn demo_snapshot(mode: &str) -> Option<UiSnapshot> {
             showing_original: false,
             risk_summaries: vec!["疑似删除数值与单位：「十五秒」".to_owned()],
             pending_hint: None,
+            suggested_alias: None,
             remaining_ttl_secs: 58,
             editing: false,
             delivery_attempts: 0,
@@ -421,6 +441,8 @@ pub fn run_gtk_loop<F, T>(
 
         let active_buffer: Rc<RefCell<Option<TextBuffer>>> = Rc::new(RefCell::new(None));
         let active_delivery_attempts = Rc::new(Cell::new(0u8));
+        let active_suggested_alias: Rc<RefCell<Option<(String, String)>>> =
+            Rc::new(RefCell::new(None));
 
         // Window-level Capture key controller so shortcuts work whether focus is in the
         // TextView or on any button inside `MiaoType Draft`.
@@ -484,6 +506,7 @@ pub fn run_gtk_loop<F, T>(
             let draft_root = draft_root.clone();
             let active_buffer = Rc::clone(&active_buffer);
             let active_delivery_attempts = Rc::clone(&active_delivery_attempts);
+            let active_suggested_alias = Rc::clone(&active_suggested_alias);
             let on_cmd = Rc::clone(&on_cmd);
             let updating_buffer = Rc::clone(&updating_buffer);
             let last_kind = Rc::clone(&last_kind);
@@ -501,6 +524,7 @@ pub fn run_gtk_loop<F, T>(
                     &last_kind,
                     &active_buffer,
                     &active_delivery_attempts,
+                    &active_suggested_alias,
                     &rec_widgets,
                     &wave_state,
                 );
@@ -636,6 +660,7 @@ fn render_snapshot(
     last_kind: &Rc<RefCell<String>>,
     active_buffer: &Rc<RefCell<Option<TextBuffer>>>,
     active_delivery_attempts: &Rc<Cell<u8>>,
+    active_suggested_alias: &Rc<RefCell<Option<(String, String)>>>,
     rec_widgets: &Rc<RefCell<Option<RecordingWidgets>>>,
     wave_state: &Rc<RefCell<WaveAnimState>>,
 ) {
@@ -643,6 +668,7 @@ fn render_snapshot(
         UiSnapshot::Hidden => {
             *last_kind.borrow_mut() = "hidden".to_owned();
             *active_buffer.borrow_mut() = None;
+            *active_suggested_alias.borrow_mut() = None;
             *rec_widgets.borrow_mut() = None;
             active_delivery_attempts.set(0);
             clear_box(capsule_root);
@@ -661,6 +687,7 @@ fn render_snapshot(
             }
             *last_kind.borrow_mut() = "recording".to_owned();
             *active_buffer.borrow_mut() = None;
+            *active_suggested_alias.borrow_mut() = None;
             active_delivery_attempts.set(0);
             draft_window.set_visible(false);
             clear_box(draft_root);
@@ -683,6 +710,7 @@ fn render_snapshot(
             }
             *last_kind.borrow_mut() = "processing".to_owned();
             *active_buffer.borrow_mut() = None;
+            *active_suggested_alias.borrow_mut() = None;
             *rec_widgets.borrow_mut() = None;
             active_delivery_attempts.set(0);
             draft_window.set_visible(false);
@@ -694,6 +722,7 @@ fn render_snapshot(
         UiSnapshot::CapsuleDispatched { remaining_ttl_secs } => {
             *last_kind.borrow_mut() = "dispatched".to_owned();
             *active_buffer.borrow_mut() = None;
+            *active_suggested_alias.borrow_mut() = None;
             *rec_widgets.borrow_mut() = None;
             active_delivery_attempts.set(0);
             draft_window.set_visible(false);
@@ -708,6 +737,7 @@ fn render_snapshot(
         } => {
             *last_kind.borrow_mut() = "pending".to_owned();
             *active_buffer.borrow_mut() = None;
+            *active_suggested_alias.borrow_mut() = None;
             *rec_widgets.borrow_mut() = None;
             active_delivery_attempts.set(0);
             draft_window.set_visible(false);
@@ -723,6 +753,7 @@ fn render_snapshot(
         UiSnapshot::CapsuleNotice { text } => {
             *last_kind.borrow_mut() = "notice".to_owned();
             *active_buffer.borrow_mut() = None;
+            *active_suggested_alias.borrow_mut() = None;
             *rec_widgets.borrow_mut() = None;
             active_delivery_attempts.set(0);
             draft_window.set_visible(false);
@@ -737,12 +768,14 @@ fn render_snapshot(
             showing_original,
             risk_summaries,
             pending_hint,
+            suggested_alias,
             remaining_ttl_secs,
             editing: _,
             delivery_attempts,
         } => {
             *rec_widgets.borrow_mut() = None;
             active_delivery_attempts.set(delivery_attempts);
+            *active_suggested_alias.borrow_mut() = suggested_alias.clone();
             // Avoid rebuilding the TextView if already expanded so caret/selection stay intact.
             let already_expanded = last_kind.borrow().as_str() == "expanded";
             if !already_expanded {
@@ -756,21 +789,24 @@ fn render_snapshot(
                     showing_original,
                     &risk_summaries,
                     pending_hint.as_deref(),
+                    suggested_alias.as_ref(),
                     remaining_ttl_secs,
                     delivery_attempts,
                     on_cmd,
                     updating_buffer,
+                    active_suggested_alias,
                 );
                 *active_buffer.borrow_mut() = Some(text_view.buffer());
                 draft_root.append(&card);
                 draft_window.present();
                 text_view.grab_focus();
             } else {
-                // Keep live text edits intact; only refresh TTL/text when toggled or externally changed.
+                // Keep live text edits intact; only refresh TTL/learn chip/text when toggled or externally changed.
                 update_expanded_draft_bar(
                     draft_root,
                     &text,
                     showing_original,
+                    suggested_alias.as_ref(),
                     remaining_ttl_secs,
                     updating_buffer,
                 );
@@ -945,10 +981,12 @@ fn build_expanded_draft_bar(
     showing_original: bool,
     risk_summaries: &[String],
     pending_hint: Option<&str>,
+    suggested_alias: Option<&(String, String)>,
     remaining_ttl_secs: u64,
     delivery_attempts: u8,
     on_cmd: &UiCommandHandler,
     updating_buffer: &Rc<Cell<bool>>,
+    active_suggested_alias: &Rc<RefCell<Option<(String, String)>>>,
 ) -> (GtkBox, TextView) {
     let card = GtkBox::new(Orientation::Vertical, 0);
     card.add_css_class("miao-draft-card");
@@ -1057,6 +1095,28 @@ fn build_expanded_draft_bar(
         row.append(&hint_label);
     }
 
+    let learn_btn = Button::with_label("");
+    learn_btn.set_widget_name("miao-learn-btn");
+    learn_btn.add_css_class("miao-btn-learn");
+    learn_btn.set_tooltip_text(Some("记住该词修正并立即生效"));
+    learn_btn.set_valign(Align::Center);
+    if let Some((from, to)) = suggested_alias {
+        learn_btn.set_label(&format!("+ 记词 {from}→{to}"));
+        learn_btn.set_visible(true);
+    } else {
+        learn_btn.set_visible(false);
+    }
+    {
+        let cb_learn = Rc::clone(on_cmd);
+        let alias_ref = Rc::clone(active_suggested_alias);
+        learn_btn.connect_clicked(move |_| {
+            if let Some((from, to)) = alias_ref.borrow().clone() {
+                cb_learn(UiCommand::LearnAlias { from, to });
+            }
+        });
+    }
+    row.append(&learn_btn);
+
     let toggle_btn = Button::with_label(if showing_original { "整理" } else { "原文" });
     toggle_btn.set_widget_name("miao-toggle-btn");
     toggle_btn.add_css_class("miao-btn-ghost");
@@ -1110,6 +1170,7 @@ fn update_expanded_draft_bar(
     root: &GtkBox,
     text: &str,
     showing_original: bool,
+    suggested_alias: Option<&(String, String)>,
     remaining_ttl_secs: u64,
     updating_buffer: &Rc<Cell<bool>>,
 ) {
@@ -1118,6 +1179,16 @@ fn update_expanded_draft_bar(
     {
         label.set_text(&format!("{remaining_ttl_secs}s"));
         label.set_visible(remaining_ttl_secs <= 15);
+    }
+    if let Some(learn) = find_widget_by_name(root.upcast_ref(), "miao-learn-btn")
+        && let Ok(button) = learn.downcast::<Button>()
+    {
+        if let Some((from, to)) = suggested_alias {
+            button.set_label(&format!("+ 记词 {from}→{to}"));
+            button.set_visible(true);
+        } else {
+            button.set_visible(false);
+        }
     }
     if let Some(btn) = find_widget_by_name(root.upcast_ref(), "miao-toggle-btn")
         && let Ok(button) = btn.downcast::<Button>()

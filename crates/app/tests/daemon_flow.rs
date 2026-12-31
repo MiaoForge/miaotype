@@ -96,6 +96,7 @@ fn full_pending_draft_flow_over_unix_socket_with_edit_selection_and_full_copy() 
             auto_expand_draft: false, // test strict collapsed capsule privacy mode
             ..Config::default()
         }, // quick_paste_enabled = false
+        config_path: None,
         audio: Arc::new(audio.clone()),
         asr: Arc::new(asr),
         polish: Some(Arc::new(polish)),
@@ -205,6 +206,7 @@ fn risk_flagged_entity_value_swap_blocks_quick_paste_and_lands_in_pending_capsul
 
     let rt = DaemonRuntime::new(RuntimeDeps {
         config: cfg,
+        config_path: None,
         audio: Arc::new(audio),
         asr: Arc::new(asr),
         polish: Some(Arc::new(polish)),
@@ -260,6 +262,7 @@ fn cancel_during_processing_discards_late_asr_result() {
             quick_paste_enabled: true,
             ..Config::default()
         },
+        config_path: None,
         audio: Arc::new(audio),
         asr: Arc::new(asr),
         polish: None,
@@ -312,6 +315,7 @@ fn dispatched_quick_paste_retains_recent_draft_and_blocks_duplicate_paste() {
             quick_paste_enabled: true,
             ..Config::default()
         },
+        config_path: None,
         audio: Arc::new(audio),
         asr: Arc::new(asr),
         polish: None,
@@ -356,6 +360,7 @@ fn lock_screen_while_editing_clears_draft_and_hides_ui() {
 
     let rt = DaemonRuntime::new(RuntimeDeps {
         config: Config::default(),
+        config_path: None,
         audio: Arc::new(audio),
         asr: Arc::new(asr),
         polish: None,
@@ -398,6 +403,7 @@ fn dispatched_capsule_auto_hides_after_4s_while_recent_draft_stays_accessible() 
             quick_paste_enabled: true,
             ..Config::default()
         },
+        config_path: None,
         audio: Arc::new(audio),
         asr: Arc::new(asr),
         polish: None,
@@ -453,6 +459,7 @@ fn request_delayed_paste_hides_first_then_rechecks_and_dispatches_once() {
             auto_expand_draft: false,
             ..Config::default()
         },
+        config_path: None,
         audio: Arc::new(audio),
         asr: Arc::new(asr),
         polish: Some(Arc::new(polish)),
@@ -493,6 +500,7 @@ fn request_delayed_paste_hides_first_then_rechecks_and_dispatches_once() {
             auto_expand_draft: false,
             ..Config::default()
         },
+        config_path: None,
         audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
         asr: Arc::new(FakeAsrEngine::returning("不要自动粘贴到终端")),
         polish: None,
@@ -532,6 +540,7 @@ fn auto_expand_draft_opens_draft_bar_directly_with_pending_hint() {
             auto_expand_draft: true,
             ..Config::default()
         },
+        config_path: None,
         audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
         asr: Arc::new(FakeAsrEngine::returning("图片剪贴板时的草稿")),
         polish: None,
@@ -578,6 +587,7 @@ fn toggle_expands_collapsed_pending_draft_without_overwriting() {
             auto_expand_draft: false,
             ..Config::default()
         },
+        config_path: None,
         audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
         asr: Arc::new(FakeAsrEngine::returning("保留这条待取草稿")),
         polish: None,
@@ -616,4 +626,159 @@ fn toggle_expands_collapsed_pending_draft_without_overwriting() {
         SessionPhase::PendingDraft
     );
     assert_eq!(delivery.paste_count(), 0);
+}
+
+#[test]
+fn learn_alias_persists_to_toml_and_applies_on_next_dictation_without_restart() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("miaotype-app-learn-{}-{nanos}", std::process::id()));
+    let cfg_path = dir.join("config.toml");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        &cfg_path,
+        "quick_paste_enabled = false\nauto_expand_draft = true\n",
+    )
+    .unwrap();
+
+    let cfg = Config::from_toml_file(&cfg_path).unwrap();
+    let sink = CollectingUiSink::new();
+    let delivery = FakeDeliveryBackend::new();
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        config_path: Some(cfg_path.clone()),
+        audio: Arc::new(FakeAudioCapture::with_chunks(speech_pcm())),
+        asr: Arc::new(FakeAsrEngine::returning("就比如说 Typelise 很好")),
+        polish: None,
+        delivery: Arc::new(delivery.clone()),
+        ui_sink: sink.clone(),
+        clock: Arc::new(|| 1_000),
+    });
+
+    // 1. First dictation lands directly in expanded draft bar with no suggested alias yet.
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    let initial = sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { text, suggested_alias: None, .. } if text == "就比如说 Typelise 很好")
+    });
+    assert!(matches!(
+        initial,
+        UiSnapshot::ExpandedDraftBar {
+            suggested_alias: None,
+            ..
+        }
+    ));
+
+    // 2. User edits `Typelise` -> `Typeless`; runtime suggests full ASCII alias pair.
+    rt.handle_ui_command(UiCommand::UpdateText("就比如说 Typeless 很好".to_owned()));
+    let suggested = sink.wait_for(Duration::from_secs(1), |s| {
+        matches!(
+            s,
+            UiSnapshot::ExpandedDraftBar {
+                suggested_alias: Some(_),
+                ..
+            }
+        )
+    });
+    // Privacy invariant: Debug output must not leak alias text.
+    let dbg = format!("{suggested:?}");
+    assert!(dbg.contains("has_suggested_alias: true"));
+    assert!(!dbg.contains("Typelise"));
+    assert!(!dbg.contains("Typeless"));
+    match suggested {
+        UiSnapshot::ExpandedDraftBar {
+            suggested_alias, ..
+        } => {
+            assert_eq!(
+                suggested_alias,
+                Some(("Typelise".to_owned(), "Typeless".to_owned()))
+            );
+        }
+        _ => unreachable!(),
+    }
+
+    // 3. One-click LearnAlias persists to TOML, updates memory, and hides the chip without closing the bar.
+    rt.handle_ui_command(UiCommand::LearnAlias {
+        from: "Typelise".to_owned(),
+        to: "Typeless".to_owned(),
+    });
+    let after_learn = sink.wait_for(Duration::from_secs(1), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { text, suggested_alias: None, .. } if text == "就比如说 Typeless 很好")
+    });
+    assert!(matches!(
+        after_learn,
+        UiSnapshot::ExpandedDraftBar {
+            suggested_alias: None,
+            ..
+        }
+    ));
+
+    let reloaded = Config::from_toml_file(&cfg_path).unwrap();
+    assert_eq!(
+        reloaded
+            .glossary
+            .aliases
+            .get("Typelise")
+            .map(String::as_str),
+        Some("Typeless")
+    );
+    assert!(reloaded.glossary.terms.contains(&"Typeless".to_owned()));
+
+    // Discard draft and dictate again WITHOUT restarting daemon: alias applies immediately!
+    assert_eq!(rt.handle_ipc(IpcRequest::Discard).exit_code, EXIT_OK);
+    let sink_len_before = sink.all().len();
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    let mut found_replaced = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if sink.all()[sink_len_before..].iter().any(|s| {
+            matches!(s, UiSnapshot::ExpandedDraftBar { text, .. } if text == "就比如说 Typeless 很好")
+        }) {
+            found_replaced = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        found_replaced,
+        "next dictation must apply learned alias immediately without restart"
+    );
+
+    // 4. ReloadGlossary IPC picks up external config edits without restart.
+    miaotype_core::upsert_glossary_in_toml_file(
+        &cfg_path,
+        Some(("Typelise", "TypelessAI")),
+        Some("TypelessAI"),
+    )
+    .unwrap();
+    let reload_resp = rt.handle_ipc(IpcRequest::ReloadGlossary);
+    assert_eq!(reload_resp.exit_code, EXIT_OK);
+    assert!(reload_resp.ok);
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Discard).exit_code, EXIT_OK);
+    let sink_len_before_2 = sink.all().len();
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    let mut found_reloaded = false;
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline2 {
+        if sink.all()[sink_len_before_2..].iter().any(|s| {
+            matches!(s, UiSnapshot::ExpandedDraftBar { text, .. } if text == "就比如说 TypelessAI 很好")
+        }) {
+            found_reloaded = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        found_reloaded,
+        "ReloadGlossary IPC must apply externally updated alias immediately"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

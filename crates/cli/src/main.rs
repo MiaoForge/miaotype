@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 use miaotype_asr::{inspect_qwen3_asr_model_dir, probe_sherpa_runtime};
 use miaotype_audio::{AudioProbeStatus, probe_audio_capability};
-use miaotype_core::Config;
+use miaotype_core::{Config, upsert_glossary_in_toml_file};
 use miaotype_delivery::{DeliveryBackend, WaylandDeliveryBackend};
 use miaotype_ipc::{
     EXIT_DAEMON_OFFLINE, EXIT_ERROR, EXIT_OK, EXIT_USAGE, IpcError, IpcRequest, IpcResponse,
@@ -406,8 +406,204 @@ fn exit_code_from_i32(code: i32) -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: miaotype <start|stop|toggle|cancel|status [--json]|show|paste|discard|doctor [--config <path>] [--json]>"
+        "usage: miaotype <start|stop|toggle|cancel|status [--json]|show|paste|discard|doctor [--config <path>] [--json]|glossary <add <term>|alias <from> <to>|list> [--config <path>] [--socket <path>]>"
     );
+}
+
+enum GlossarySubcmd {
+    Add {
+        term: String,
+        config: Option<PathBuf>,
+        socket: Option<PathBuf>,
+    },
+    Alias {
+        from: String,
+        to: String,
+        config: Option<PathBuf>,
+        socket: Option<PathBuf>,
+    },
+    List {
+        config: Option<PathBuf>,
+    },
+}
+
+fn parse_glossary_args(args: &[String]) -> Result<GlossarySubcmd, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err("glossary requires a subcommand: add | alias | list".to_owned());
+    };
+    let rest = &args[1..];
+    let mut positionals: Vec<String> = Vec::new();
+    let mut config: Option<PathBuf> = None;
+    let mut socket: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--config" => {
+                let next = rest.get(i + 1).ok_or("--config requires a file path")?;
+                if next.trim().is_empty() {
+                    return Err("--config requires a non-empty file path".to_owned());
+                }
+                config = Some(PathBuf::from(next));
+                i += 2;
+            }
+            "--socket" => {
+                let next = rest.get(i + 1).ok_or("--socket requires a path")?;
+                if next.trim().is_empty() {
+                    return Err("--socket requires a non-empty path".to_owned());
+                }
+                socket = Some(PathBuf::from(next));
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown glossary flag: {other}"));
+            }
+            val => {
+                positionals.push(val.to_owned());
+                i += 1;
+            }
+        }
+    }
+
+    match sub {
+        "add" => {
+            if positionals.len() != 1 || positionals[0].trim().is_empty() {
+                return Err(
+                    "usage: miaotype glossary add <term> [--config <path>] [--socket <path>]"
+                        .to_owned(),
+                );
+            }
+            Ok(GlossarySubcmd::Add {
+                term: positionals.remove(0),
+                config,
+                socket,
+            })
+        }
+        "alias" => {
+            if positionals.len() != 2
+                || positionals[0].trim().is_empty()
+                || positionals[1].trim().is_empty()
+            {
+                return Err(
+                    "usage: miaotype glossary alias <from> <to> [--config <path>] [--socket <path>]"
+                        .to_owned(),
+                );
+            }
+            let to = positionals.pop().unwrap();
+            let from = positionals.pop().unwrap();
+            Ok(GlossarySubcmd::Alias {
+                from,
+                to,
+                config,
+                socket,
+            })
+        }
+        "list" => {
+            if !positionals.is_empty() || socket.is_some() {
+                return Err("usage: miaotype glossary list [--config <path>]".to_owned());
+            }
+            Ok(GlossarySubcmd::List { config })
+        }
+        other => Err(format!("unknown glossary subcommand: {other}")),
+    }
+}
+
+fn notify_daemon_reload_glossary(socket_override: Option<PathBuf>) {
+    let sock = socket_override.unwrap_or_else(default_socket_path);
+    match send_request(&sock, IpcRequest::ReloadGlossary) {
+        Ok(resp) if resp.ok => println!("daemon reloaded glossary"),
+        Ok(resp) => {
+            eprintln!(
+                "warning: config updated, but daemon reload failed: {}",
+                resp.message.unwrap_or_else(|| "unknown error".to_owned())
+            );
+        }
+        Err(IpcError::Offline) => {
+            println!("config updated (miaotyped offline; will load on next start)");
+        }
+        Err(err) => {
+            eprintln!("warning: config updated, but failed to reach daemon: {err}");
+        }
+    }
+}
+
+fn run_glossary(subcmd: GlossarySubcmd) -> ExitCode {
+    match subcmd {
+        GlossarySubcmd::Add {
+            term,
+            config,
+            socket,
+        } => {
+            let Some(cfg_path) = config.or_else(default_config_path) else {
+                eprintln!("could not resolve config path; pass --config <path>");
+                return exit_code_from_i32(EXIT_ERROR);
+            };
+            match upsert_glossary_in_toml_file(&cfg_path, None, Some(&term)) {
+                Ok(_) => {
+                    println!("added term `{}` to {}", term.trim(), cfg_path.display());
+                    notify_daemon_reload_glossary(socket);
+                    exit_code_from_i32(EXIT_OK)
+                }
+                Err(err) => {
+                    eprintln!("glossary update failed: {err}");
+                    exit_code_from_i32(EXIT_ERROR)
+                }
+            }
+        }
+        GlossarySubcmd::Alias {
+            from,
+            to,
+            config,
+            socket,
+        } => {
+            let Some(cfg_path) = config.or_else(default_config_path) else {
+                eprintln!("could not resolve config path; pass --config <path>");
+                return exit_code_from_i32(EXIT_ERROR);
+            };
+            match upsert_glossary_in_toml_file(&cfg_path, Some((&from, &to)), Some(&to)) {
+                Ok(_) => {
+                    println!(
+                        "saved alias `{}` -> `{}` in {}",
+                        from.trim(),
+                        to.trim(),
+                        cfg_path.display()
+                    );
+                    notify_daemon_reload_glossary(socket);
+                    exit_code_from_i32(EXIT_OK)
+                }
+                Err(err) => {
+                    eprintln!("glossary update failed: {err}");
+                    exit_code_from_i32(EXIT_ERROR)
+                }
+            }
+        }
+        GlossarySubcmd::List { config } => {
+            let explicit = config.is_some();
+            let cfg_path = config.or_else(default_config_path);
+            let cfg = match cfg_path.as_deref() {
+                Some(p) if p.is_file() => match Config::from_toml_file(p) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        eprintln!("config error: {err}");
+                        return exit_code_from_i32(EXIT_ERROR);
+                    }
+                },
+                Some(p) if explicit => {
+                    eprintln!("config file not found: {}", p.display());
+                    return exit_code_from_i32(EXIT_ERROR);
+                }
+                _ => Config::default(),
+            };
+            println!("terms ({}):", cfg.glossary.terms.len());
+            for term in &cfg.glossary.terms {
+                println!("  - {term}");
+            }
+            println!("aliases ({}):", cfg.glossary.aliases.len());
+            for (from, to) in &cfg.glossary.aliases {
+                println!("  - {from} -> {to}");
+            }
+            exit_code_from_i32(EXIT_OK)
+        }
+    }
 }
 
 fn parse_doctor_args(args: &[String]) -> Result<(Option<PathBuf>, bool), String> {
@@ -471,6 +667,14 @@ fn main() -> ExitCode {
                 }
                 exit_code_from_i32(EXIT_OK)
             }
+            Err(msg) => {
+                eprintln!("{msg}");
+                print_usage();
+                exit_code_from_i32(EXIT_USAGE)
+            }
+        },
+        "glossary" => match parse_glossary_args(rest) {
+            Ok(subcmd) => run_glossary(subcmd),
             Err(msg) => {
                 eprintln!("{msg}");
                 print_usage();
