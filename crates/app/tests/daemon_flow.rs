@@ -1518,3 +1518,209 @@ fn missing_configured_audio_device_falls_back_or_rejects_cleanly() {
         SessionPhase::Idle
     );
 }
+
+struct SequentialPolish {
+    responses: Mutex<std::collections::VecDeque<String>>,
+}
+
+impl SequentialPolish {
+    fn new(items: &[&str]) -> Arc<Self> {
+        Arc::new(Self {
+            responses: Mutex::new(items.iter().map(|s| (*s).to_owned()).collect()),
+        })
+    }
+}
+
+impl miaotype_core::PolishProvider for SequentialPolish {
+    fn polish(
+        &self,
+        _request: &miaotype_core::PolishRequest,
+    ) -> Result<miaotype_core::PolishResponse, miaotype_core::PolishDegradeReason> {
+        let text = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| "fallback".to_owned());
+        Ok(miaotype_core::PolishResponse { text })
+    }
+}
+
+#[test]
+fn draft_voice_edit_revises_text_while_preserving_original_transcript() {
+    let clock = Arc::new(AtomicU64::new(100));
+    let clock_fn: miaotype_app::runtime::ClockFn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    let audio = FakeAudioCapture::with_chunks(speech_pcm());
+    let sink = CollectingUiSink::new();
+    let cfg = Config {
+        polish: Some(miaotype_core::PolishConfig {
+            enabled: true,
+            endpoint: "http://127.0.0.1:18080/v1".to_owned(),
+            model: "local".to_owned(),
+            api_key_env: None,
+            api_key: None,
+            timeout_ms: 5000,
+            allow_remote: false,
+        }),
+        ..Config::default()
+    };
+
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(audio),
+        asr: Arc::new(FakeAsrEngine::returning("最初口述把超时改五十秒")),
+        polish: Some(SequentialPolish::new(&[
+            "把超时改成 50 秒。",
+            "麻烦把超时调整为 50 秒，谢谢。",
+        ])),
+        delivery: Arc::new(FakeDeliveryBackend::new()),
+        ui_sink: Arc::clone(&sink) as Arc<dyn UiSink>,
+        clock: clock_fn,
+    });
+
+    // 1. Produce initial pending draft.
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    sink.wait_for(
+        Duration::from_secs(2),
+        |s| matches!(s, UiSnapshot::ExpandedDraftBar { text, .. } if text == "把超时改成 50 秒。"),
+    );
+
+    // 2. Trigger follow-up voice edit and stop.
+    rt.handle_ui_command(UiCommand::ToggleDraftVoiceEdit);
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(
+            s,
+            UiSnapshot::CapsuleRecording {
+                mode_label: Some(lbl),
+                ..
+            } if lbl == "追说修改"
+        )
+    });
+    rt.handle_ui_command(UiCommand::ToggleDraftVoiceEdit);
+
+    // 3. Verify revised text appears while original_text stays intact.
+    let updated = sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(
+            s,
+            UiSnapshot::ExpandedDraftBar { text, original_text, .. }
+            if text == "麻烦把超时调整为 50 秒，谢谢。"
+                && original_text == "最初口述把超时改五十秒"
+        )
+    });
+    assert!(matches!(updated, UiSnapshot::ExpandedDraftBar { .. }));
+}
+
+#[test]
+fn draft_voice_edit_rejects_remote_polish_without_altering_draft() {
+    let clock = Arc::new(AtomicU64::new(100));
+    let clock_fn: miaotype_app::runtime::ClockFn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    let audio = FakeAudioCapture::with_chunks(speech_pcm());
+    let sink = CollectingUiSink::new();
+    let cfg = Config {
+        polish: Some(miaotype_core::PolishConfig {
+            enabled: true,
+            endpoint: "https://api.example.com/v1".to_owned(),
+            model: "remote".to_owned(),
+            api_key_env: None,
+            api_key: None,
+            timeout_ms: 5000,
+            allow_remote: true,
+        }),
+        ..Config::default()
+    };
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(audio.clone()),
+        asr: Arc::new(FakeAsrEngine::returning("保留原草稿")),
+        polish: None,
+        delivery: Arc::new(FakeDeliveryBackend::new()),
+        ui_sink: Arc::clone(&sink) as Arc<dyn UiSink>,
+        clock: clock_fn,
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { .. })
+    });
+
+    rt.handle_ui_command(UiCommand::ToggleDraftVoiceEdit);
+    assert_eq!(audio.active_streams(), 0);
+    let kept = sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(
+            s,
+            UiSnapshot::ExpandedDraftBar { text, pending_hint: Some(h), .. }
+            if text == "保留原草稿" && h.contains("追说修改仅支持本地整理模型")
+        )
+    });
+    assert!(matches!(kept, UiSnapshot::ExpandedDraftBar { .. }));
+}
+
+#[test]
+fn cancelling_draft_voice_edit_restores_original_draft_losslessly() {
+    let clock = Arc::new(AtomicU64::new(100));
+    let clock_fn: miaotype_app::runtime::ClockFn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+    let audio = FakeAudioCapture::with_chunks(speech_pcm());
+    let sink = CollectingUiSink::new();
+    let cfg = Config {
+        polish: Some(miaotype_core::PolishConfig {
+            enabled: true,
+            endpoint: "http://127.0.0.1:18080/v1".to_owned(),
+            model: "local".to_owned(),
+            api_key_env: None,
+            api_key: None,
+            timeout_ms: 5000,
+            allow_remote: false,
+        }),
+        ..Config::default()
+    };
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(audio.clone()),
+        asr: Arc::new(FakeAsrEngine::returning("原始草稿不要丢")),
+        polish: Some(Arc::new(FakePolishProvider::returning("原始草稿不要丢"))),
+        delivery: Arc::new(FakeDeliveryBackend::new()),
+        ui_sink: Arc::clone(&sink) as Arc<dyn UiSink>,
+        clock: clock_fn,
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { .. })
+    });
+
+    rt.handle_ui_command(UiCommand::ToggleDraftVoiceEdit);
+    assert_eq!(audio.active_streams(), 1);
+    rt.handle_ui_command(UiCommand::Cancel);
+    assert_eq!(audio.active_streams(), 0);
+
+    let restored = sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(
+            s,
+            UiSnapshot::ExpandedDraftBar { text, original_text, .. }
+            if text == "原始草稿不要丢" && original_text == "原始草稿不要丢"
+        )
+    });
+    assert!(matches!(restored, UiSnapshot::ExpandedDraftBar { .. }));
+    assert_eq!(
+        rt.handle_ipc(IpcRequest::Status).status.unwrap().phase,
+        SessionPhase::PendingDraft
+    );
+}

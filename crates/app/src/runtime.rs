@@ -18,11 +18,12 @@ use miaotype_audio::{
     AudioCapture, AudioError, AudioEvent, CaptureHandle, SilenceConfig, analyze_and_trim_audio,
 };
 use miaotype_core::{
-    Action, BlockedReason, Config, DeliveryPlan, Event, Notice, OpenAiCompatibleProvider,
+    Action, BlockedReason, Config, DeliveryPlan, Draft, Event, Notice, OpenAiCompatibleProvider,
     PolishProvider, RiskAssessment, SessionError, SessionId, SessionPhase, SessionStateMachine,
-    StateMachineConfig, UsageStats, build_quick_ask_prompt, build_selection_command_prompt,
-    extract_learned_alias, run_pipeline_with_options, sanitize_polish_output,
-    save_config_to_toml_file, today_local_date_string, upsert_glossary_in_toml_file,
+    StateMachineConfig, UsageStats, build_draft_edit_prompt, build_quick_ask_prompt,
+    build_selection_command_prompt, extract_learned_alias, run_pipeline_with_options,
+    sanitize_polish_output, save_config_to_toml_file, today_local_date_string,
+    upsert_glossary_in_toml_file,
 };
 use miaotype_delivery::{DeliveryBackend, WindowRef};
 use miaotype_ipc::{IpcRequest, IpcResponse};
@@ -171,13 +172,24 @@ pub enum UiCommand {
         to: String,
     },
     DismissLearnSuggestion,
+    ToggleDraftVoiceEdit,
     SensitiveOrLock,
+}
+
+#[derive(Clone)]
+struct SavedBaseDraft {
+    draft: Draft,
+    start_window: Option<WindowRef>,
+    custom_hint: Option<String>,
+    is_quick_ask: bool,
+    initial_candidate: Option<String>,
 }
 
 #[derive(Clone)]
 enum CommandContext {
     Selection { selected_text: String },
     QuickAsk,
+    DraftEdit(SavedBaseDraft),
 }
 
 impl CommandContext {
@@ -185,6 +197,7 @@ impl CommandContext {
         match self {
             Self::Selection { .. } => "划词指令",
             Self::QuickAsk => "本地快问",
+            Self::DraftEdit(_) => "追说修改",
         }
     }
 }
@@ -585,6 +598,9 @@ impl DaemonRuntime {
                 };
                 self.ui_sink.send(snap);
             }
+            UiCommand::ToggleDraftVoiceEdit => {
+                let _ = self.trigger_draft_voice_edit();
+            }
             UiCommand::SensitiveOrLock => self.trigger_sensitive_or_lock(),
         }
     }
@@ -614,8 +630,11 @@ impl DaemonRuntime {
                     }
                     inner.preparing_started_at = None;
                     inner.start_window = None;
-                    if matches!(&inner.active_command, Some((sid, _)) if *sid == prep_sid) {
-                        inner.active_command = None;
+                    if matches!(&inner.active_command, Some((sid, _)) if *sid == prep_sid)
+                        && let Some((_, CommandContext::DraftEdit(base))) =
+                            inner.active_command.take()
+                    {
+                        restore_saved_draft(&mut inner, base, now);
                     }
                     apply_notice_actions(&mut inner, &err_actions, now);
                 } else {
@@ -899,6 +918,99 @@ impl DaemonRuntime {
         self.trigger_start_with_command(true, Some(ctx))
     }
 
+    fn trigger_draft_voice_edit(&self) -> IpcResponse {
+        let now = self.now_ms();
+        let (phase, is_editing_voice, has_local_polish, saved_base, status) = {
+            let inner = self.inner.lock().unwrap();
+            let editing_voice = matches!(
+                &inner.active_command,
+                Some((_, CommandContext::DraftEdit(_)))
+            );
+            let local_polish = inner.polish.is_some()
+                && inner
+                    .config
+                    .polish
+                    .as_ref()
+                    .is_some_and(|p| p.enabled && p.is_loopback_endpoint());
+            let base = inner
+                .state_machine
+                .pending_draft()
+                .cloned()
+                .map(|draft| SavedBaseDraft {
+                    draft,
+                    start_window: inner.start_window,
+                    custom_hint: inner.draft_custom_hint.clone(),
+                    is_quick_ask: inner.draft_is_quick_ask,
+                    initial_candidate: inner.draft_initial_candidate.clone(),
+                });
+            (
+                inner.state_machine.phase(),
+                editing_voice,
+                local_polish,
+                base,
+                inner.state_machine.snapshot(now),
+            )
+        };
+
+        if is_editing_voice && matches!(phase, SessionPhase::Recording | SessionPhase::Preparing) {
+            return self.trigger_stop();
+        }
+        if phase != SessionPhase::PendingDraft {
+            return IpcResponse::blocked(
+                Notice::Blocked(BlockedReason::Busy),
+                "no pending draft to revise",
+                Some(status),
+            );
+        }
+        let Some(base) = saved_base else {
+            return IpcResponse::blocked(
+                Notice::Blocked(BlockedReason::Busy),
+                "no pending draft to revise",
+                Some(status),
+            );
+        };
+        if self.session_locked.load(Ordering::Acquire) {
+            let snap = {
+                let mut inner = self.inner.lock().unwrap();
+                inner.draft_custom_hint = Some("会话已锁定，已拒绝录音".to_owned());
+                build_ui_snapshot(&inner, now, 0.0)
+            };
+            self.ui_sink.send(snap);
+            return IpcResponse::blocked(
+                Notice::Blocked(BlockedReason::SensitiveOrLocked),
+                "会话已锁定，已拒绝录音",
+                Some(status),
+            );
+        }
+        if !has_local_polish {
+            let msg = "追说修改仅支持本地整理模型";
+            let snap = {
+                let mut inner = self.inner.lock().unwrap();
+                inner.draft_custom_hint = Some(msg.to_owned());
+                build_ui_snapshot(&inner, now, 0.0)
+            };
+            self.ui_sink.send(snap);
+            return IpcResponse::blocked(
+                Notice::Blocked(BlockedReason::ModelNotReady),
+                msg,
+                Some(status),
+            );
+        }
+
+        // Discard current PendingDraft inside state machine so we can enter a clean new
+        // recording session; `base` preserves the full draft for lossless rollback.
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let _ = inner
+                .state_machine
+                .handle(Event::DraftDiscard { now_ms: now });
+            inner.expanded = false;
+            inner.draft_custom_hint = None;
+        }
+
+        self.trigger_start_with_command(true, Some(CommandContext::DraftEdit(base)))
+    }
+
     fn emit_notice_blocked(
         &self,
         notice: Notice,
@@ -1137,13 +1249,22 @@ impl DaemonRuntime {
                         });
                         inner.start_window = None;
                         inner.preparing_started_at = None;
-                        inner.active_command = None;
-                        apply_notice_actions(&mut inner, &err_actions, err_now);
-                        if is_device_missing {
-                            inner.transient_notice = Some((
-                                "指定麦克风不可用".to_owned(),
-                                err_now.saturating_add(NOTICE_DURATION_MS),
-                            ));
+                        if let Some((_, CommandContext::DraftEdit(base))) =
+                            inner.active_command.take()
+                        {
+                            restore_saved_draft(&mut inner, base, err_now);
+                            if is_device_missing {
+                                inner.draft_custom_hint = Some("指定麦克风不可用".to_owned());
+                            }
+                        } else {
+                            inner.active_command = None;
+                            apply_notice_actions(&mut inner, &err_actions, err_now);
+                            if is_device_missing {
+                                inner.transient_notice = Some((
+                                    "指定麦克风不可用".to_owned(),
+                                    err_now.saturating_add(NOTICE_DURATION_MS),
+                                ));
+                            }
                         }
                         (
                             build_ui_snapshot(&inner, err_now, 0.0),
@@ -1208,16 +1329,20 @@ impl DaemonRuntime {
             let mut inner = self.inner.lock().unwrap();
             let actions = inner.state_machine.handle(Event::Cancel { now_ms: now });
             let handle = inner.active_capture.take().map(|(_, h)| h);
-            inner.expanded = false;
-            inner.start_window = None;
-            inner.active_command = None;
             inner.preparing_started_at = None;
-            inner.draft_initial_candidate = None;
-            inner.draft_custom_hint = None;
-            inner.draft_is_quick_ask = false;
             inner.post_paste_watch = None;
             inner.learn_suggestion = None;
-            apply_notice_actions(&mut inner, &actions, now);
+            if let Some((_, CommandContext::DraftEdit(base))) = inner.active_command.take() {
+                restore_saved_draft(&mut inner, base, now);
+            } else {
+                inner.expanded = false;
+                inner.start_window = None;
+                inner.active_command = None;
+                inner.draft_initial_candidate = None;
+                inner.draft_custom_hint = None;
+                inner.draft_is_quick_ask = false;
+                apply_notice_actions(&mut inner, &actions, now);
+            }
             (handle, build_ui_snapshot(&inner, now, 0.0))
         };
         drop(handle);
@@ -1591,12 +1716,23 @@ impl DaemonRuntime {
                     let now = rt.now_ms();
                     let snap = {
                         let mut inner = rt.inner.lock().unwrap();
-                        let actions = inner.state_machine.handle(Event::ProcessingFailed {
-                            session_id,
-                            now_ms: now,
-                            error: SessionError::AudioDeviceError,
-                        });
-                        apply_notice_actions(&mut inner, &actions, now);
+                        if let Some((_, CommandContext::DraftEdit(base))) =
+                            take_matching_draft_edit(&mut inner, session_id)
+                        {
+                            let _ = inner.state_machine.handle(Event::ProcessingFailed {
+                                session_id,
+                                now_ms: now,
+                                error: SessionError::AudioDeviceError,
+                            });
+                            restore_saved_draft(&mut inner, base, now);
+                        } else {
+                            let actions = inner.state_machine.handle(Event::ProcessingFailed {
+                                session_id,
+                                now_ms: now,
+                                error: SessionError::AudioDeviceError,
+                            });
+                            apply_notice_actions(&mut inner, &actions, now);
+                        }
                         build_ui_snapshot(&inner, now, 0.0)
                     };
                     rt.ui_sink.send(snap);
@@ -1609,12 +1745,24 @@ impl DaemonRuntime {
                 let now = rt.now_ms();
                 let snap = {
                     let mut inner = rt.inner.lock().unwrap();
-                    let actions = inner.state_machine.handle(Event::ProcessingFailed {
-                        session_id,
-                        now_ms: now,
-                        error: SessionError::NoSpeechDetected,
-                    });
-                    apply_notice_actions(&mut inner, &actions, now);
+                    if let Some((_, CommandContext::DraftEdit(base))) =
+                        take_matching_draft_edit(&mut inner, session_id)
+                    {
+                        let _ = inner.state_machine.handle(Event::ProcessingFailed {
+                            session_id,
+                            now_ms: now,
+                            error: SessionError::NoSpeechDetected,
+                        });
+                        restore_saved_draft(&mut inner, base, now);
+                        inner.draft_custom_hint = Some("未检测到人声，已保留原草稿".to_owned());
+                    } else {
+                        let actions = inner.state_machine.handle(Event::ProcessingFailed {
+                            session_id,
+                            now_ms: now,
+                            error: SessionError::NoSpeechDetected,
+                        });
+                        apply_notice_actions(&mut inner, &actions, now);
+                    }
                     build_ui_snapshot(&inner, now, 0.0)
                 };
                 rt.ui_sink.send(snap);
@@ -1631,12 +1779,24 @@ impl DaemonRuntime {
                     let now = rt.now_ms();
                     let snap = {
                         let mut inner = rt.inner.lock().unwrap();
-                        let actions = inner.state_machine.handle(Event::ProcessingFailed {
-                            session_id,
-                            now_ms: now,
-                            error: SessionError::ModelError,
-                        });
-                        apply_notice_actions(&mut inner, &actions, now);
+                        if let Some((_, CommandContext::DraftEdit(base))) =
+                            take_matching_draft_edit(&mut inner, session_id)
+                        {
+                            let _ = inner.state_machine.handle(Event::ProcessingFailed {
+                                session_id,
+                                now_ms: now,
+                                error: SessionError::ModelError,
+                            });
+                            restore_saved_draft(&mut inner, base, now);
+                            inner.draft_custom_hint = Some("识别失败，已保留原草稿".to_owned());
+                        } else {
+                            let actions = inner.state_machine.handle(Event::ProcessingFailed {
+                                session_id,
+                                now_ms: now,
+                                error: SessionError::ModelError,
+                            });
+                            apply_notice_actions(&mut inner, &actions, now);
+                        }
                         build_ui_snapshot(&inner, now, 0.0)
                     };
                     rt.ui_sink.send(snap);
@@ -1691,9 +1851,71 @@ impl DaemonRuntime {
                 )
             };
 
-            // Separate track for selection voice commands and offline quick-ask:
+            // Separate track for selection voice commands, offline quick-ask, and draft voice edits:
             // strictly loopback-only and NEVER auto-pastes or overwrites user selections blindly.
             if let Some(cmd_ctx) = active_command {
+                if let CommandContext::DraftEdit(base) = cmd_ctx {
+                    if !polish_is_loopback || polish.is_none() {
+                        let now = rt.now_ms();
+                        let snap = {
+                            let mut inner = rt.inner.lock().unwrap();
+                            let _ = inner.state_machine.handle(Event::ProcessingFailed {
+                                session_id,
+                                now_ms: now,
+                                error: SessionError::ModelError,
+                            });
+                            restore_saved_draft(&mut inner, base, now);
+                            inner.draft_custom_hint = Some("追说修改仅支持本地整理模型".to_owned());
+                            build_ui_snapshot(&inner, now, 0.0)
+                        };
+                        rt.ui_sink.send(snap);
+                        return;
+                    }
+                    let provider = polish.unwrap();
+                    let base_text = base.draft.active_text().to_owned();
+                    let (sys_prompt, user_content) = build_draft_edit_prompt(&base_text, &asr_text);
+                    let cleaned = provider
+                        .run_chat(&sys_prompt, &user_content)
+                        .ok()
+                        .and_then(|resp| sanitize_polish_output(&resp.text, &base_text));
+
+                    if !rt.is_active_processing(session_id) {
+                        return;
+                    }
+                    let done_now = rt.now_ms();
+                    let snap = {
+                        let mut inner = rt.inner.lock().unwrap();
+                        if inner.state_machine.snapshot(done_now).active_session_id
+                            != Some(session_id)
+                        {
+                            return;
+                        }
+                        if let Some(revised_text) = cleaned {
+                            let mut updated = base.draft;
+                            // Preserve original_text (for Tab) and delivery_attempts (at-most-once auto paste).
+                            updated.candidate_text = revised_text;
+                            updated.showing_original = false;
+                            updated.editing = false;
+                            inner.state_machine.restore_pending_draft(updated, done_now);
+                            inner.start_window = base.start_window;
+                            inner.draft_custom_hint = base.custom_hint;
+                            inner.draft_is_quick_ask = base.is_quick_ask;
+                            inner.draft_initial_candidate = base.initial_candidate;
+                            inner.expanded = true;
+                        } else {
+                            let _ = inner.state_machine.handle(Event::ProcessingFailed {
+                                session_id,
+                                now_ms: done_now,
+                                error: SessionError::ModelError,
+                            });
+                            restore_saved_draft(&mut inner, base, done_now);
+                            inner.draft_custom_hint = Some("修订失败，已保留原草稿".to_owned());
+                        }
+                        build_ui_snapshot(&inner, done_now, 0.0)
+                    };
+                    rt.ui_sink.send(snap);
+                    return;
+                }
                 if !polish_is_loopback {
                     let now = rt.now_ms();
                     let snap = {
@@ -1748,6 +1970,7 @@ impl DaemonRuntime {
                         let (sys, user) = build_quick_ask_prompt(&asr_text);
                         (sys, user, asr_text, "本地快问 · ^C 复制".to_owned(), true)
                     }
+                    CommandContext::DraftEdit(_) => unreachable!("handled above"),
                 };
 
                 let cleaned = provider
@@ -1763,12 +1986,24 @@ impl DaemonRuntime {
                     let now = rt.now_ms();
                     let snap = {
                         let mut inner = rt.inner.lock().unwrap();
-                        let actions = inner.state_machine.handle(Event::ProcessingFailed {
-                            session_id,
-                            now_ms: now,
-                            error: SessionError::ModelError,
-                        });
-                        apply_notice_actions(&mut inner, &actions, now);
+                        if let Some((_, CommandContext::DraftEdit(base))) =
+                            take_matching_draft_edit(&mut inner, session_id)
+                        {
+                            let _ = inner.state_machine.handle(Event::ProcessingFailed {
+                                session_id,
+                                now_ms: now,
+                                error: SessionError::ModelError,
+                            });
+                            restore_saved_draft(&mut inner, base, now);
+                            inner.draft_custom_hint = Some("识别失败，已保留原草稿".to_owned());
+                        } else {
+                            let actions = inner.state_machine.handle(Event::ProcessingFailed {
+                                session_id,
+                                now_ms: now,
+                                error: SessionError::ModelError,
+                            });
+                            apply_notice_actions(&mut inner, &actions, now);
+                        }
                         build_ui_snapshot(&inner, now, 0.0)
                     };
                     rt.ui_sink.send(snap);
@@ -1933,6 +2168,32 @@ impl DaemonRuntime {
         let snap = inner.state_machine.snapshot(now);
         snap.phase == SessionPhase::Processing && snap.active_session_id == Some(session_id)
     }
+}
+
+fn take_matching_draft_edit(
+    inner: &mut RuntimeInner,
+    session_id: SessionId,
+) -> Option<(SessionId, CommandContext)> {
+    if matches!(
+        &inner.active_command,
+        Some((sid, CommandContext::DraftEdit(_))) if *sid == session_id
+    ) {
+        inner.active_command.take()
+    } else {
+        None
+    }
+}
+
+fn restore_saved_draft(inner: &mut RuntimeInner, base: SavedBaseDraft, now_ms: u64) {
+    inner
+        .state_machine
+        .restore_pending_draft(base.draft, now_ms);
+    inner.start_window = base.start_window;
+    inner.draft_custom_hint = base.custom_hint;
+    inner.draft_is_quick_ask = base.is_quick_ask;
+    inner.draft_initial_candidate = base.initial_candidate;
+    inner.expanded = true;
+    inner.preparing_started_at = None;
 }
 
 fn build_polish_provider(config: &Config) -> Option<Arc<dyn PolishProvider>> {

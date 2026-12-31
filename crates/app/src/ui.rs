@@ -619,6 +619,10 @@ pub fn run_gtk_loop<F, T>(
                     cb(UiCommand::ToggleView);
                     return glib::Propagation::Stop;
                 }
+                if mods.contains(ModifierType::ALT_MASK) && matches!(key, Key::r | Key::R) {
+                    cb(UiCommand::ToggleDraftVoiceEdit);
+                    return glib::Propagation::Stop;
+                }
                 if key == Key::Escape {
                     cb(UiCommand::Discard);
                     return glib::Propagation::Stop;
@@ -1240,6 +1244,14 @@ fn append_draft_action_controls(
         });
     }
     container.append(&learn_btn);
+
+    let voice_edit_btn = Button::with_label("追说");
+    voice_edit_btn.add_css_class("miao-btn-ghost");
+    voice_edit_btn.set_tooltip_text(Some("追说一句修改草稿 (Alt+R)"));
+    voice_edit_btn.set_valign(Align::Center);
+    let cb_voice_edit = Rc::clone(on_cmd);
+    voice_edit_btn.connect_clicked(move |_| cb_voice_edit(UiCommand::ToggleDraftVoiceEdit));
+    container.append(&voice_edit_btn);
 
     let toggle_btn = Button::with_label(if showing_original { "整理" } else { "原文" });
     toggle_btn.set_widget_name("miao-toggle-btn");

@@ -18,12 +18,12 @@ use gtk4::gdk::Texture;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, CssProvider, Entry,
-    HeaderBar, Image, Label, Orientation, PolicyType, PositionType, ProgressBar, Scale,
-    ScrolledWindow, SearchEntry, Stack, StackTransitionType, Switch,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, CssProvider,
+    DropDown, Entry, HeaderBar, Image, Label, Orientation, PolicyType, PositionType, ProgressBar,
+    Scale, ScrolledWindow, SearchEntry, Stack, StackTransitionType, StringList, Switch,
 };
 use miaotype_asr::{inspect_qwen3_asr_model_dir, probe_sherpa_runtime};
-use miaotype_audio::probe_audio_capability;
+use miaotype_audio::{AudioInputDevice, list_input_devices, probe_audio_capability};
 use miaotype_core::{
     Conciseness, Config, DEFAULT_RELEASES_API_URL, DownloadProgress, GITHUB_REPO_URL, ModelKind,
     ReleaseInfo, Tone, UpdateCheckResult, UpdateProgress, UsageStats, builtin_model_catalog,
@@ -1492,20 +1492,18 @@ fn build_shortcuts_page(
     deliv_card.append(&clip_row);
     page.append(&deliv_card);
 
-    // Bottom offline quick-ask card
-    let ask_card = GtkBox::new(Orientation::Horizontal, 12);
-    ask_card.add_css_class("miao-card");
-    let ask_title = Label::new(Some("本地离线快问"));
-    ask_title.add_css_class("miao-card-title");
-    ask_title.set_hexpand(true);
-    ask_title.set_halign(Align::Start);
-    ask_title.set_valign(Align::Center);
-    let ask_switch = Switch::new();
-    ask_switch.add_css_class("miao-switch");
-    ask_switch.set_valign(Align::Center);
-    ask_card.append(&ask_title);
-    ask_card.append(&ask_switch);
-    page.append(&ask_card);
+    // Bottom offline quick-ask & Portal global shortcuts card
+    let extra_card = GtkBox::new(Orientation::Vertical, 12);
+    extra_card.add_css_class("miao-card");
+    let (ask_row, ask_switch) = switch_row("本地离线快问", None);
+    let (portal_row, portal_switch) = switch_row("Portal 全局快捷键", None);
+    portal_row.set_tooltip_text(Some(
+        "通过 XDG GlobalShortcuts Portal 绑定切换快捷键（重启生效）",
+    ));
+    extra_card.append(&ask_row);
+    extra_card.append(&row_divider());
+    extra_card.append(&portal_row);
+    page.append(&extra_card);
 
     bind_bool_switch(
         &cmd_switch,
@@ -1547,6 +1545,14 @@ fn build_shortcuts_page(
         |c| c.features.offline_quick_ask_enabled,
         |c, v| c.features.offline_quick_ask_enabled = v,
     );
+    bind_bool_switch(
+        &portal_switch,
+        Rc::clone(&current_cfg),
+        Rc::clone(&syncing),
+        Rc::clone(&commit_config),
+        |c| c.features.global_shortcuts_portal_enabled,
+        |c, v| c.features.global_shortcuts_portal_enabled = v,
+    );
 
     let refresh: ConfigRefresh = Rc::new(move |cfg| {
         cmd_switch.set_active(cfg.features.selection_command_enabled);
@@ -1554,6 +1560,7 @@ fn build_shortcuts_page(
         expand_switch.set_active(cfg.auto_expand_draft);
         clip_switch.set_active(cfg.features.clipboard_learn_enabled);
         ask_switch.set_active(cfg.features.offline_quick_ask_enabled);
+        portal_switch.set_active(cfg.features.global_shortcuts_portal_enabled);
     });
 
     (page, refresh)
@@ -2603,6 +2610,58 @@ fn build_general_page(
     autostart_err.set_wrap(true);
     autostart_err.set_visible(false);
 
+    let (mpris_row, mpris_switch) = switch_row("录音时暂停媒体", None);
+    mpris_row.set_tooltip_text(Some("录音期间暂停播放中的媒体，结束后自动恢复"));
+    bind_bool_switch(
+        &mpris_switch,
+        Rc::clone(&current_cfg),
+        Rc::clone(&syncing),
+        Rc::clone(&commit_config),
+        |c| c.features.mpris_pause_enabled,
+        |c, v| c.features.mpris_pause_enabled = v,
+    );
+
+    let devices: Vec<AudioInputDevice> = if is_demo {
+        Vec::new()
+    } else {
+        list_input_devices()
+    };
+    let device_ids: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(vec![None]));
+    let model = StringList::new(&["系统默认"]);
+    for dev in &devices {
+        device_ids.borrow_mut().push(Some(dev.id.clone()));
+        model.append(&dev.description);
+    }
+    let mic_row = GtkBox::new(Orientation::Horizontal, 12);
+    let mic_lbl = Label::new(Some("输入麦克风"));
+    mic_lbl.add_css_class("miao-card-title");
+    mic_lbl.set_hexpand(true);
+    mic_lbl.set_halign(Align::Start);
+    mic_lbl.set_valign(Align::Center);
+    let mic_dropdown = DropDown::new(Some(model), Option::<gtk4::Expression>::None);
+    mic_dropdown.set_valign(Align::Center);
+    mic_dropdown.set_sensitive(!is_demo);
+    mic_row.append(&mic_lbl);
+    mic_row.append(&mic_dropdown);
+    {
+        let cfg_ref = Rc::clone(&current_cfg);
+        let syncing = Rc::clone(&syncing);
+        let commit = Rc::clone(&commit_config);
+        let ids = Rc::clone(&device_ids);
+        mic_dropdown.connect_selected_notify(move |dd| {
+            if syncing.get() || is_demo {
+                return;
+            }
+            let idx = dd.selected() as usize;
+            let chosen = ids.borrow().get(idx).cloned().flatten();
+            let mut next = cfg_ref.borrow().clone();
+            if next.audio_input_device != chosen {
+                next.audio_input_device = chosen;
+                commit(next);
+            }
+        });
+    }
+
     let (rec_row, rec_buttons) = build_duration_seg_row(
         "录音时长上限",
         &[30, 60, 120],
@@ -2644,6 +2703,10 @@ fn build_general_page(
 
     sys_card.append(&autostart_row);
     sys_card.append(&autostart_err);
+    sys_card.append(&row_divider());
+    sys_card.append(&mic_row);
+    sys_card.append(&row_divider());
+    sys_card.append(&mpris_row);
     sys_card.append(&row_divider());
     sys_card.append(&rec_row);
     sys_card.append(&row_divider());
@@ -3024,6 +3087,13 @@ fn build_general_page(
     let refresh: ConfigRefresh = Rc::new(move |cfg| {
         sync_duration_seg(&rec_buttons, cfg.recording_max_secs);
         sync_duration_seg(&ttl_buttons, cfg.draft_ttl_secs);
+        mpris_switch.set_active(cfg.features.mpris_pause_enabled);
+        let selected_idx = device_ids
+            .borrow()
+            .iter()
+            .position(|id| *id == cfg.audio_input_device)
+            .unwrap_or(0);
+        mic_dropdown.set_selected(selected_idx as u32);
         if is_demo {
             autostart_switch.set_sensitive(false);
             autostart_switch.set_active(false);

@@ -259,6 +259,19 @@ pub fn build_selection_command_prompt(selection: &str, instruction: &str) -> (St
     (system, user)
 }
 
+/// Build `(system_prompt, user_content)` for revising an existing draft via a spoken follow-up instruction.
+pub fn build_draft_edit_prompt(current_draft: &str, spoken_instruction: &str) -> (String, String) {
+    let system = "\
+你是用户的本地草稿修订助手。请仅根据 [修改指令] 对 [当前草稿] 做最小必要的修订。\n\
+要求：\n\
+1. 只输出修订后的草稿正文，不要添加解释、寒暄、前缀或外层代码块围栏。\n\
+2. 未被指令提及的事实、数字、单位、否定词、约束条件、专有名词与代码标识符必须原样保留。\n\
+3. 不要回答指令之外的无关问题，不要输出任何思考过程（如 <think> 标签）。"
+        .to_owned();
+    let user = format!("[当前草稿]\n{current_draft}\n\n[修改指令]\n{spoken_instruction}");
+    (system, user)
+}
+
 /// Build `(system_prompt, user_content)` for an offline local quick-ask query.
 pub fn build_quick_ask_prompt(question: &str) -> (String, String) {
     let system = "\
@@ -791,6 +804,17 @@ mod tests {
             out.degrade_reason(),
             Some(PolishDegradeReason::MissingApiKeyEnv)
         );
+    }
+
+    #[test]
+    fn build_draft_edit_prompt_separates_draft_and_instruction_with_safety_rules() {
+        let (sys, user) =
+            build_draft_edit_prompt("把超时改成 50 秒，不要碰 prod。", "改得更委婉一点");
+        assert!(sys.contains("只输出修订后的草稿正文"));
+        assert!(sys.contains("原样保留"));
+        assert!(sys.contains("<think>"));
+        assert!(user.contains("[当前草稿]\n把超时改成 50 秒，不要碰 prod。"));
+        assert!(user.contains("[修改指令]\n改得更委婉一点"));
     }
 
     #[test]
