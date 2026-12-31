@@ -39,11 +39,38 @@ window.miaotype-window {
     border-color: rgba(245, 158, 11, 0.45);
 }
 
+.miao-capsule.miao-recording {
+    padding: 6px 7px 6px 15px;
+    border-radius: 999px;
+    border-color: #393c4b;
+    background-color: #181a24;
+}
+.miao-recording .miao-label-mono {
+    color: #e1e3ef;
+    font-size: 13px;
+    font-weight: 500;
+}
+.miao-recording button {
+    padding: 0;
+    min-width: 30px;
+    min-height: 30px;
+    border-radius: 999px;
+    border: none;
+    box-shadow: none;
+    background-image: none;
+    transition: background-color 120ms ease;
+}
+button.miao-cancel { background-color: transparent; color: #a7aabc; }
+button.miao-cancel:hover { background-color: #422735; color: #ff98ab; }
+button.miao-finish { background-color: #bab2ff; color: #211d40; }
+button.miao-finish:hover { background-color: #d3ceff; }
+button.miao-finish:active { background-color: #9a8cf9; }
+
 .miao-dot-recording {
     background-color: #F43F5E;
     border-radius: 999px;
-    min-width: 11px;
-    min-height: 11px;
+    min-width: 8px;
+    min-height: 8px;
 }
 
 .miao-wave-bar {
@@ -113,7 +140,7 @@ window.miaotype-window {
 }
 
 .miao-draft-card-stacked {
-    min-width: 640px;
+    min-width: 0;
 }
 
 .miao-draft-card-risk {
@@ -178,7 +205,7 @@ button.miao-risk-tab-btn:hover {
 }
 
 .miao-draft-body {
-    padding: 13px 16px 11px 16px;
+    padding: 16px 22px 14px 22px;
 }
 
 .miao-draft-footer {
@@ -186,7 +213,7 @@ button.miao-risk-tab-btn:hover {
     background-color: rgba(255, 255, 255, 0.02);
     border-bottom-left-radius: 14px;
     border-bottom-right-radius: 14px;
-    padding: 8px 14px 8px 16px;
+    padding: 10px 14px 10px 20px;
 }
 
 .miao-mode-badge {
@@ -209,6 +236,12 @@ button.miao-risk-tab-btn:hover {
     color: #F8FAFC;
     font-size: 15px;
     caret-color: #A78BFA;
+}
+
+.miao-draft-body .miao-draft-textview,
+.miao-draft-body .miao-draft-textview text {
+    font-size: 16px;
+    color: #e7e9f2;
 }
 
 button.miao-btn-ghost {

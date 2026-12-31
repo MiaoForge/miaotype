@@ -76,6 +76,7 @@ pub(super) fn build_capsule_recording(
 ) -> (GtkBox, RecordingWidgets) {
     let pill = GtkBox::new(Orientation::Horizontal, 10);
     pill.add_css_class("miao-capsule");
+    pill.add_css_class("miao-recording");
     pill.set_valign(Align::Center);
 
     let dot = GtkBox::new(Orientation::Horizontal, 0);
@@ -110,24 +111,23 @@ pub(super) fn build_capsule_recording(
     timer.set_valign(Align::Center);
     pill.append(&timer);
 
-    // Explicit finish button (especially clear during follow-up draft voice edit).
-    let stop_btn = Button::with_label("完成");
-    stop_btn.add_css_class("miao-btn-ghost");
+    let actions = GtkBox::new(Orientation::Horizontal, 4);
+    let cancel_btn = Button::from_icon_name("window-close-symbolic");
+    cancel_btn.add_css_class("miao-cancel");
+    cancel_btn.set_tooltip_text(Some("取消并丢弃录音"));
+    cancel_btn.set_focusable(false);
+    let stop_btn = Button::from_icon_name("object-select-symbolic");
+    stop_btn.add_css_class("miao-finish");
     stop_btn.set_tooltip_text(Some("结束录音并开始处理"));
-    stop_btn.set_valign(Align::Center);
     stop_btn.set_focusable(false);
     let cb_stop = Rc::clone(on_cmd);
     stop_btn.connect_clicked(move |_| cb_stop(UiCommand::StopRecording));
-    pill.append(&stop_btn);
+    actions.append(&cancel_btn);
+    actions.append(&stop_btn);
+    pill.append(&actions);
 
-    let cancel_btn = Button::with_label("×");
-    cancel_btn.add_css_class("miao-btn-icon");
-    cancel_btn.set_tooltip_text(Some("取消"));
-    cancel_btn.set_valign(Align::Center);
-    cancel_btn.set_focusable(false);
     let cb = Rc::clone(on_cmd);
     cancel_btn.connect_clicked(move |_| cb(UiCommand::Cancel));
-    pill.append(&cancel_btn);
 
     (pill, RecordingWidgets { dot, bars, timer })
 }

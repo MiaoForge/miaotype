@@ -603,7 +603,8 @@ fn render_snapshot(
             *rec_widgets.borrow_mut() = None;
             active_can_paste.set(capabilities.can_paste);
             *active_suggested_alias.borrow_mut() = suggested_alias.clone();
-            let next_stacked = is_stacked_draft_layout(&text, &risk_summaries);
+            let next_stacked =
+                pending_hint.is_some() || is_stacked_draft_layout(&text, &risk_summaries);
             let already_expanded = last_kind.borrow().as_str() == "expanded";
             let needs_structural_rebuild = !already_expanded
                 || draft_layout_meta
@@ -757,6 +758,7 @@ mod tests {
             "今天先把接口超时改到 50 秒。",
             &[]
         ));
+        assert!(is_stacked_draft_layout(&"长".repeat(20), &[]));
         let exactly_38 = "a".repeat(38);
         assert!(!is_stacked_draft_layout(&exactly_38, &[]));
 

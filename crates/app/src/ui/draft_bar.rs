@@ -36,10 +36,16 @@ pub fn format_risk_drawer_reasons(risk_summaries: &[String]) -> String {
 
 /// Decide whether the expanded draft bar uses the stacked full-width card layout.
 ///
-/// Only clean single-line sentences up to 38 characters stay in the compact horizontal
-/// bar; anything with risk hints, newlines, or longer text switches to the stacked card.
+/// Budget for the compact text column, counting wide characters as two cells.
 pub fn is_stacked_draft_layout(text: &str, risk_summaries: &[String]) -> bool {
-    !risk_summaries.is_empty() || text.contains('\n') || text.chars().count() > 38
+    !risk_summaries.is_empty()
+        || text.contains('\n')
+        || text
+            .chars()
+            .take(39)
+            .map(|c| if c.is_ascii() { 1 } else { 2 })
+            .sum::<usize>()
+            > 38
 }
 
 /// Format the clickable Tab-toggle hint in the top risk strip.
@@ -197,7 +203,7 @@ pub(super) fn build_expanded_draft_bar(
     updating_buffer: &Rc<Cell<bool>>,
     active_suggested_alias: &Rc<RefCell<Option<(String, String)>>>,
 ) -> (GtkBox, TextView) {
-    let stacked = is_stacked_draft_layout(text, risk_summaries);
+    let stacked = pending_hint.is_some() || is_stacked_draft_layout(text, risk_summaries);
     let card = GtkBox::new(Orientation::Vertical, 0);
     card.add_css_class("miao-draft-card");
     if stacked {
@@ -218,9 +224,9 @@ pub(super) fn build_expanded_draft_bar(
     text_view.set_top_margin(2);
     text_view.set_bottom_margin(2);
     if stacked {
-        text_view.set_pixels_above_lines(2);
-        text_view.set_pixels_below_lines(4);
-        text_view.set_pixels_inside_wrap(3);
+        text_view.set_pixels_above_lines(3);
+        text_view.set_pixels_below_lines(6);
+        text_view.set_pixels_inside_wrap(7);
     }
     let buffer = text_view.buffer();
     updating_buffer.set(true);
@@ -302,6 +308,12 @@ pub(super) fn build_expanded_draft_bar(
         }
 
         // Full-width editable body spanning the entire card.
+        // Keep the controls outside the scrolling text and leave desktop margins.
+        let (width, height) = gtk4::gdk::Display::default()
+            .and_then(|display| display.monitors().item(0))
+            .and_then(|m| m.downcast::<gtk4::gdk::Monitor>().ok())
+            .map(|m| (m.geometry().width(), m.geometry().height()))
+            .unwrap_or((1280, 800));
         let body = GtkBox::new(Orientation::Vertical, 0);
         body.add_css_class("miao-draft-body");
         let scroller = ScrolledWindow::builder()
@@ -309,12 +321,12 @@ pub(super) fn build_expanded_draft_bar(
             .vscrollbar_policy(PolicyType::Automatic)
             .propagate_natural_width(false)
             .propagate_natural_height(true)
-            .min_content_width(608)
             .min_content_height(30)
-            .max_content_height(184)
+            .max_content_height((height * 45 / 100).clamp(160, 420))
             .hexpand(true)
             .child(&text_view)
             .build();
+        scroller.set_width_request((width - 112).clamp(480, 776));
         body.append(&scroller);
         card.append(&body);
 
@@ -353,6 +365,9 @@ pub(super) fn build_expanded_draft_bar(
         hint_label.add_css_class("miao-hint-muted");
         hint_label.set_valign(Align::Center);
         hint_label.set_visible(pending_hint.is_some());
+        hint_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        hint_label.set_xalign(0.0);
+        hint_label.set_hexpand(true);
         info_group.append(&hint_label);
 
         let actions = GtkBox::new(Orientation::Horizontal, 7);
@@ -404,13 +419,6 @@ pub(super) fn build_expanded_draft_bar(
             .child(&text_view)
             .build();
         row.append(&scroller);
-
-        let hint_label = Label::new(pending_hint);
-        hint_label.set_widget_name("miao-pending-hint-label");
-        hint_label.add_css_class("miao-hint-muted");
-        hint_label.set_valign(Align::Center);
-        hint_label.set_visible(pending_hint.is_some());
-        row.append(&hint_label);
 
         append_draft_action_controls(
             &row,
