@@ -11,6 +11,7 @@ import { OverviewPage } from "./pages/OverviewPage";
 import { ShortcutsPage } from "./pages/ShortcutsPage";
 import { StylePage } from "./pages/StylePage";
 import type {
+  ModelDownloadProgressPayload,
   ReloadStatus,
   SettingsDto,
   SettingsOverviewDto,
@@ -30,9 +31,17 @@ export function App() {
   const [overview, setOverview] = useState<SettingsOverviewDto | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
+  const [mirrorFirst, setMirrorFirst] = useState(false);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<
+    Record<string, ModelDownloadProgressPayload>
+  >({});
+  const [downloadErrors, setDownloadErrors] = useState<Record<string, string>>({});
   const toastTimerRef = useRef<number | null>(null);
   const saveQueueRef = useRef<SerialSaveQueue | null>(null);
   const mainScrollRef = useRef<HTMLDivElement | null>(null);
+  const overviewRef = useRef<SettingsOverviewDto | null>(null);
+  overviewRef.current = overview;
 
   // Reset shared scroll container strictly when switching pages;
   // in-page updates preserve the user's current scroll position.
@@ -55,12 +64,42 @@ export function App() {
 
   const refreshOverview = useCallback(async () => {
     try {
-      const next = await settingsApi.getOverview();
+      const [cfg, next] = await Promise.all([
+        settingsApi.getSettings(),
+        settingsApi.getOverview(),
+      ]);
+      saveQueueRef.current = createSerialSaveQueue(cfg, (candidate, glossaryOnly, base) =>
+        settingsApi.saveSettings(toSettingsPatch(candidate), glossaryOnly, toSettingsPatch(base)),
+      );
+      setSettings(cfg);
       setOverview(next);
     } catch (err) {
       showToast("err", err instanceof Error ? err.message : String(err));
     }
   }, [showToast]);
+
+  // Keep model download progress listener mounted across page switches so
+  // leaving and returning to "本地模型" preserves live progress.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let active = true;
+    void settingsApi
+      .listenDownloadProgress((payload) => {
+        if (!active) return;
+        setDownloadProgress((prev) => ({ ...prev, [payload.id]: payload }));
+      })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -128,6 +167,35 @@ export function App() {
     [showToast],
   );
 
+  const handleStartModelDownload = useCallback(
+    async (id: string) => {
+      if (downloadingId) return;
+      setDownloadingId(id);
+      setDownloadErrors((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      try {
+        const res = await settingsApi.startModelDownload(id, mirrorFirst);
+        const curAsrState = overviewRef.current?.asr.state;
+        const needsAsrDir = curAsrState !== "ready" && curAsrState !== "files_present";
+        if (res.auto_configured_asr && needsAsrDir) {
+          await commitSettings((prev) => ({ ...prev, model_dir: res.installed_path }), false);
+        }
+        await refreshOverview();
+        showToast("ok", "下载完成");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setDownloadErrors((prev) => ({ ...prev, [id]: msg }));
+        showToast("err", `下载失败：${msg}`);
+      } finally {
+        setDownloadingId(null);
+      }
+    },
+    [downloadingId, mirrorFirst, commitSettings, refreshOverview, showToast],
+  );
+
   if (loadError || !settings || !stats || !overview) {
     return (
       <div className="app-shell settings-startup" data-tauri-drag-region>
@@ -189,6 +257,12 @@ export function App() {
             <ModelsPage
               settings={settings}
               overview={overview}
+              mirrorFirst={mirrorFirst}
+              onMirrorFirstChange={setMirrorFirst}
+              downloadingId={downloadingId}
+              progress={downloadProgress}
+              errors={downloadErrors}
+              onStartDownload={handleStartModelDownload}
               onUpdate={(m) => commitSettings(m, false)}
               onRefreshOverview={refreshOverview}
             />

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Divider, PageCard, StatusDot, ToggleSwitch } from "../components/Controls";
 import { CheckIcon } from "../components/Icons";
 import { settingsApi } from "../lib/api";
@@ -13,6 +13,12 @@ import type {
 interface ModelsPageProps {
   settings: SettingsDto;
   overview: SettingsOverviewDto;
+  mirrorFirst: boolean;
+  onMirrorFirstChange: (value: boolean) => void;
+  downloadingId: string | null;
+  progress: Record<string, ModelDownloadProgressPayload>;
+  errors: Record<string, string>;
+  onStartDownload: (id: string) => Promise<void>;
   onUpdate: (mutator: (prev: SettingsDto) => SettingsDto) => Promise<void> | void;
   onRefreshOverview: () => Promise<void>;
 }
@@ -20,53 +26,17 @@ interface ModelsPageProps {
 export function ModelsPage({
   settings,
   overview,
+  mirrorFirst,
+  onMirrorFirstChange,
+  downloadingId,
+  progress,
+  errors,
+  onStartDownload,
   onUpdate,
   onRefreshOverview,
 }: ModelsPageProps) {
-  const [mirrorFirst, setMirrorFirst] = useState(false);
-  const [downloadingId, setDownloadingId] = useState<string | null>(null);
-  const [progress, setProgress] = useState<Record<string, ModelDownloadProgressPayload>>({});
-  const [errors, setErrors] = useState<Record<string, string>>({});
   const [llmBusy, setLlmBusy] = useState(false);
   const [llmError, setLlmError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    void settingsApi.listenDownloadProgress((payload) => {
-      setProgress((prev) => ({ ...prev, [payload.id]: payload }));
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => {
-      unlisten?.();
-    };
-  }, []);
-
-  const handleDownload = async (id: string) => {
-    if (downloadingId) return;
-    setDownloadingId(id);
-    setErrors((prev) => {
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
-    try {
-      const res = await settingsApi.startModelDownload(id, mirrorFirst);
-      const needsAsrDir =
-        overview.asr.state !== "ready" && overview.asr.state !== "files_present";
-      if (res.auto_configured_asr && needsAsrDir) {
-        await onUpdate((prev) => ({ ...prev, model_dir: res.installed_path }));
-      }
-      await onRefreshOverview();
-    } catch (err) {
-      setErrors((prev) => ({
-        ...prev,
-        [id]: err instanceof Error ? err.message : String(err),
-      }));
-    } finally {
-      setDownloadingId(null);
-    }
-  };
 
   const handleToggleLocalLlm = async () => {
     if (llmBusy) return;
@@ -216,7 +186,7 @@ export function ModelsPage({
                         type="button"
                         className="btn btn-accent btn-download"
                         disabled={Boolean(downloadingId)}
-                        onClick={() => void handleDownload(model.id)}
+                        onClick={() => void onStartDownload(model.id)}
                       >
                         {isBusy ? "下载中…" : "下载"}
                       </button>
@@ -249,7 +219,7 @@ export function ModelsPage({
             <input
               type="checkbox"
               checked={mirrorFirst}
-              onChange={(e) => setMirrorFirst(e.target.checked)}
+              onChange={(e) => onMirrorFirstChange(e.target.checked)}
             />
             <span>优先镜像</span>
           </label>
@@ -289,7 +259,7 @@ export function ModelsPage({
                       type="button"
                       className="btn btn-accent btn-download"
                       disabled={Boolean(downloadingId)}
-                      onClick={() => void handleDownload(model.id)}
+                      onClick={() => void onStartDownload(model.id)}
                     >
                       {isBusy ? "下载中…" : "下载"}
                     </button>
