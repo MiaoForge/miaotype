@@ -10,10 +10,11 @@ use miaotype_audio::{
 };
 use miaotype_core::{
     Action, BlockedReason, DEFAULT_AUTO_PROMOTE_THRESHOLD, DeliveryPlan, Event, Notice,
-    RiskAssessment, SessionError, SessionId, SessionPhase, assess_risk, build_draft_edit_prompt,
-    build_quick_ask_prompt, build_selection_command_prompt, extract_learned_aliases_from_snippet,
-    run_pipeline_with_options, sanitize_polish_output, today_local_date_string,
-    upsert_glossary_in_toml_file,
+    RiskAssessment, SessionError, SessionId, SessionPhase, StyleExample, assess_risk,
+    build_draft_edit_prompt, build_quick_ask_prompt, build_selection_command_prompt,
+    extract_learned_aliases_from_snippet, extract_removed_fillers, is_safe_auto_style_example,
+    run_pipeline_with_options, sanitize_polish_output, save_config_to_toml_file,
+    today_local_date_string, upsert_glossary_in_toml_file,
 };
 use miaotype_ipc::IpcResponse;
 
@@ -151,6 +152,7 @@ impl DaemonRuntime {
         // Re-verify `watch_id`, lock state, and Idle phase under the lock so late probes can
         // NEVER resurrect a suggestion after cancel, lock-screen, or a newer session.
         let mut promoted_to_save: Vec<(Option<std::path::PathBuf>, String, String)> = Vec::new();
+        let mut style_cfg_to_save: Option<(std::path::PathBuf, miaotype_core::Config)> = None;
         let mut learning_to_save: Option<(std::path::PathBuf, miaotype_core::LearningStore)> = None;
         if let Some((
             probe_watch_id,
@@ -221,7 +223,9 @@ impl DaemonRuntime {
                 }
             } else if let Some(edited) = observed_edited {
                 let pairs = extract_learned_aliases_from_snippet(&pasted_text, &edited);
-                if !pairs.is_empty() {
+                let removed_fillers = extract_removed_fillers(&pasted_text, &edited);
+                let style_candidate = is_safe_auto_style_example(&pasted_text, &edited);
+                if !pairs.is_empty() || !removed_fillers.is_empty() || style_candidate {
                     let mut inner = self.inner.lock().unwrap();
                     let watch_still_valid = inner
                         .post_paste_watch
@@ -235,6 +239,7 @@ impl DaemonRuntime {
                         let mut first_suggestion: Option<(String, String)> = None;
                         let mut promoted_labels: Vec<String> = Vec::new();
                         let mut learning_dirty = false;
+                        let mut style_dirty = false;
 
                         for (from, to) in pairs {
                             let already_mapped =
@@ -266,6 +271,52 @@ impl DaemonRuntime {
                             }
                         }
 
+                        for filler in removed_fillers {
+                            if inner
+                                .config
+                                .style
+                                .remove_fillers
+                                .iter()
+                                .any(|f| f == &filler)
+                            {
+                                continue;
+                            }
+                            learning_dirty = true;
+                            if inner
+                                .learning
+                                .record_removed_filler(&filler, DEFAULT_AUTO_PROMOTE_THRESHOLD)
+                                && inner.config.style.remove_fillers.len() < 20
+                            {
+                                inner.config.style.remove_fillers.push(filler);
+                                style_dirty = true;
+                            }
+                        }
+
+                        if style_candidate {
+                            let spoken = pasted_text.trim().to_owned();
+                            let polished = edited.trim().to_owned();
+                            let dup = inner
+                                .config
+                                .style
+                                .examples
+                                .iter()
+                                .any(|e| e.spoken == spoken || e.polished == polished);
+                            if !dup {
+                                if inner.config.style.examples.len() >= 5 {
+                                    inner.config.style.examples.remove(0);
+                                }
+                                inner
+                                    .config
+                                    .style
+                                    .examples
+                                    .push(StyleExample { spoken, polished });
+                                style_dirty = true;
+                            }
+                        }
+
+                        if style_dirty && let Some(path) = inner.config_path.clone() {
+                            style_cfg_to_save = Some((path, inner.config.clone()));
+                        }
                         if learning_dirty && let Some(path) = inner.learning_path.clone() {
                             learning_to_save = Some((path, inner.learning.clone()));
                         }
@@ -282,6 +333,9 @@ impl DaemonRuntime {
                     }
                 }
             }
+        }
+        if let Some((path, cfg)) = style_cfg_to_save {
+            let _ = save_config_to_toml_file(&path, &cfg);
         }
         for (cfg_path, from, to) in promoted_to_save {
             if let Some(path) = cfg_path.as_deref() {

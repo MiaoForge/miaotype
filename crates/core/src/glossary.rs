@@ -1101,6 +1101,97 @@ pub fn extract_learned_aliases_from_snippet(
     Vec::new()
 }
 
+/// Detect spoken filler words that the user explicitly deleted between `before` and `after`.
+pub fn extract_removed_fillers(before: &str, after: &str) -> Vec<String> {
+    const CANDIDATE_FILLERS: &[&str] = &[
+        "就是说",
+        "然后的话",
+        "怎么说呢",
+        "其实吧",
+        "反正就是",
+        "那个什么",
+        "也就是说",
+        "基本上就是",
+        "然后",
+        "就是",
+        "那个",
+        "其实",
+        "反正",
+        "对吧",
+        "是吧",
+    ];
+    if before == after || before.trim().is_empty() || after.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut removed = Vec::new();
+    for &filler in CANDIDATE_FILLERS {
+        let before_cnt = before.matches(filler).count();
+        let after_cnt = after.matches(filler).count();
+        if before_cnt > after_cnt {
+            // Avoid double-counting a shorter filler when a longer one containing it was already recorded.
+            if !removed
+                .iter()
+                .any(|existing: &String| existing.contains(filler))
+            {
+                removed.push(filler.to_owned());
+            }
+        }
+    }
+    removed
+}
+
+/// Return `true` when `(spoken, edited)` is a safe, moderate stylistic edit suitable
+/// for automatic few-shot style learning (no URLs/paths/long numbers, risk-clear,
+/// and neither trivial nor a full rewrite).
+pub fn is_safe_auto_style_example(spoken: &str, edited: &str) -> bool {
+    let s = spoken.trim();
+    let e = edited.trim();
+    if s.is_empty() || e.is_empty() || s == e {
+        return false;
+    }
+    let s_chars = s.chars().count();
+    let e_chars = e.chars().count();
+    if !(12..=120).contains(&s_chars) || !(10..=120).contains(&e_chars) {
+        return false;
+    }
+    // Skip anything that looks like a URL, file path, email, token, or multi-line block.
+    for text in [s, e] {
+        if text.contains('\n')
+            || text.contains("://")
+            || text.contains('@')
+            || text.contains('/')
+            || text.contains('\\')
+        {
+            return false;
+        }
+        // Skip strings containing long digit sequences (phone numbers, IDs, ports).
+        let mut digit_run = 0usize;
+        for ch in text.chars() {
+            if ch.is_ascii_digit() {
+                digit_run += 1;
+                if digit_run >= 5 {
+                    return false;
+                }
+            } else {
+                digit_run = 0;
+            }
+        }
+    }
+    // Must not introduce any semantic risk (negation/number/unit/identifier change).
+    if crate::risk::assess_risk(s, e).is_flagged() {
+        return false;
+    }
+    // Must be a genuine stylistic adjustment (not a single typo and not a complete rewrite).
+    let s_toks = tokenize_for_alias_diff(s);
+    let e_toks = tokenize_for_alias_diff(e);
+    if s_toks.is_empty() || e_toks.is_empty() {
+        return false;
+    }
+    let shared = e_toks.iter().filter(|t| s_toks.contains(t)).count();
+    let overlap_pct = shared.saturating_mul(100) / s_toks.len().max(e_toks.len());
+    (55..=92).contains(&overlap_pct)
+}
+
 fn is_list_sep(ch: char) -> bool {
     matches!(ch, '，' | '、' | '：' | ':' | ' ' | '\t')
 }
@@ -1646,5 +1737,27 @@ mod tests {
 
         // Negation flip must never be learned as an alias.
         assert!(extract_learned_aliases("不要修改这个文件", "要修改这个文件").is_empty());
+
+        // Automatic filler removal extraction.
+        let fillers = extract_removed_fillers(
+            "就是说然后的话我觉得这个功能挺好用的",
+            "我觉得这个功能挺好用的",
+        );
+        assert!(fillers.contains(&"就是说".to_owned()));
+        assert!(fillers.contains(&"然后的话".to_owned()));
+
+        // Safe auto style example accepts moderate stylistic tweaks, rejects sensitive/risky edits.
+        assert!(is_safe_auto_style_example(
+            "就是说我觉得今天先把测试全部跑通了然后再发布吧",
+            "我觉得今天先把测试跑通再发布吧。"
+        ));
+        assert!(!is_safe_auto_style_example(
+            "打开 https://example.com 检查接口状态",
+            "打开 https://example.com 检查状态"
+        ));
+        assert!(!is_safe_auto_style_example(
+            "把超时改成 15 秒不要碰 prod 环境",
+            "把超时改成 50 秒碰 prod 环境"
+        ));
     }
 }

@@ -39,6 +39,8 @@ pub struct LearningStore {
     #[serde(default)]
     pub candidates: BTreeMap<String, CandidateEntry>,
     #[serde(default)]
+    pub filler_removals: BTreeMap<String, u32>,
+    #[serde(default)]
     pub term_usage: BTreeMap<String, TermUsage>,
     #[serde(default)]
     pub ignored_pairs: Vec<(String, String)>,
@@ -159,6 +161,23 @@ impl LearningStore {
             self.record_term_hit(to, now_ms);
         } else if self.candidates.len() > MAX_CANDIDATES {
             self.prune_oldest_candidate();
+        }
+        promoted
+    }
+
+    /// Record a user deleting a spoken filler word. Returns `true` when the count
+    /// reaches `promote_threshold` and the filler should be added to `style.remove_fillers`.
+    pub fn record_removed_filler(&mut self, filler: &str, promote_threshold: u32) -> bool {
+        let trimmed = filler.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let threshold = promote_threshold.max(1);
+        let entry = self.filler_removals.entry(trimmed.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        let promoted = *entry >= threshold;
+        if promoted {
+            self.filler_removals.remove(trimmed);
         }
         promoted
     }

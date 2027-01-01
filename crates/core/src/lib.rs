@@ -18,7 +18,7 @@ pub use config::{
 };
 pub use glossary::{
     Layer1Output, apply_layer1, extract_learned_alias, extract_learned_aliases,
-    extract_learned_aliases_from_snippet,
+    extract_learned_aliases_from_snippet, extract_removed_fillers, is_safe_auto_style_example,
 };
 pub use learning::{
     CandidateEntry, DEFAULT_AUTO_PROMOTE_THRESHOLD, LearningStore, TermUsage, default_learning_path,
