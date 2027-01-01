@@ -14,6 +14,8 @@ import type {
   SettingsOverviewDto,
   SettingsPatchDto,
   UpdateCheckDto,
+  UpdateInstallResultDto,
+  UpdateProgressPayload,
   UsageStatsDto,
 } from "../types/settings";
 
@@ -281,10 +283,29 @@ export const settingsApi = {
         status: "up_to_date",
         latest_version: null,
         release_url: null,
+        can_self_update: false,
         message: "预览模式跳过联网检查",
       };
     }
     return invoke<UpdateCheckDto>("check_for_updates");
+  },
+
+  async installUpdate(): Promise<UpdateInstallResultDto> {
+    if (!isTauriRuntime()) {
+      throw new Error("预览模式不支持自动安装更新");
+    }
+    return invoke<UpdateInstallResultDto>("install_update");
+  },
+
+  async listenUpdateProgress(
+    cb: (payload: UpdateProgressPayload) => void,
+  ): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) {
+      return () => {};
+    }
+    return listen<UpdateProgressPayload>("app-update-progress", (ev) => {
+      cb(ev.payload);
+    });
   },
 
   async runDiagnostics(): Promise<PlatformCapabilityReportDto> {

@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 
 use miaotype_audio::{AudioCapture, AudioEvent, SystemAudioCapture};
 use miaotype_core::{
-    GITHUB_REPO_URL, ModelKind, UsageStats, builtin_model_catalog, default_models_dir,
-    default_stats_path, download_model,
+    DEFAULT_RELEASES_API_URL, GITHUB_REPO_URL, ModelKind, UpdateCheckResult, UsageStats,
+    builtin_model_catalog, check_latest_release, default_install_dir, default_models_dir,
+    default_stats_path, default_update_staging_root, download_and_install_update, download_model,
 };
 use tauri::Emitter;
 
@@ -27,15 +28,22 @@ use config_store::{
 use dto::{
     AudioDevicesResultDto, AutostartStatusDto, LocalLlmServiceDto, MicTestResultDto,
     ModelDownloadResultDto, SaveSettingsResultDto, SettingsDto, SettingsOverviewDto,
-    SettingsPatchDto, UpdateCheckDto, UsageStatsDto,
+    SettingsPatchDto, UpdateCheckDto, UpdateInstallResultDto, UsageStatsDto,
 };
 use probes::{
     check_updates, probe_asr_status, probe_audio_devices, probe_autostart_status,
     probe_capabilities, probe_daemon_status, probe_local_llm_service, probe_models_catalog,
-    probe_portal_status, set_autostart_enabled,
+    probe_portal_status, restart_daemon_systemd_if_active, set_autostart_enabled,
     start_local_llm_service as start_local_llm_service_impl,
     stop_local_llm_service as stop_local_llm_service_impl,
 };
+
+#[derive(Clone, serde::Serialize)]
+struct UpdateProgressPayload {
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    stage: String,
+}
 
 #[derive(Clone, serde::Serialize)]
 struct DownloadProgressPayload {
@@ -186,6 +194,56 @@ async fn stop_local_llm_service() -> Result<LocalLlmServiceDto, String> {
 #[tauri::command]
 async fn check_for_updates() -> Result<UpdateCheckDto, String> {
     run_blocking(|| Ok(check_updates())).await
+}
+
+#[tauri::command]
+async fn install_update(app: tauri::AppHandle) -> Result<UpdateInstallResultDto, String> {
+    run_blocking(move || {
+        let current = env!("CARGO_PKG_VERSION");
+        let release = match check_latest_release(current, DEFAULT_RELEASES_API_URL)? {
+            UpdateCheckResult::UpdateAvailable { release, .. } => release,
+            UpdateCheckResult::UpToDate { .. } => {
+                return Err("当前已是最新版本".to_owned());
+            }
+            UpdateCheckResult::NoReleasePublished { .. } => {
+                return Err("暂无可下载的发布版本".to_owned());
+            }
+        };
+        let install_dir = default_install_dir();
+        let staging_root = default_update_staging_root();
+        let app_handle = app.clone();
+        let applied =
+            download_and_install_update(&release, &install_dir, &staging_root, move |p| {
+                let _ = app_handle.emit(
+                    "app-update-progress",
+                    UpdateProgressPayload {
+                        downloaded_bytes: p.downloaded_bytes,
+                        total_bytes: p.total_bytes.unwrap_or(0),
+                        stage: p.stage.to_owned(),
+                    },
+                );
+            })?;
+        let restarted_daemon = restart_daemon_systemd_if_active();
+        let message = if restarted_daemon {
+            format!(
+                "已更新至 v{} 并重启守护进程，重开设置窗口即可使用新版本",
+                applied.version
+            )
+        } else {
+            format!(
+                "已更新至 v{}（安装于 {}），重启 miaotyped 与设置窗口生效",
+                applied.version,
+                applied.install_dir.display()
+            )
+        };
+        Ok(UpdateInstallResultDto {
+            version: applied.version,
+            install_dir: applied.install_dir.to_string_lossy().into_owned(),
+            restarted_daemon,
+            message,
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -433,6 +491,7 @@ pub fn run() {
             start_local_llm_service,
             stop_local_llm_service,
             check_for_updates,
+            install_update,
             run_diagnostics,
             run_mic_test,
             stop_mic_test,

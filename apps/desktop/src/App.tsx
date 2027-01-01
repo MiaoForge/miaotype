@@ -16,6 +16,8 @@ import type {
   SettingsDto,
   SettingsOverviewDto,
   SettingsPageId,
+  UpdateCheckDto,
+  UpdateProgressPayload,
   UsageStatsDto,
 } from "./types/settings";
 
@@ -53,6 +55,12 @@ export function App() {
     Record<string, ModelDownloadProgressPayload>
   >({});
   const [downloadErrors, setDownloadErrors] = useState<Record<string, string>>({});
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckDto | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressPayload | null>(null);
+  const [updateResultMsg, setUpdateResultMsg] = useState<string | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const saveQueueRef = useRef<SerialSaveQueue | null>(null);
   const mainScrollRef = useRef<HTMLDivElement | null>(null);
@@ -94,10 +102,10 @@ export function App() {
     }
   }, [showToast]);
 
-  // Keep model download progress listener mounted across page switches so
-  // leaving and returning to "本地模型" preserves live progress.
+  // Keep model download & app update progress listeners mounted across page switches.
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
+    let unlistenModel: (() => void) | undefined;
+    let unlistenUpdate: (() => void) | undefined;
     let active = true;
     void settingsApi
       .listenDownloadProgress((payload) => {
@@ -106,14 +114,36 @@ export function App() {
       })
       .then((fn) => {
         if (active) {
-          unlisten = fn;
+          unlistenModel = fn;
         } else {
           fn();
         }
       });
+    void settingsApi
+      .listenUpdateProgress((payload) => {
+        if (!active) return;
+        setUpdateProgress(payload);
+      })
+      .then((fn) => {
+        if (active) {
+          unlistenUpdate = fn;
+        } else {
+          fn();
+        }
+      });
+    // Silently check for updates in the background on settings open (never shows error toast).
+    void settingsApi
+      .checkForUpdates()
+      .then((info) => {
+        if (active && info.status === "update_available") {
+          setUpdateInfo(info);
+        }
+      })
+      .catch(() => {});
     return () => {
       active = false;
-      unlisten?.();
+      unlistenModel?.();
+      unlistenUpdate?.();
     };
   }, []);
 
@@ -212,6 +242,42 @@ export function App() {
     [downloadingId, mirrorFirst, commitSettings, refreshOverview, showToast],
   );
 
+  const handleCheckUpdates = useCallback(async () => {
+    if (updateChecking || updateInstalling) return;
+    setUpdateChecking(true);
+    setUpdateError(null);
+    try {
+      const info = await settingsApi.checkForUpdates();
+      setUpdateInfo(info);
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUpdateChecking(false);
+    }
+  }, [updateChecking, updateInstalling]);
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (updateInstalling) return;
+    setUpdateInstalling(true);
+    setUpdateError(null);
+    setUpdateResultMsg(null);
+    setUpdateProgress({ downloaded_bytes: 0, total_bytes: 0, stage: "准备下载更新…" });
+    try {
+      const res = await settingsApi.installUpdate();
+      setUpdateResultMsg(res.message);
+      setUpdateInfo((prev) =>
+        prev ? { ...prev, status: "up_to_date", can_self_update: false, message: `已更新至 v${res.version}` } : prev,
+      );
+      showToast("ok", `已更新至 v${res.version}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setUpdateError(msg);
+      showToast("err", `更新失败：${msg}`);
+    } finally {
+      setUpdateInstalling(false);
+    }
+  }, [updateInstalling, showToast]);
+
   if (loadError || !settings || !stats || !overview) {
     return (
       <div className="app-shell settings-startup" data-tauri-drag-region>
@@ -237,6 +303,7 @@ export function App() {
         isFullyOffline={settings.is_fully_offline}
         asrState={overview.asr.state}
         daemonOnline={overview.daemon.online}
+        hasUpdate={updateInfo?.status === "update_available"}
       />
 
       <main className="main-area">
@@ -287,6 +354,14 @@ export function App() {
             <GeneralPage
               settings={settings}
               overview={overview}
+              updateInfo={updateInfo}
+              updateChecking={updateChecking}
+              updateInstalling={updateInstalling}
+              updateProgress={updateProgress}
+              updateResultMsg={updateResultMsg}
+              updateError={updateError}
+              onCheckUpdates={handleCheckUpdates}
+              onInstallUpdate={handleInstallUpdate}
               onUpdate={(m) => commitSettings(m, false)}
               onRefreshOverview={refreshOverview}
             />

@@ -324,6 +324,16 @@ pub struct UpdateCheckDto {
     pub status: String, // "up_to_date" | "update_available" | "no_release" | "error"
     pub latest_version: Option<String>,
     pub release_url: Option<String>,
+    pub can_self_update: bool,
+    pub message: String,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateInstallResultDto {
+    pub version: String,
+    pub install_dir: String,
+    pub restarted_daemon: bool,
     pub message: String,
 }
 
@@ -406,6 +416,7 @@ fn desktop_bindings() {
         AutostartStatusDto,
         LocalLlmServiceDto,
         UpdateCheckDto,
+        UpdateInstallResultDto,
         MicTestResultDto,
         SettingsOverviewDto
     );

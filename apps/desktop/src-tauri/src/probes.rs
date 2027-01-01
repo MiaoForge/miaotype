@@ -555,12 +555,14 @@ pub fn stop_local_llm_service() -> Result<LocalLlmServiceDto, String> {
 
 pub fn check_updates() -> UpdateCheckDto {
     let current = env!("CARGO_PKG_VERSION").to_owned();
+    let can_self_update = cfg!(target_os = "linux");
     match check_latest_release(&current, DEFAULT_RELEASES_API_URL) {
         Ok(UpdateCheckResult::UpToDate { .. }) => UpdateCheckDto {
             current_version: current,
             status: "up_to_date".to_owned(),
             latest_version: None,
             release_url: None,
+            can_self_update: false,
             message: "已是最新".to_owned(),
         },
         Ok(UpdateCheckResult::NoReleasePublished { .. }) => UpdateCheckDto {
@@ -568,6 +570,7 @@ pub fn check_updates() -> UpdateCheckDto {
             status: "no_release".to_owned(),
             latest_version: None,
             release_url: None,
+            can_self_update: false,
             message: "暂无发布版".to_owned(),
         },
         Ok(UpdateCheckResult::UpdateAvailable { release, .. }) => UpdateCheckDto {
@@ -575,6 +578,7 @@ pub fn check_updates() -> UpdateCheckDto {
             status: "update_available".to_owned(),
             latest_version: Some(release.version.clone()),
             release_url: Some(release.html_url),
+            can_self_update: can_self_update && release.asset.is_some(),
             message: format!("发现 v{}", release.version),
         },
         Err(err) => UpdateCheckDto {
@@ -582,9 +586,34 @@ pub fn check_updates() -> UpdateCheckDto {
             status: "error".to_owned(),
             latest_version: None,
             release_url: None,
+            can_self_update: false,
             message: format!("检查失败：{err}"),
         },
     }
+}
+
+#[cfg(target_os = "linux")]
+pub fn restart_daemon_systemd_if_active() -> bool {
+    let active = run_command_with_timeout(
+        "systemctl",
+        &["--user", "is-active", "miaotyped.service"],
+        SYSTEMCTL_TIMEOUT,
+    )
+    .is_ok_and(|o| o.status.success());
+    if !active {
+        return false;
+    }
+    run_command_with_timeout(
+        "systemctl",
+        &["--user", "restart", "miaotyped.service"],
+        Duration::from_secs(10),
+    )
+    .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn restart_daemon_systemd_if_active() -> bool {
+    false
 }
 
 #[cfg(test)]

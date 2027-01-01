@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Divider, PageCard, SegGroup, StatusDot, SwitchRow, ToggleSwitch } from "../components/Controls";
 import { settingsApi } from "../lib/api";
-import { capabilityStatusLabel } from "../lib/format";
+import { capabilityStatusLabel, formatBytesHuman } from "../lib/format";
 import { displaySafePath } from "../lib/platform";
 import type {
   AudioDeviceDto,
@@ -9,11 +9,20 @@ import type {
   SettingsDto,
   SettingsOverviewDto,
   UpdateCheckDto,
+  UpdateProgressPayload,
 } from "../types/settings";
 
 interface GeneralPageProps {
   settings: SettingsDto;
   overview: SettingsOverviewDto;
+  updateInfo: UpdateCheckDto | null;
+  updateChecking: boolean;
+  updateInstalling: boolean;
+  updateProgress: UpdateProgressPayload | null;
+  updateResultMsg: string | null;
+  updateError: string | null;
+  onCheckUpdates: () => Promise<void>;
+  onInstallUpdate: () => Promise<void>;
   onUpdate: (mutator: (prev: SettingsDto) => SettingsDto) => void;
   onRefreshOverview: () => Promise<void>;
 }
@@ -21,6 +30,14 @@ interface GeneralPageProps {
 export function GeneralPage({
   settings,
   overview,
+  updateInfo,
+  updateChecking,
+  updateInstalling,
+  updateProgress,
+  updateResultMsg,
+  updateError,
+  onCheckUpdates,
+  onInstallUpdate,
   onUpdate,
   onRefreshOverview,
 }: GeneralPageProps) {
@@ -28,8 +45,6 @@ export function GeneralPage({
   const [devicesError, setDevicesError] = useState<string | null>(null);
   const [autostartBusy, setAutostartBusy] = useState(false);
   const [autostartError, setAutostartError] = useState<string | null>(null);
-  const [updateChecking, setUpdateChecking] = useState(false);
-  const [updateInfo, setUpdateInfo] = useState<UpdateCheckDto | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [diagOpen, setDiagOpen] = useState(false);
   const [diagBusy, setDiagBusy] = useState(false);
@@ -61,16 +76,6 @@ export function GeneralPage({
       setAutostartError(err instanceof Error ? err.message : String(err));
     } finally {
       setAutostartBusy(false);
-    }
-  };
-
-  const handleCheckUpdates = async () => {
-    setUpdateChecking(true);
-    try {
-      const info = await settingsApi.checkForUpdates();
-      setUpdateInfo(info);
-    } finally {
-      setUpdateChecking(false);
     }
   };
 
@@ -249,7 +254,7 @@ export function GeneralPage({
       </PageCard>
 
       <PageCard>
-        <span className="card-title">版本与更新</span>
+        <span className="section-label">版本与更新</span>
         <div className="card-row">
           <div className="card-row-left">
             <span className="card-title">当前版本</span>
@@ -257,25 +262,64 @@ export function GeneralPage({
             {updateInfo ? <span className="subtle">{updateInfo.message}</span> : null}
           </div>
           <div className="card-row-right">
-            {updateInfo?.release_url ? (
+            {updateInfo?.status === "update_available" && updateInfo.can_self_update ? (
               <button
                 type="button"
                 className="btn btn-accent"
+                disabled={updateInstalling}
+                onClick={() => void onInstallUpdate()}
+              >
+                {updateInstalling ? "更新中…" : "立即下载并更新"}
+              </button>
+            ) : null}
+            {updateInfo?.release_url ? (
+              <button
+                type="button"
+                className="btn btn-secondary"
                 onClick={() => void handleOpenUrl(updateInfo.release_url!)}
               >
-                打开下载页
+                发布页
               </button>
             ) : null}
             <button
               type="button"
               className="btn btn-secondary"
-              disabled={updateChecking}
-              onClick={() => void handleCheckUpdates()}
+              disabled={updateChecking || updateInstalling}
+              onClick={() => void onCheckUpdates()}
             >
               {updateChecking ? "检查中…" : "检查更新"}
             </button>
           </div>
         </div>
+        {updateInstalling && updateProgress ? (
+          <>
+            <div className="progress">
+              <div
+                className="progress-fill"
+                style={{
+                  width: `${
+                    updateProgress.total_bytes > 0
+                      ? Math.min(
+                          100,
+                          Math.round(
+                            (updateProgress.downloaded_bytes / updateProgress.total_bytes) * 100,
+                          ),
+                        )
+                      : 15
+                  }%`,
+                }}
+              />
+            </div>
+            <span className="subtle">
+              {updateProgress.stage}
+              {updateProgress.total_bytes > 0
+                ? ` · ${Math.min(100, Math.round((updateProgress.downloaded_bytes / updateProgress.total_bytes) * 100))}% (${formatBytesHuman(updateProgress.downloaded_bytes)} / ${formatBytesHuman(updateProgress.total_bytes)})`
+                : ""}
+            </span>
+          </>
+        ) : null}
+        {updateResultMsg ? <span className="muted">{updateResultMsg}</span> : null}
+        {updateError ? <span className="error-text">更新失败：{updateError}</span> : null}
       </PageCard>
 
       <PageCard>

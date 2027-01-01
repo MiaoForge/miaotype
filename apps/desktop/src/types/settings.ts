@@ -22,3 +22,9 @@ export interface ModelDownloadProgressPayload {
   total_bytes: number;
   stage: string;
 }
+
+export interface UpdateProgressPayload {
+  downloaded_bytes: number;
+  total_bytes: number;
+  stage: string;
+}

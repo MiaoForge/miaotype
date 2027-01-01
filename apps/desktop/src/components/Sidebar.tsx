@@ -10,6 +10,7 @@ interface SidebarProps {
   isFullyOffline: boolean;
   asrState: string;
   daemonOnline: boolean;
+  hasUpdate?: boolean;
 }
 
 const NAV_ITEMS: { id: SettingsPageId; label: string }[] = [
@@ -47,6 +48,7 @@ export function Sidebar({
   isFullyOffline,
   asrState,
   daemonOnline,
+  hasUpdate = false,
 }: SidebarProps) {
   const pill = resolveSidebarStatus(isFullyOffline, asrState);
   return (
@@ -73,6 +75,21 @@ export function Sidebar({
               <NavIcon id={item.id} size={17} />
             </span>
             <span>{item.label}</span>
+            {item.id === "general" && hasUpdate ? (
+              <span
+                className="badge badge-muted"
+                style={{
+                  marginLeft: "auto",
+                  background: "var(--accent-soft)",
+                  color: "var(--accent-text)",
+                  borderColor: "rgba(167, 139, 250, 0.4)",
+                  fontSize: 11,
+                  padding: "1px 6px",
+                }}
+              >
+                新版本
+              </span>
+            ) : null}
           </button>
         ))}
       </nav>
