@@ -15,8 +15,8 @@ use miaotype_core::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-const DEFAULT_PRE_PASTE_DELAY_MS: u64 = 30;
-const DEFAULT_RESTORE_DELAY_MS: u64 = 250;
+const DEFAULT_PRE_PASTE_DELAY_MS: u64 = 50;
+const DEFAULT_RESTORE_DELAY_MS: u64 = 350;
 
 /// Coarse classification of the focused window (contains no window title).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,14 +199,62 @@ pub fn parse_hyprctl_active_window(json_str: &str) -> Option<WindowRef> {
         use std::hash::{BuildHasher, RandomState};
         static HASHER: std::sync::LazyLock<RandomState> =
             std::sync::LazyLock::new(RandomState::new);
-        if title_indicates_embedded_terminal(&parsed.title) {
+        if is_embedded_terminal_host(&parsed.class, &parsed.initial_class)
+            && title_indicates_embedded_terminal(&parsed.title)
+        {
             class = WindowClass::Terminal;
         } else if !parsed.title.trim().is_empty() {
             class = WindowClass::TitledMultiSurface;
-            handle_hash = HASHER.hash_one((parsed.address.trim(), &parsed.class, &parsed.title));
+            let normalized_title = normalize_window_title_for_hash(&parsed.title);
+            handle_hash = HASHER.hash_one((parsed.address.trim(), &parsed.class, normalized_title));
         }
     }
     Some(WindowRef { handle_hash, class })
+}
+
+/// Strip transient notification badges (e.g. `(3) Gmail`, `[1] Slack`) and
+/// editor dirty markers (`● file.rs`, `* file.rs`) before hashing a multi-surface
+/// window title, so background badge updates do not falsely trigger `FocusChanged`.
+fn normalize_window_title_for_hash(title: &str) -> &str {
+    let mut s = title.trim();
+    loop {
+        let prev = s;
+        // Strip leading unread counts like "(1) " or "(99+) " or "[3] ".
+        for (open, close) in [('(', ')'), ('[', ']')] {
+            if let Some(rest) = s.strip_prefix(open)
+                && let Some(end) = rest.find(close)
+            {
+                let badge = &rest[..end];
+                if !badge.is_empty()
+                    && badge.len() <= 5
+                    && badge.bytes().all(|b| b.is_ascii_digit() || b == b'+')
+                {
+                    s = rest[end + 1..].trim_start();
+                }
+            }
+        }
+        // Strip leading dirty/activity markers commonly used by editors & browsers.
+        for prefix in ["●", "•", "*", "🔴", "🔔"] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.trim_start();
+            }
+        }
+        if s == prev {
+            break;
+        }
+    }
+    loop {
+        let prev = s;
+        for suffix in ["●", "•", "*"] {
+            if let Some(rest) = s.strip_suffix(suffix) {
+                s = rest.trim_end();
+            }
+        }
+        if s == prev {
+            break;
+        }
+    }
+    if s.is_empty() { title.trim() } else { s }
 }
 
 fn is_embedded_terminal_host(class: &str, initial_class: &str) -> bool {
@@ -1448,6 +1496,57 @@ mod tests {
         assert_eq!(
             classify_wl_paste_primary_output(true, oversized.as_bytes(), b""),
             PrimarySelection::Unavailable
+        );
+    }
+
+    #[test]
+    fn browser_tab_titled_terminal_is_not_misclassified_as_terminal() {
+        let chrome_tab = parse_hyprctl_active_window(
+            r#"{"address":"0x333","class":"google-chrome","title":"Terminal Emulator Setup - GitHub - Google Chrome"}"#,
+        )
+        .unwrap();
+        assert_eq!(chrome_tab.class, WindowClass::TitledMultiSurface);
+        assert_eq!(
+            target_trust_with_policy(Some(&chrome_tab), Some(&chrome_tab), true),
+            TargetTrust::TrustedRegular
+        );
+    }
+
+    #[test]
+    fn normalizes_transient_notification_and_dirty_badges_in_multi_surface_titles() {
+        let start = parse_hyprctl_active_window(
+            r#"{"address":"0x444","class":"google-chrome","title":"(1) Inbox - Gmail - Google Chrome"}"#,
+        )
+        .unwrap();
+        let badge_updated = parse_hyprctl_active_window(
+            r#"{"address":"0x444","class":"google-chrome","title":"(2) Inbox - Gmail - Google Chrome"}"#,
+        )
+        .unwrap();
+        let different_tab = parse_hyprctl_active_window(
+            r#"{"address":"0x444","class":"google-chrome","title":"Settings - GitHub - Google Chrome"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            target_trust_with_policy(Some(&start), Some(&badge_updated), true),
+            TargetTrust::TrustedRegular
+        );
+        assert_eq!(
+            target_trust_with_policy(Some(&start), Some(&different_tab), true),
+            TargetTrust::FocusChanged
+        );
+
+        let ide_clean = parse_hyprctl_active_window(
+            r#"{"address":"0x555","class":"code","title":"polish.rs - miaotype - Visual Studio Code"}"#,
+        )
+        .unwrap();
+        let ide_dirty = parse_hyprctl_active_window(
+            r#"{"address":"0x555","class":"code","title":"● polish.rs - miaotype - Visual Studio Code"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            target_trust_with_policy(Some(&ide_clean), Some(&ide_dirty), true),
+            TargetTrust::TrustedRegular
         );
     }
 }
