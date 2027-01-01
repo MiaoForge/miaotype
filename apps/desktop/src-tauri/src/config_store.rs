@@ -376,6 +376,39 @@ pub fn save_settings_to_path(
     Ok((validated, dto))
 }
 
+/// Configure `[polish]` to point at MiaoType's managed local loopback `llama-server`
+/// when `[polish]` is not yet configured or already points to a loopback endpoint.
+/// Never overwrites an explicitly configured remote endpoint or secret fields.
+pub fn configure_local_polish_endpoint(endpoint: &str, model: &str) -> Result<(), String> {
+    let path = resolve_config_path().ok_or_else(|| "无法解析配置路径".to_owned())?;
+    let existing = if path.is_file() {
+        fs::read_to_string(&path).map_err(|err| format!("读取原配置失败：{err}"))?
+    } else {
+        String::new()
+    };
+    let (current, _) = parse_config_preserving_unknown(&existing)?;
+    if let Some(existing_polish) = &current.polish
+        && existing_polish.is_remote()
+    {
+        return Ok(());
+    }
+    let mut doc = existing
+        .parse::<DocumentMut>()
+        .map_err(|_| "无法解析原配置，请检查配置文件".to_owned())?;
+    let tbl = ensure_table(&mut doc, "polish");
+    tbl["enabled"] = value(true);
+    tbl["endpoint"] = value(endpoint);
+    tbl["model"] = value(model);
+    let rendered = doc.to_string();
+    let (validated, _) = parse_config_preserving_unknown(&rendered)?;
+    validated
+        .validate()
+        .map_err(|_| "配置值无效，请检查配置文件".to_owned())?;
+    atomic_write_private(&path, rendered.as_bytes())?;
+    let _ = notify_daemon_reload(&resolve_socket_path(), false);
+    Ok(())
+}
+
 pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()

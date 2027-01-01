@@ -250,6 +250,12 @@ pub(super) fn build_models_page(
                                             let mut next = cfg_poll.borrow().clone();
                                             next.model_dir = Some(path);
                                             commit_poll(next);
+                                        } else if spec.kind == ModelKind::AsrRuntime
+                                            && cfg_poll.borrow().asr_runtime_lib.is_none()
+                                        {
+                                            let mut next = cfg_poll.borrow().clone();
+                                            next.asr_runtime_lib = Some(path);
+                                            commit_poll(next);
                                         }
                                         return glib::ControlFlow::Break;
                                     }
@@ -357,6 +363,7 @@ pub(super) fn build_models_page(
             .model_dir
             .as_deref()
             .is_some_and(|d| inspect_qwen3_asr_model_dir(d).valid);
+        let custom_asr_runtime_ready = cfg.asr_runtime_lib.as_deref().is_some_and(|p| p.is_file());
         for row in catalog_rows.iter() {
             if row.downloading.get() {
                 continue;
@@ -364,7 +371,8 @@ pub(super) fn build_models_page(
             let installed = models_dir
                 .as_deref()
                 .is_some_and(|d| is_model_installed(d, row.spec))
-                || (row.spec.kind == ModelKind::AsrArchive && custom_asr_ready);
+                || (row.spec.kind == ModelKind::AsrArchive && custom_asr_ready)
+                || (row.spec.kind == ModelKind::AsrRuntime && custom_asr_runtime_ready);
             row.installed_badge.set_visible(installed);
             row.download_btn.set_visible(!installed);
             if installed {

@@ -88,6 +88,12 @@ export function globalShortcutsSectionMeta(
 
 export function shortModelTag(id: string, fallback: string): string {
   switch (id) {
+    case "sherpa-onnx-runtime-linux-x64":
+      return "语音识别引擎 · 必需";
+    case "llama-cpp-vulkan-linux-x64":
+      return "本地整理后端 · Vulkan 推荐";
+    case "llama-cpp-cpu-linux-x64":
+      return "本地整理后端 · 纯 CPU";
     case "qwen3-asr-0.6b-int8":
       return "语音识别";
     case "qwen3-4b-instruct-2507-q4_k_m":

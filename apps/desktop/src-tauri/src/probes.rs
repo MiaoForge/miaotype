@@ -84,8 +84,10 @@ pub fn run_command_with_timeout(
 use miaotype_asr::inspect_qwen3_asr_model_dir;
 use miaotype_audio::list_input_devices;
 use miaotype_core::{
-    Config, DEFAULT_RELEASES_API_URL, ModelKind, UpdateCheckResult, builtin_model_catalog,
-    check_latest_release, default_models_dir, format_bytes_human, is_model_installed,
+    Config, DEFAULT_LOCAL_LLM_PORT, DEFAULT_RELEASES_API_URL, ModelKind, UpdateCheckResult,
+    builtin_model_catalog, check_latest_release, default_models_dir, find_installed_llama_server,
+    find_installed_llm_gguf, format_bytes_human, is_model_installed,
+    render_llama_server_systemd_unit,
 };
 use miaotype_ipc::{IpcRequest, send_request_with_timeout};
 use miaotype_runtime::PlatformCapabilityReport;
@@ -94,7 +96,7 @@ use miaotype_runtime::{PlatformCapabilityInput, evaluate_platform_capabilities};
 
 use crate::dto::{
     AsrStatusDto, AudioDeviceDto, AudioDevicesResultDto, AutostartStatusDto, DaemonStatusDto,
-    ModelEntryDto, PortalStatusDto, UpdateCheckDto,
+    LocalLlmServiceDto, ModelEntryDto, PortalStatusDto, UpdateCheckDto,
 };
 
 pub fn probe_audio_devices() -> AudioDevicesResultDto {
@@ -209,6 +211,7 @@ pub fn probe_models_catalog(cfg: &Config) -> (Option<String>, Vec<ModelEntryDto>
         .model_dir
         .as_deref()
         .is_some_and(|d| inspect_qwen3_asr_model_dir(d).valid);
+    let custom_asr_runtime_ready = cfg.asr_runtime_lib.as_deref().is_some_and(|p| p.is_file());
 
     let entries = builtin_model_catalog()
         .iter()
@@ -216,8 +219,11 @@ pub fn probe_models_catalog(cfg: &Config) -> (Option<String>, Vec<ModelEntryDto>
             let installed = models_dir
                 .as_deref()
                 .is_some_and(|d| is_model_installed(d, spec))
-                || (spec.kind == ModelKind::AsrArchive && custom_asr_ready);
+                || (spec.kind == ModelKind::AsrArchive && custom_asr_ready)
+                || (spec.kind == ModelKind::AsrRuntime && custom_asr_runtime_ready);
             let kind = match spec.kind {
+                ModelKind::AsrRuntime => "asr_runtime",
+                ModelKind::LlmRuntime => "llm_runtime",
                 ModelKind::AsrArchive => "asr_archive",
                 ModelKind::LlmGguf => "llm_gguf",
             };
@@ -376,6 +382,175 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<AutostartStatusDto, String
 #[cfg(not(target_os = "linux"))]
 pub fn set_autostart_enabled(_enabled: bool) -> Result<AutostartStatusDto, String> {
     Err("当前平台尚未接入开机自启".to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn find_llama_server_in_path() -> Option<std::path::PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join("llama-server");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn user_systemd_dir() -> Option<std::path::PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(xdg).join("systemd").join("user"));
+    }
+    std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| {
+        std::path::PathBuf::from(h)
+            .join(".config")
+            .join("systemd")
+            .join("user")
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn probe_local_llm_service() -> LocalLlmServiceDto {
+    let endpoint = format!("http://127.0.0.1:{DEFAULT_LOCAL_LLM_PORT}/v1");
+    let models_dir = default_models_dir();
+    let binary = models_dir
+        .as_deref()
+        .and_then(find_installed_llama_server)
+        .or_else(find_llama_server_in_path);
+    let gguf = models_dir.as_deref().and_then(find_installed_llm_gguf);
+    let binary_ready = binary.is_some();
+    let model_ready = gguf.is_some();
+    let model_name = gguf.as_ref().map(|(spec, _)| spec.display_name.to_owned());
+
+    let systemd_ok = run_command_with_timeout("systemctl", &["--version"], SYSTEMCTL_TIMEOUT)
+        .is_ok_and(|o| o.status.success());
+    if !systemd_ok {
+        return LocalLlmServiceDto {
+            available: false,
+            binary_ready,
+            model_ready,
+            active: false,
+            endpoint,
+            model_name,
+            detail: "未检测到 systemd 用户服务".to_owned(),
+        };
+    }
+
+    let active = run_command_with_timeout(
+        "systemctl",
+        &["--user", "is-active", "miaotype-llm.service"],
+        SYSTEMCTL_TIMEOUT,
+    )
+    .is_ok_and(|o| o.status.success());
+
+    let detail = if active {
+        format!("运行中 · 127.0.0.1:{DEFAULT_LOCAL_LLM_PORT}")
+    } else if binary_ready && model_ready {
+        "已就绪，可一键启动".to_owned()
+    } else if !binary_ready && !model_ready {
+        "请先下载 llama.cpp 后端与整理权重".to_owned()
+    } else if !binary_ready {
+        "请先在下方下载 llama.cpp 后端".to_owned()
+    } else {
+        "请先在下方下载一个整理权重（GGUF）".to_owned()
+    };
+
+    LocalLlmServiceDto {
+        available: true,
+        binary_ready,
+        model_ready,
+        active,
+        endpoint,
+        model_name,
+        detail,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn probe_local_llm_service() -> LocalLlmServiceDto {
+    LocalLlmServiceDto {
+        available: false,
+        binary_ready: false,
+        model_ready: false,
+        active: false,
+        endpoint: format!("http://127.0.0.1:{DEFAULT_LOCAL_LLM_PORT}/v1"),
+        model_name: None,
+        detail: "当前平台暂不支持托管本地整理服务".to_owned(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn start_local_llm_service() -> Result<LocalLlmServiceDto, String> {
+    let models_dir = default_models_dir().ok_or_else(|| "无法解析默认模型目录".to_owned())?;
+    let bin = find_installed_llama_server(&models_dir)
+        .or_else(find_llama_server_in_path)
+        .ok_or_else(|| "未找到 llama-server，请先在下方下载 llama.cpp 后端".to_owned())?;
+    let (spec, gguf_path) = find_installed_llm_gguf(&models_dir)
+        .ok_or_else(|| "未找到已安装的整理权重（GGUF），请先在下方下载".to_owned())?;
+    let unit_dir = user_systemd_dir().ok_or_else(|| "无法解析 systemd 用户目录".to_owned())?;
+    std::fs::create_dir_all(&unit_dir)
+        .map_err(|err| format!("创建 systemd 用户目录失败：{err}"))?;
+    let unit_content = render_llama_server_systemd_unit(&bin, &gguf_path, DEFAULT_LOCAL_LLM_PORT);
+    let unit_path = unit_dir.join("miaotype-llm.service");
+    std::fs::write(&unit_path, unit_content)
+        .map_err(|err| format!("写入 miaotype-llm.service 失败：{err}"))?;
+
+    let reload =
+        run_command_with_timeout("systemctl", &["--user", "daemon-reload"], SYSTEMCTL_TIMEOUT)?;
+    if !reload.status.success() {
+        let stderr = String::from_utf8_lossy(&reload.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            "systemctl --user daemon-reload 失败".to_owned()
+        } else {
+            stderr
+        });
+    }
+
+    let start = run_command_with_timeout(
+        "systemctl",
+        &["--user", "enable", "--now", "miaotype-llm.service"],
+        Duration::from_secs(10),
+    )?;
+    if !start.status.success() {
+        let stderr = String::from_utf8_lossy(&start.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            "启动 miaotype-llm.service 失败".to_owned()
+        } else {
+            stderr
+        });
+    }
+
+    let endpoint = format!("http://127.0.0.1:{DEFAULT_LOCAL_LLM_PORT}/v1");
+    crate::config_store::configure_local_polish_endpoint(&endpoint, spec.id)?;
+    Ok(probe_local_llm_service())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn start_local_llm_service() -> Result<LocalLlmServiceDto, String> {
+    Err("当前平台暂不支持托管本地整理服务".to_owned())
+}
+
+#[cfg(target_os = "linux")]
+pub fn stop_local_llm_service() -> Result<LocalLlmServiceDto, String> {
+    let out = run_command_with_timeout(
+        "systemctl",
+        &["--user", "disable", "--now", "miaotype-llm.service"],
+        Duration::from_secs(10),
+    )?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            "停止 miaotype-llm.service 失败".to_owned()
+        } else {
+            stderr
+        });
+    }
+    Ok(probe_local_llm_service())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn stop_local_llm_service() -> Result<LocalLlmServiceDto, String> {
+    Err("当前平台暂不支持托管本地整理服务".to_owned())
 }
 
 pub fn check_updates() -> UpdateCheckDto {

@@ -310,6 +310,18 @@ pub struct MicTestResultDto {
 
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalLlmServiceDto {
+    pub available: bool,
+    pub binary_ready: bool,
+    pub model_ready: bool,
+    pub active: bool,
+    pub endpoint: String,
+    pub model_name: Option<String>,
+    pub detail: String,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsOverviewDto {
     pub version: String,
     pub repo_url: String,
@@ -317,6 +329,7 @@ pub struct SettingsOverviewDto {
     pub asr: AsrStatusDto,
     pub portal: PortalStatusDto,
     pub autostart: AutostartStatusDto,
+    pub local_llm: LocalLlmServiceDto,
     pub models_dir: Option<String>,
     pub models: Vec<ModelEntryDto>,
     pub capabilities: PlatformCapabilityReport,
@@ -361,6 +374,7 @@ fn desktop_bindings() {
         ModelEntryDto,
         ModelDownloadResultDto,
         AutostartStatusDto,
+        LocalLlmServiceDto,
         UpdateCheckDto,
         MicTestResultDto,
         SettingsOverviewDto

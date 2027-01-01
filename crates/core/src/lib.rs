@@ -17,8 +17,10 @@ pub use config::{
 };
 pub use glossary::{Layer1Output, apply_layer1, extract_learned_alias};
 pub use models::{
-    DownloadProgress, ModelKind, ModelSpec, builtin_model_catalog, default_models_dir,
-    download_model, find_model_spec, format_bytes_human, is_model_installed, model_local_path,
+    DEFAULT_LOCAL_LLM_PORT, DownloadProgress, ModelKind, ModelSpec, builtin_model_catalog,
+    default_models_dir, download_model, find_installed_asr_runtime_lib,
+    find_installed_llama_server, find_installed_llm_gguf, find_model_spec, format_bytes_human,
+    is_model_installed, model_local_path, render_llama_server_systemd_unit,
 };
 pub use pipeline::{
     PipelineResult, run_pipeline, run_pipeline_with_options, run_pipeline_with_style,

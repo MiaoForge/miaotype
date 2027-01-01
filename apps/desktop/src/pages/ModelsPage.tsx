@@ -27,6 +27,8 @@ export function ModelsPage({
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [progress, setProgress] = useState<Record<string, ModelDownloadProgressPayload>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
+  const [llmBusy, setLlmBusy] = useState(false);
+  const [llmError, setLlmError] = useState<string | null>(null);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -63,6 +65,24 @@ export function ModelsPage({
       }));
     } finally {
       setDownloadingId(null);
+    }
+  };
+
+  const handleToggleLocalLlm = async () => {
+    if (llmBusy) return;
+    setLlmBusy(true);
+    setLlmError(null);
+    try {
+      if (overview.local_llm.active) {
+        await settingsApi.stopLocalLlmService();
+      } else {
+        await settingsApi.startLocalLlmService();
+      }
+      await onRefreshOverview();
+    } catch (err) {
+      setLlmError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLlmBusy(false);
     }
   };
 
@@ -115,11 +135,116 @@ export function ModelsPage({
             凭据仅保留在本地配置文件中，不会传入设置界面（已保护现有密钥字段）。
           </span>
         ) : null}
+
+        <Divider />
+
+        <div className="card-row">
+          <div className="card-row-left">
+            <StatusDot
+              state={
+                overview.local_llm.active
+                  ? "ok"
+                  : overview.local_llm.binary_ready && overview.local_llm.model_ready
+                    ? "warn"
+                    : "muted"
+              }
+            />
+            <span className="card-title">本地整理服务</span>
+          </div>
+          <div className="card-row-right">
+            <span className="muted ellipsis">{overview.local_llm.detail}</span>
+            {overview.local_llm.available ? (
+              <button
+                type="button"
+                className={overview.local_llm.active ? "btn" : "btn btn-accent"}
+                disabled={
+                  llmBusy ||
+                  (!overview.local_llm.active &&
+                    (!overview.local_llm.binary_ready || !overview.local_llm.model_ready))
+                }
+                onClick={() => void handleToggleLocalLlm()}
+              >
+                {llmBusy
+                  ? "处理中…"
+                  : overview.local_llm.active
+                    ? "停止服务"
+                    : "一键启动"}
+              </button>
+            ) : null}
+          </div>
+        </div>
+        {llmError ? <span className="error-text">{llmError}</span> : null}
       </PageCard>
 
       <PageCard>
         <div className="card-head">
-          <span className="card-title">模型库</span>
+          <span className="card-title">推理后端</span>
+          <span className="subtle">一键下载运行引擎，无需手动编译或配置</span>
+        </div>
+
+        <div className="model-list">
+          {overview.models
+            .filter((model) => model.kind === "asr_runtime" || model.kind === "llm_runtime")
+            .map((model) => {
+              const p = progress[model.id];
+              const pct =
+                p && p.total_bytes > 0
+                  ? Math.min(100, Math.round((p.downloaded_bytes / p.total_bytes) * 100))
+                  : 0;
+              const isBusy = downloadingId === model.id;
+              const shortTag = shortModelTag(model.id, model.description);
+              return (
+                <div key={model.id} className="model-card-row" title={model.description}>
+                  <div className="card-row">
+                    <div className="model-info">
+                      <div className="model-title-line">
+                        <span className="card-title">{model.display_name}</span>
+                        <span className="badge badge-muted">{model.size_human}</span>
+                        {model.has_sha256 ? (
+                          <span className="badge badge-muted">SHA-256</span>
+                        ) : null}
+                      </div>
+                      <span className="subtle">{shortTag}</span>
+                    </div>
+                    {model.installed ? (
+                      <span className="badge badge-green">
+                        <CheckIcon size={12} />
+                        已安装
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-accent btn-download"
+                        disabled={Boolean(downloadingId)}
+                        onClick={() => void handleDownload(model.id)}
+                      >
+                        {isBusy ? "下载中…" : "下载"}
+                      </button>
+                    )}
+                  </div>
+                  {isBusy && p ? (
+                    <>
+                      <div className="progress">
+                        <div className="progress-fill" style={{ width: `${pct}%` }} />
+                      </div>
+                      <span className="subtle">
+                        {p.stage} · {pct}% ({formatBytesHuman(p.downloaded_bytes)} /{" "}
+                        {formatBytesHuman(p.total_bytes)})
+                      </span>
+                    </>
+                  ) : null}
+                  {errors[model.id] ? (
+                    <span className="error-text">下载失败：{errors[model.id]}</span>
+                  ) : null}
+                </div>
+              );
+            })}
+        </div>
+      </PageCard>
+
+      <PageCard>
+        <div className="card-head">
+          <span className="card-title">模型权重</span>
           <label className="checkbox-row muted">
             <input
               type="checkbox"
@@ -131,7 +256,9 @@ export function ModelsPage({
         </div>
 
         <div className="model-list">
-          {overview.models.map((model) => {
+          {overview.models
+            .filter((model) => model.kind !== "asr_runtime" && model.kind !== "llm_runtime")
+            .map((model) => {
             const p = progress[model.id];
             const pct =
               p && p.total_bytes > 0

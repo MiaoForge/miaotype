@@ -25,14 +25,16 @@ use config_store::{
     load_settings_from_path, resolve_config_path, resolve_socket_path, save_and_reload,
 };
 use dto::{
-    AudioDevicesResultDto, AutostartStatusDto, MicTestResultDto, ModelDownloadResultDto,
-    SaveSettingsResultDto, SettingsDto, SettingsOverviewDto, SettingsPatchDto, UpdateCheckDto,
-    UsageStatsDto,
+    AudioDevicesResultDto, AutostartStatusDto, LocalLlmServiceDto, MicTestResultDto,
+    ModelDownloadResultDto, SaveSettingsResultDto, SettingsDto, SettingsOverviewDto,
+    SettingsPatchDto, UpdateCheckDto, UsageStatsDto,
 };
 use probes::{
     check_updates, probe_asr_status, probe_audio_devices, probe_autostart_status,
-    probe_capabilities, probe_daemon_status, probe_models_catalog, probe_portal_status,
-    set_autostart_enabled,
+    probe_capabilities, probe_daemon_status, probe_local_llm_service, probe_models_catalog,
+    probe_portal_status, set_autostart_enabled,
+    start_local_llm_service as start_local_llm_service_impl,
+    stop_local_llm_service as stop_local_llm_service_impl,
 };
 
 #[derive(Clone, serde::Serialize)]
@@ -141,6 +143,7 @@ async fn get_overview() -> Result<SettingsOverviewDto, String> {
         let daemon = probe_daemon_status(&sock_path, &mut asr);
         let portal = probe_portal_status(&cfg);
         let autostart = probe_autostart_status();
+        let local_llm = probe_local_llm_service();
         let (models_dir, models) = probe_models_catalog(&cfg);
         let capabilities = probe_capabilities(&cfg);
 
@@ -151,6 +154,7 @@ async fn get_overview() -> Result<SettingsOverviewDto, String> {
             asr,
             portal,
             autostart,
+            local_llm,
             models_dir,
             models,
             capabilities,
@@ -167,6 +171,16 @@ async fn list_audio_devices() -> Result<AudioDevicesResultDto, String> {
 #[tauri::command]
 async fn set_autostart(enabled: bool) -> Result<AutostartStatusDto, String> {
     run_blocking(move || set_autostart_enabled(enabled)).await
+}
+
+#[tauri::command]
+async fn start_local_llm_service() -> Result<LocalLlmServiceDto, String> {
+    run_blocking(start_local_llm_service_impl).await
+}
+
+#[tauri::command]
+async fn stop_local_llm_service() -> Result<LocalLlmServiceDto, String> {
+    run_blocking(stop_local_llm_service_impl).await
 }
 
 #[tauri::command]
@@ -416,6 +430,8 @@ pub fn run() {
             get_overview,
             list_audio_devices,
             set_autostart,
+            start_local_llm_service,
+            stop_local_llm_service,
             check_for_updates,
             run_diagnostics,
             run_mic_test,

@@ -12,9 +12,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const CHUNK_BYTES: usize = 64 * 1024;
 const PROGRESS_STEP_BYTES: u64 = 256 * 1024;
 
-/// Artifact packaging format for a curated model entry.
+/// Artifact packaging format for a curated model or inference runtime entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelKind {
+    AsrRuntime,
+    LlmRuntime,
     AsrArchive,
     LlmGguf,
 }
@@ -22,9 +24,15 @@ pub enum ModelKind {
 impl ModelKind {
     pub fn label(self) -> &'static str {
         match self {
-            Self::AsrArchive => "ASR",
-            Self::LlmGguf => "LLM",
+            Self::AsrRuntime => "ASR 引擎",
+            Self::LlmRuntime => "LLM 后端",
+            Self::AsrArchive => "ASR 权重",
+            Self::LlmGguf => "LLM 权重",
         }
+    }
+
+    pub fn is_runtime(self) -> bool {
+        matches!(self, Self::AsrRuntime | Self::LlmRuntime)
     }
 }
 
@@ -51,6 +59,45 @@ pub struct DownloadProgress {
 }
 
 const MODEL_CATALOG: &[ModelSpec] = &[
+    ModelSpec {
+        id: "sherpa-onnx-runtime-linux-x64",
+        display_name: "sherpa-onnx v2.0.4 (Linux x64)",
+        description: "本地语音识别推理引擎（含 libsherpa-onnx-c-api.so 与 onnxruntime）",
+        kind: ModelKind::AsrRuntime,
+        filename: "sherpa-onnx-v2.0.4-linux-x64-shared-no-tts-lib.tar.bz2",
+        extracted_dir_name: Some("sherpa-onnx-v2.0.4-linux-x64-shared-no-tts-lib"),
+        size_bytes: 10_496_079,
+        sha256: None,
+        urls: &[
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-x64-shared-no-tts-lib.tar.bz2",
+        ],
+    },
+    ModelSpec {
+        id: "llama-cpp-vulkan-linux-x64",
+        display_name: "llama.cpp Vulkan 后端 (Linux x64)",
+        description: "推荐 · 支持核显/独显 Vulkan 加速的本地 llama-server",
+        kind: ModelKind::LlmRuntime,
+        filename: "llama-b13880-bin-ubuntu-vulkan-x64.tar.gz",
+        extracted_dir_name: Some("llama-b13880-vulkan"),
+        size_bytes: 33_153_923,
+        sha256: None,
+        urls: &[
+            "https://github.com/ggml-org/llama.cpp/releases/download/b13880/llama-b13880-bin-ubuntu-vulkan-x64.tar.gz",
+        ],
+    },
+    ModelSpec {
+        id: "llama-cpp-cpu-linux-x64",
+        display_name: "llama.cpp CPU 后端 (Linux x64)",
+        description: "通用纯 CPU 本地 llama-server，无 Vulkan 驱动时使用",
+        kind: ModelKind::LlmRuntime,
+        filename: "llama-b13880-bin-ubuntu-x64.tar.gz",
+        extracted_dir_name: Some("llama-b13880-cpu"),
+        size_bytes: 24_931_771,
+        sha256: None,
+        urls: &[
+            "https://github.com/ggml-org/llama.cpp/releases/download/b13880/llama-b13880-bin-ubuntu-x64.tar.gz",
+        ],
+    },
     ModelSpec {
         id: "qwen3-asr-0.6b-int8",
         display_name: "Qwen3-ASR 0.6B INT8",
@@ -123,21 +170,160 @@ pub fn default_models_dir() -> Option<PathBuf> {
         })
 }
 
-/// Return the installed local path (directory for ASR archives, file for GGUF models).
+/// Return the installed local path (directory for archives/runtimes, file for GGUF models).
 pub fn model_local_path(models_dir: &Path, spec: &ModelSpec) -> PathBuf {
     match spec.kind {
+        ModelKind::AsrRuntime | ModelKind::LlmRuntime => models_dir
+            .join("runtimes")
+            .join(spec.extracted_dir_name.unwrap_or(spec.id)),
         ModelKind::AsrArchive => models_dir.join(spec.extracted_dir_name.unwrap_or(spec.id)),
         ModelKind::LlmGguf => models_dir.join(spec.filename),
     }
 }
 
-/// Check whether a model is already installed and minimally usable under `models_dir`.
+/// Check whether a model or runtime is already installed and minimally usable under `models_dir`.
 pub fn is_model_installed(models_dir: &Path, spec: &ModelSpec) -> bool {
     let target = model_local_path(models_dir, spec);
     match spec.kind {
         ModelKind::LlmGguf => target.is_file() && fs::metadata(&target).is_ok_and(|m| m.len() > 0),
         ModelKind::AsrArchive => is_asr_model_dir_complete(&target),
+        ModelKind::AsrRuntime => {
+            find_file_recursively(&target, "libsherpa-onnx-c-api.so").is_some()
+        }
+        ModelKind::LlmRuntime => find_file_recursively(&target, "llama-server").is_some(),
     }
+}
+
+/// Locate an installed `libsherpa-onnx-c-api.so` inside `models_dir/runtimes`.
+pub fn find_installed_asr_runtime_lib(models_dir: &Path) -> Option<PathBuf> {
+    for spec in MODEL_CATALOG
+        .iter()
+        .filter(|s| s.kind == ModelKind::AsrRuntime)
+    {
+        let root = model_local_path(models_dir, spec);
+        if let Some(lib) = find_file_recursively(&root, "libsherpa-onnx-c-api.so") {
+            return Some(lib);
+        }
+    }
+    None
+}
+
+/// Locate an installed `llama-server` executable inside `models_dir/runtimes`
+/// (preferring Vulkan over CPU when both are installed).
+pub fn find_installed_llama_server(models_dir: &Path) -> Option<PathBuf> {
+    for spec in MODEL_CATALOG
+        .iter()
+        .filter(|s| s.kind == ModelKind::LlmRuntime)
+    {
+        let root = model_local_path(models_dir, spec);
+        if let Some(bin) = find_file_recursively(&root, "llama-server") {
+            return Some(bin);
+        }
+    }
+    None
+}
+
+/// Locate an installed GGUF polish model inside `models_dir`
+/// (preferring the first installed `LlmGguf` entry in catalog order).
+pub fn find_installed_llm_gguf(models_dir: &Path) -> Option<(&'static ModelSpec, PathBuf)> {
+    for spec in MODEL_CATALOG
+        .iter()
+        .filter(|s| s.kind == ModelKind::LlmGguf)
+    {
+        if is_model_installed(models_dir, spec) {
+            return Some((spec, model_local_path(models_dir, spec)));
+        }
+    }
+    None
+}
+
+/// Default loopback port used by MiaoType's managed `miaotype-llm.service`.
+pub const DEFAULT_LOCAL_LLM_PORT: u16 = 18080;
+
+/// Render a `systemd --user` unit file for MiaoType's managed local `llama-server`.
+///
+/// Strictly binds to `127.0.0.1` and sets `LD_LIBRARY_PATH` to the binary's
+/// directory so bundled `libllama.so` / `libggml*.so` libraries resolve cleanly.
+pub fn render_llama_server_systemd_unit(
+    llama_server_bin: &Path,
+    gguf_path: &Path,
+    port: u16,
+) -> String {
+    let exec_bin = escape_systemd_arg(&llama_server_bin.to_string_lossy());
+    let exec_model = escape_systemd_arg(&gguf_path.to_string_lossy());
+    let env_line = llama_server_bin
+        .parent()
+        .map(|p| {
+            let escaped = p
+                .to_string_lossy()
+                .replace('%', "%%")
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"");
+            format!("Environment=\"LD_LIBRARY_PATH={escaped}\"\n")
+        })
+        .unwrap_or_default();
+
+    format!(
+        "[Unit]\n\
+Description=MiaoType local OpenAI-compatible polish LLM server (llama-server)\n\
+After=default.target\n\
+\n\
+[Service]\n\
+Type=simple\n\
+{env_line}\
+ExecStart={exec_bin} --model {exec_model} --host 127.0.0.1 --port {port} --ctx-size 4096\n\
+Restart=on-failure\n\
+RestartSec=3\n\
+\n\
+[Install]\n\
+WantedBy=graphical-session.target\n"
+    )
+}
+
+fn escape_systemd_arg(raw: &str) -> String {
+    let percent_escaped = raw.replace('%', "%%");
+    let needs_quotes = percent_escaped.is_empty()
+        || percent_escaped
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
+    if !needs_quotes {
+        return percent_escaped;
+    }
+    let mut out = String::with_capacity(percent_escaped.len() + 2);
+    out.push('"');
+    for c in percent_escaped.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn find_file_recursively(root: &Path, filename: &str) -> Option<PathBuf> {
+    if !root.is_dir() {
+        return None;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.file_name().and_then(|n| n.to_str()) == Some(filename) {
+                return Some(path);
+            } else if path.is_dir() {
+                subdirs.push(path);
+            }
+        }
+        subdirs.sort();
+        stack.extend(subdirs);
+    }
+    None
 }
 
 fn is_asr_model_dir_complete(dir: &Path) -> bool {
@@ -203,7 +389,7 @@ fn download_model_from_urls(
             total_bytes: spec.size_bytes,
             stage: "已安装".to_owned(),
         });
-        return Ok(final_path);
+        return Ok(resolve_installed_entry_path(models_dir, spec));
     }
 
     let part_path = models_dir.join(format!("{}.part", spec.filename));
@@ -240,29 +426,31 @@ fn download_model_from_urls(
         verify_sha256(&part_path, expected_sha)?;
     }
 
-    match spec.kind {
+    let resolved_path = match spec.kind {
         ModelKind::LlmGguf => {
             fs::rename(&part_path, &final_path)
                 .map_err(|err| format!("保存模型文件失败：{err}"))?;
+            final_path.clone()
         }
-        ModelKind::AsrArchive => {
+        ModelKind::AsrArchive | ModelKind::AsrRuntime | ModelKind::LlmRuntime => {
             on_progress(DownloadProgress {
                 downloaded_bytes: spec.size_bytes,
                 total_bytes: spec.size_bytes,
                 stage: "解压中".to_owned(),
             });
-            extract_tar_bz2_safely(&part_path, models_dir, spec)?;
+            extract_tar_archive_safely(&part_path, models_dir, spec)?;
             if !is_model_installed(models_dir, spec) {
                 return Err(format!(
-                    "解压完成但未在 {} 找到有效的完整 ASR 模型文件",
+                    "解压完成但未在 {} 找到有效的文件",
                     final_path.display()
                 ));
             }
             let _ = fs::remove_file(&part_path);
+            resolve_installed_entry_path(models_dir, spec)
         }
-    }
+    };
 
-    let final_size = fs::metadata(&final_path)
+    let final_size = fs::metadata(&resolved_path)
         .map(|m| m.len())
         .unwrap_or(spec.size_bytes);
     on_progress(DownloadProgress {
@@ -270,7 +458,18 @@ fn download_model_from_urls(
         total_bytes: final_size.max(spec.size_bytes),
         stage: "完成".to_owned(),
     });
-    Ok(final_path)
+    Ok(resolved_path)
+}
+
+fn resolve_installed_entry_path(models_dir: &Path, spec: &ModelSpec) -> PathBuf {
+    let base = model_local_path(models_dir, spec);
+    match spec.kind {
+        ModelKind::AsrRuntime => {
+            find_file_recursively(&base, "libsherpa-onnx-c-api.so").unwrap_or(base)
+        }
+        ModelKind::LlmRuntime => find_file_recursively(&base, "llama-server").unwrap_or(base),
+        ModelKind::AsrArchive | ModelKind::LlmGguf => base,
+    }
 }
 
 fn fetch_url_with_resume(
@@ -429,9 +628,23 @@ fn validate_tar_entry_path(entry: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn extract_tar_bz2_safely(archive: &Path, dest_dir: &Path, spec: &ModelSpec) -> Result<(), String> {
+fn tar_flags_for_filename(filename: &str) -> (&'static str, &'static str) {
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        ("-tzf", "-xzf")
+    } else {
+        ("-tjf", "-xjf")
+    }
+}
+
+fn extract_tar_archive_safely(
+    archive: &Path,
+    dest_dir: &Path,
+    spec: &ModelSpec,
+) -> Result<(), String> {
+    let (list_flag, extract_flag) = tar_flags_for_filename(spec.filename);
     let list_out = Command::new("tar")
-        .args(["-tjf"])
+        .args([list_flag])
         .arg(archive)
         .stdin(Stdio::null())
         .output()
@@ -460,7 +673,7 @@ fn extract_tar_bz2_safely(archive: &Path, dest_dir: &Path, spec: &ModelSpec) -> 
     fs::create_dir_all(&staging).map_err(|err| format!("创建临时解压目录失败：{err}"))?;
 
     let out = Command::new("tar")
-        .args(["-xjf"])
+        .args([extract_flag])
         .arg(archive)
         .arg("-C")
         .arg(&staging)
@@ -480,25 +693,80 @@ fn extract_tar_bz2_safely(archive: &Path, dest_dir: &Path, spec: &ModelSpec) -> 
         });
     }
 
-    let extracted_name = spec.extracted_dir_name.unwrap_or(spec.id);
-    let staged_model = staging.join(extracted_name);
-    if !is_asr_model_dir_complete(&staged_model) {
-        let _ = fs::remove_dir_all(&staging);
-        return Err("归档解压后缺少必需的 ASR 模型或 tokenizer 文件".to_owned());
-    }
-
     let final_dir = model_local_path(dest_dir, spec);
+    if let Some(parent) = final_dir.parent() {
+        fs::create_dir_all(parent).map_err(|err| {
+            let _ = fs::remove_dir_all(&staging);
+            format!("创建目标父目录失败：{err}")
+        })?;
+    }
     if final_dir.exists() {
         let _ = fs::remove_dir_all(&staging);
         return Err(format!("目标目录已存在：{}", final_dir.display()));
     }
-    fs::rename(&staged_model, &final_dir).map_err(|err| {
+
+    let move_src = match spec.kind {
+        ModelKind::AsrArchive => {
+            let extracted_name = spec.extracted_dir_name.unwrap_or(spec.id);
+            let staged_model = staging.join(extracted_name);
+            if !is_asr_model_dir_complete(&staged_model) {
+                let _ = fs::remove_dir_all(&staging);
+                return Err("归档解压后缺少必需的 ASR 模型或 tokenizer 文件".to_owned());
+            }
+            staged_model
+        }
+        ModelKind::AsrRuntime => {
+            if find_file_recursively(&staging, "libsherpa-onnx-c-api.so").is_none() {
+                let _ = fs::remove_dir_all(&staging);
+                return Err("归档解压后未找到 libsherpa-onnx-c-api.so".to_owned());
+            }
+            unwrap_single_top_dir(&staging)
+        }
+        ModelKind::LlmRuntime => {
+            let Some(bin) = find_file_recursively(&staging, "llama-server") else {
+                let _ = fs::remove_dir_all(&staging);
+                return Err("归档解压后未找到 llama-server 可执行文件".to_owned());
+            };
+            ensure_executable(&bin);
+            unwrap_single_top_dir(&staging)
+        }
+        ModelKind::LlmGguf => staging.clone(),
+    };
+
+    fs::rename(&move_src, &final_dir).map_err(|err| {
         let _ = fs::remove_dir_all(&staging);
-        format!("移动解压模型目录失败：{err}")
+        format!("移动解压目录失败：{err}")
     })?;
     let _ = fs::remove_dir_all(&staging);
     Ok(())
 }
+
+/// If `staging` contains a single top-level directory, return it to avoid redundant nesting.
+fn unwrap_single_top_dir(staging: &Path) -> PathBuf {
+    if let Ok(entries) = fs::read_dir(staging) {
+        let items: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        if items.len() == 1 && items[0].is_dir() {
+            return items[0].clone();
+        }
+    }
+    staging.to_path_buf()
+}
+
+#[cfg(unix)]
+fn ensure_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        let mode = perms.mode();
+        if mode & 0o111 == 0 {
+            perms.set_mode(mode | 0o755);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn ensure_executable(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {
@@ -580,35 +848,44 @@ mod tests {
     #[test]
     fn catalog_formats_sizes_and_detects_installed_models() {
         let catalog = builtin_model_catalog();
-        assert_eq!(catalog.len(), 3);
-        assert_eq!(format_bytes_human(catalog[0].size_bytes), "838 MiB");
-        assert_eq!(format_bytes_human(catalog[1].size_bytes), "2.33 GiB");
-        assert_eq!(format_bytes_human(catalog[2].size_bytes), "1.03 GiB");
+        assert_eq!(catalog.len(), 6);
+        let asr_rt = find_model_spec("sherpa-onnx-runtime-linux-x64").unwrap();
+        let llm_vk = find_model_spec("llama-cpp-vulkan-linux-x64").unwrap();
+        let llm_cpu = find_model_spec("llama-cpp-cpu-linux-x64").unwrap();
+        let asr_model = find_model_spec("qwen3-asr-0.6b-int8").unwrap();
+        let llm_4b = find_model_spec("qwen3-4b-instruct-2507-q4_k_m").unwrap();
+        let llm_1b7 = find_model_spec("qwen3-1.7b-q4_k_m").unwrap();
+        assert_eq!(format_bytes_human(asr_rt.size_bytes), "10 MiB");
+        assert_eq!(format_bytes_human(llm_vk.size_bytes), "32 MiB");
+        assert_eq!(format_bytes_human(llm_cpu.size_bytes), "24 MiB");
+        assert_eq!(format_bytes_human(asr_model.size_bytes), "838 MiB");
+        assert_eq!(format_bytes_human(llm_4b.size_bytes), "2.33 GiB");
+        assert_eq!(format_bytes_human(llm_1b7.size_bytes), "1.03 GiB");
 
         let dir = unique_temp_dir("installed");
         fs::create_dir_all(&dir).unwrap();
-        assert!(!is_model_installed(&dir, &catalog[0]));
-        assert!(!is_model_installed(&dir, &catalog[1]));
+        assert!(!is_model_installed(&dir, asr_model));
+        assert!(!is_model_installed(&dir, llm_4b));
 
-        let asr_dir = model_local_path(&dir, &catalog[0]);
+        let asr_dir = model_local_path(&dir, asr_model);
         fs::create_dir_all(asr_dir.join("tokenizer")).unwrap();
         fs::write(asr_dir.join("conv_frontend.onnx"), b"ok").unwrap();
         fs::write(asr_dir.join("encoder.int8.onnx"), b"ok").unwrap();
         // Incomplete until decoder + tokenizer files are all present.
-        assert!(!is_model_installed(&dir, &catalog[0]));
+        assert!(!is_model_installed(&dir, asr_model));
         fs::write(asr_dir.join("decoder.int8.onnx"), b"ok").unwrap();
         fs::write(asr_dir.join("tokenizer/vocab.json"), b"{}").unwrap();
         fs::write(asr_dir.join("tokenizer/merges.txt"), b"").unwrap();
         fs::write(asr_dir.join("tokenizer/tokenizer_config.json"), b"{}").unwrap();
-        assert!(is_model_installed(&dir, &catalog[0]));
+        assert!(is_model_installed(&dir, asr_model));
 
         // TarSlip guard rejects absolute paths and `..` traversal.
         assert!(validate_tar_entry_path("/etc/passwd").is_err());
         assert!(validate_tar_entry_path("model/../../evil").is_err());
         assert!(validate_tar_entry_path("model/tokenizer/vocab.json").is_ok());
 
-        fs::write(model_local_path(&dir, &catalog[1]), b"gguf").unwrap();
-        assert!(is_model_installed(&dir, &catalog[1]));
+        fs::write(model_local_path(&dir, llm_4b), b"gguf").unwrap();
+        assert!(is_model_installed(&dir, llm_4b));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -757,6 +1034,110 @@ mod tests {
         srv.join().unwrap();
         assert!(err.contains("Content-Range"));
         assert!(!part.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downloads_and_extracts_llm_runtime_tar_gz_and_discovers_binary() {
+        let dir = unique_temp_dir("llm-rt");
+        let src_root = dir.join("src");
+        let src_bin_dir = src_root.join("llama-b13880").join("bin");
+        fs::create_dir_all(&src_bin_dir).unwrap();
+        fs::write(src_bin_dir.join("llama-server"), b"#!/bin/sh\necho ok\n").unwrap();
+
+        let archive_path = dir.join("llama-b13880.tar.gz");
+        let tar_status = Command::new("tar")
+            .args(["-czf"])
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&src_root)
+            .arg("llama-b13880")
+            .status()
+            .unwrap();
+        assert!(tar_status.success());
+        let archive_bytes = fs::read(&archive_path).unwrap();
+
+        let models_dir = dir.join("models");
+        let (url, _, srv) = spawn_range_server(archive_bytes.clone());
+        let spec = ModelSpec {
+            id: "llama-cpp-vulkan-linux-x64",
+            display_name: "llama.cpp Vulkan",
+            description: "test",
+            kind: ModelKind::LlmRuntime,
+            filename: "llama-b13880-bin-ubuntu-vulkan-x64.tar.gz",
+            extracted_dir_name: Some("llama-b13880-vulkan"),
+            size_bytes: archive_bytes.len() as u64,
+            sha256: None,
+            urls: &[],
+        };
+        let installed_bin = download_model_from_urls(&spec, &[url.as_str()], &models_dir, |_| {})
+            .expect("download and extract llm runtime");
+        srv.join().unwrap();
+
+        assert_eq!(
+            installed_bin.file_name().and_then(|n| n.to_str()),
+            Some("llama-server")
+        );
+        assert!(installed_bin.is_file());
+        assert!(is_model_installed(&models_dir, &spec));
+        assert_eq!(
+            find_installed_llama_server(&models_dir).as_deref(),
+            Some(installed_bin.as_path())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downloads_and_extracts_asr_runtime_tar_bz2_and_discovers_shared_lib() {
+        let dir = unique_temp_dir("asr-rt");
+        let src_root = dir.join("src");
+        let src_lib_dir = src_root
+            .join("sherpa-onnx-v2.0.4-linux-x64-shared-no-tts-lib")
+            .join("lib");
+        fs::create_dir_all(&src_lib_dir).unwrap();
+        fs::write(src_lib_dir.join("libsherpa-onnx-c-api.so"), b"fake-elf").unwrap();
+
+        let archive_path = dir.join("sherpa.tar.bz2");
+        let tar_status = Command::new("tar")
+            .args(["-cjf"])
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&src_root)
+            .arg("sherpa-onnx-v2.0.4-linux-x64-shared-no-tts-lib")
+            .status()
+            .unwrap();
+        assert!(tar_status.success());
+        let archive_bytes = fs::read(&archive_path).unwrap();
+
+        let models_dir = dir.join("models");
+        let (url, _, srv) = spawn_range_server(archive_bytes.clone());
+        let spec = ModelSpec {
+            id: "sherpa-onnx-runtime-linux-x64",
+            display_name: "sherpa-onnx",
+            description: "test",
+            kind: ModelKind::AsrRuntime,
+            filename: "sherpa-onnx-v2.0.4-linux-x64-shared-no-tts-lib.tar.bz2",
+            extracted_dir_name: Some("sherpa-onnx-v2.0.4-linux-x64-shared-no-tts-lib"),
+            size_bytes: archive_bytes.len() as u64,
+            sha256: None,
+            urls: &[],
+        };
+        let installed_lib = download_model_from_urls(&spec, &[url.as_str()], &models_dir, |_| {})
+            .expect("download and extract asr runtime");
+        srv.join().unwrap();
+
+        assert_eq!(
+            installed_lib.file_name().and_then(|n| n.to_str()),
+            Some("libsherpa-onnx-c-api.so")
+        );
+        assert!(installed_lib.is_file());
+        assert!(is_model_installed(&models_dir, &spec));
+        assert_eq!(
+            find_installed_asr_runtime_lib(&models_dir).as_deref(),
+            Some(installed_lib.as_path())
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

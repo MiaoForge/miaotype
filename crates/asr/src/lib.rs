@@ -156,11 +156,14 @@ impl fmt::Debug for SherpaRuntime {
 }
 
 impl SherpaRuntime {
-    /// Load `explicit_path` (or `libsherpa-onnx-c-api.so`) and enforce the `2.x` ABI guard.
+    /// Load `explicit_path` (or auto-discovered managed `libsherpa-onnx-c-api.so`, falling back
+    /// to system `libsherpa-onnx-c-api.so`) and enforce the `2.x` ABI guard.
     pub fn load(explicit_path: Option<&Path>) -> Result<Self, AsrError> {
         let target = match explicit_path {
             Some(path) => path.to_string_lossy().into_owned(),
-            None => DEFAULT_SHERPA_LIB_NAME.to_owned(),
+            None => discover_managed_sherpa_lib()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| DEFAULT_SHERPA_LIB_NAME.to_owned()),
         };
         // SAFETY: Loading a shared library runs its init routines; we only load
         // either the user-configured `asr_runtime_lib` path or the standard
@@ -225,6 +228,48 @@ fn read_runtime_version(library: &Library) -> Result<String, AsrError> {
         .to_string_lossy()
         .into_owned();
     Ok(ver)
+}
+
+/// Auto-discover a downloaded `libsherpa-onnx-c-api.so` under
+/// `$XDG_DATA_HOME/miaotype/models/runtimes` (or `~/.local/share/miaotype/models/runtimes`).
+fn discover_managed_sherpa_lib() -> Option<PathBuf> {
+    let base = if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(xdg)
+            .join("miaotype")
+            .join("models")
+            .join("runtimes")
+    } else {
+        let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+        PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("miaotype")
+            .join("models")
+            .join("runtimes")
+    };
+    if !base.is_dir() {
+        return None;
+    }
+    let mut stack = vec![base];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path.file_name().and_then(|n| n.to_str()) == Some(DEFAULT_SHERPA_LIB_NAME)
+            {
+                return Some(path);
+            } else if path.is_dir() {
+                subdirs.push(path);
+            }
+        }
+        subdirs.sort();
+        stack.extend(subdirs);
+    }
+    None
 }
 
 /// Non-invasive runtime library probe (used by `miaotype doctor`).

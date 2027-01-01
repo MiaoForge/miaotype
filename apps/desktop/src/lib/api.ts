@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AudioDevicesResultDto,
   AutostartStatusDto,
+  LocalLlmServiceDto,
   MicTestLevelPayload,
   MicTestResultDto,
   ModelDownloadProgressPayload,
@@ -108,6 +109,15 @@ function makeMockOverview(): SettingsOverviewDto {
     autostart: {
       available: false,
       enabled: false,
+      detail: "浏览器预览模式",
+    },
+    local_llm: {
+      available: false,
+      binary_ready: false,
+      model_ready: false,
+      active: false,
+      endpoint: "http://127.0.0.1:18080/v1",
+      model_name: null,
       detail: "浏览器预览模式",
     },
     models_dir: "<preview>/models",
@@ -314,6 +324,20 @@ export const settingsApi = {
       throw new Error("浏览器预览模式不支持下载模型");
     }
     return invoke<ModelDownloadResultDto>("start_model_download", { id, mirrorFirst });
+  },
+
+  async startLocalLlmService(): Promise<LocalLlmServiceDto> {
+    if (!isTauriRuntime()) {
+      throw new Error("浏览器预览模式不支持启动本地整理服务");
+    }
+    return invoke<LocalLlmServiceDto>("start_local_llm_service");
+  },
+
+  async stopLocalLlmService(): Promise<LocalLlmServiceDto> {
+    if (!isTauriRuntime()) {
+      throw new Error("浏览器预览模式不支持停止本地整理服务");
+    }
+    return invoke<LocalLlmServiceDto>("stop_local_llm_service");
   },
 
   async listenDownloadProgress(
