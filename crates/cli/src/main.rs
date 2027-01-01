@@ -55,6 +55,49 @@ struct DoctorReport {
     network_used: bool,
 }
 
+fn probe_hyprland_capsule_rules() -> (CheckStatus, String) {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        });
+    let Some(hypr_dir) = base.map(|b| b.join("hypr")) else {
+        return (
+            CheckStatus::Untested,
+            "cannot resolve ~/.config/hypr".to_owned(),
+        );
+    };
+    let candidates = [
+        hypr_dir.join("hyprland.lua"),
+        hypr_dir.join("hyprland.conf"),
+        hypr_dir.join("conf.d").join("miaotype.conf"),
+        hypr_dir.join("conf.d").join("miaotype.lua"),
+    ];
+    for path in &candidates {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            let has_capsule = content.contains("MiaoType Capsule");
+            let has_no_focus =
+                content.contains("no_initial_focus") || content.contains("noinitialfocus");
+            if has_capsule && has_no_focus {
+                return (
+                    CheckStatus::Ready,
+                    format!(
+                        "detected MiaoType Capsule no_initial_focus rule in {}",
+                        path.display()
+                    ),
+                );
+            }
+        }
+    }
+    (
+        CheckStatus::Unconfigured,
+        "MiaoType Capsule no_initial_focus rule not detected in ~/.config/hypr (see docs/configuration.md)".to_owned(),
+    )
+}
+
 fn default_config_path() -> Option<PathBuf> {
     if let Some(xdg) = env::var_os("XDG_CONFIG_HOME")
         && !xdg.is_empty()
@@ -293,6 +336,35 @@ fn run_doctor(config_override: Option<PathBuf>) -> DoctorReport {
         .as_ref()
         .is_some_and(|c| c.features.global_shortcuts_portal_enabled);
     let portal_version = miaotype_linux::portal_version();
+
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty()) {
+        let (status, detail) = probe_hyprland_capsule_rules();
+        checks.push(DoctorCheck {
+            name: "hyprland_windowrules",
+            status,
+            detail,
+        });
+    }
+
+    let atspi_enabled = loaded_config
+        .as_ref()
+        .is_some_and(|c| c.features.atspi_inplace_learn_enabled);
+    let atspi = miaotype_linux::probe_atspi_bus();
+    checks.push(DoctorCheck {
+        name: "atspi_inplace_learn",
+        status: if !atspi_enabled {
+            CheckStatus::Unconfigured
+        } else if atspi.available {
+            CheckStatus::Ready
+        } else {
+            CheckStatus::Unavailable
+        },
+        detail: if !atspi_enabled {
+            format!("disabled in config ({})", atspi.detail)
+        } else {
+            atspi.detail
+        },
+    });
     checks.push(DoctorCheck {
         name: "portal_shortcuts",
         status: if !portal_enabled {

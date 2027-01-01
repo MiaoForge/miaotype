@@ -17,6 +17,8 @@ use thiserror::Error;
 
 const DEFAULT_PRE_PASTE_DELAY_MS: u64 = 50;
 const DEFAULT_RESTORE_DELAY_MS: u64 = 350;
+const MAX_RICH_CLIPBOARD_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RICH_CLIPBOARD_MIMES: usize = 8;
 
 /// Coarse classification of the focused window (contains no window title).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +124,20 @@ trait WaylandOps: Send + Sync {
     fn trigger_ctrl_v(&self) -> Result<(), PasteTriggerError>;
     fn active_window_json(&self) -> Option<String>;
     fn capabilities(&self) -> DeliveryCapabilities;
+    fn supports_rich_clipboard_restore(&self) -> bool {
+        false
+    }
+    fn snapshot_rich_clipboard(&self, _types: &str) -> Option<Vec<(String, Vec<u8>)>> {
+        None
+    }
+    fn restore_multi_mime_clipboard(
+        &self,
+        _entries: &[(String, Vec<u8>)],
+    ) -> Result<(), DeliveryError> {
+        Err(DeliveryError::ClipboardWriteFailed {
+            reason: "multi-MIME restore unsupported".to_owned(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -443,6 +459,37 @@ fn is_harmless_x11_meta_mime(lower: &str) -> bool {
     )
 }
 
+/// Return `true` when a multi-MIME clipboard contains plain text plus rich text /
+/// editor formats (e.g. `text/html`, `chromium/x-web-custom-data`, `text/x-vscode-editor-data`)
+/// and NO images, audio, video, or file lists — making it eligible for lossless
+/// multi-MIME backup and restore.
+pub fn is_restorable_rich_text_mime_types(output: &str) -> bool {
+    let types: Vec<String> = output
+        .lines()
+        .map(|l| l.trim().to_ascii_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if types.is_empty() {
+        return false;
+    }
+    for lower in &types {
+        if lower.starts_with("image/")
+            || lower.starts_with("audio/")
+            || lower.starts_with("video/")
+            || matches!(
+                lower.as_str(),
+                "text/uri-list" | "x-special/gnome-copied-files"
+            )
+        {
+            return false;
+        }
+    }
+    types.iter().any(|lower| is_plain_text_mime(lower))
+        && !types
+            .iter()
+            .all(|lower| is_plain_text_mime(lower) || is_harmless_x11_meta_mime(lower))
+}
+
 /// Return `true` only when all MIME entries are strictly plain text (no `text/html`,
 /// custom editor metadata, images, or files).
 pub fn is_strictly_plain_text_mime_types(output: &str) -> bool {
@@ -491,7 +538,14 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Execute single-shot paste with plain-text clipboard protection and best-effort restore.
+enum RestorePayload {
+    None,
+    Clear,
+    Plain(String),
+    MultiMime(Vec<(String, Vec<u8>)>),
+}
+
+/// Execute single-shot paste with plain-text & lossless rich-text clipboard protection.
 fn execute_single_paste<O: WaylandOps>(
     ops: &O,
     text: &str,
@@ -512,25 +566,32 @@ fn execute_single_paste<O: WaylandOps>(
     let clip_state = classify_clipboard_mime_types(&types);
     let was_empty_or_strictly_plain =
         types.trim().is_empty() || is_strictly_plain_text_mime_types(&types);
-    let can_restore_plain = match clip_state {
-        ClipboardState::SafePlainText => was_empty_or_strictly_plain,
-        ClipboardState::NonText if allow_overwrite_non_text => false,
-        ClipboardState::Uncertain if allow_overwrite_non_text => false,
+    let restore_payload = match clip_state {
+        ClipboardState::SafePlainText if !was_empty_or_strictly_plain => RestorePayload::None,
+        ClipboardState::SafePlainText if types.trim().is_empty() => RestorePayload::Clear,
+        ClipboardState::SafePlainText => match ops.read_plain_clipboard() {
+            Ok(Some(prev)) => RestorePayload::Plain(prev),
+            Ok(None) => RestorePayload::Clear,
+            Err(_) if allow_overwrite_non_text => RestorePayload::None,
+            Err(_) => return DeliveryOutcome::NotSent(NotSentReason::ClipboardUncertain),
+        },
+        ClipboardState::NonText
+            if !allow_overwrite_non_text
+                && ops.supports_rich_clipboard_restore()
+                && is_restorable_rich_text_mime_types(&types) =>
+        {
+            match ops.snapshot_rich_clipboard(&types) {
+                Some(entries) if !entries.is_empty() => RestorePayload::MultiMime(entries),
+                _ => return DeliveryOutcome::NotSent(NotSentReason::NonTextClipboard),
+            }
+        }
+        ClipboardState::NonText if allow_overwrite_non_text => RestorePayload::None,
+        ClipboardState::Uncertain if allow_overwrite_non_text => RestorePayload::None,
         ClipboardState::NonText => {
             return DeliveryOutcome::NotSent(NotSentReason::NonTextClipboard);
         }
         ClipboardState::Uncertain => {
             return DeliveryOutcome::NotSent(NotSentReason::ClipboardUncertain);
-        }
-    };
-
-    let previous_plain = if !can_restore_plain || types.trim().is_empty() {
-        None
-    } else {
-        match ops.read_plain_clipboard() {
-            Ok(prev) => prev,
-            Err(_) if allow_overwrite_non_text => None,
-            Err(_) => return DeliveryOutcome::NotSent(NotSentReason::ClipboardUncertain),
         }
     };
 
@@ -545,18 +606,18 @@ fn execute_single_paste<O: WaylandOps>(
     let trigger_res = ops.trigger_ctrl_v();
     match trigger_res {
         Ok(()) => {
-            if can_restore_plain {
+            if !matches!(restore_payload, RestorePayload::None) {
                 if !restore_delay.is_zero() {
                     thread::sleep(restore_delay);
                 }
-                restore_if_unchanged(ops, text, previous_plain.as_deref());
+                restore_if_unchanged(ops, text, &restore_payload);
             }
             // A simulated keystroke can never confirm target insertion.
             DeliveryOutcome::Dispatched
         }
         Err(PasteTriggerError::Unavailable | PasteTriggerError::SpawnFailed) => {
-            if can_restore_plain {
-                restore_if_unchanged(ops, text, previous_plain.as_deref());
+            if !matches!(restore_payload, RestorePayload::None) {
+                restore_if_unchanged(ops, text, &restore_payload);
             }
             DeliveryOutcome::NotSent(NotSentReason::UncertainTarget)
         }
@@ -567,9 +628,9 @@ fn execute_single_paste<O: WaylandOps>(
     }
 }
 
-/// Restore previous plain-text clipboard ONLY when the clipboard still holds strictly
-/// plain text equal to `written_text`. Never overwrites multi-MIME or newer user copies.
-fn restore_if_unchanged<O: WaylandOps>(ops: &O, written_text: &str, previous: Option<&str>) {
+/// Restore previous clipboard ONLY when the clipboard still holds strictly
+/// plain text equal to `written_text`. Never overwrites newer user copies.
+fn restore_if_unchanged<O: WaylandOps>(ops: &O, written_text: &str, payload: &RestorePayload) {
     let Ok(cur_types) = ops.list_clipboard_types() else {
         return;
     };
@@ -582,12 +643,16 @@ fn restore_if_unchanged<O: WaylandOps>(ops: &O, written_text: &str, previous: Op
     if current != written_text {
         return;
     }
-    match previous {
-        Some(prev) => {
+    match payload {
+        RestorePayload::None => {}
+        RestorePayload::Clear => {
+            let _ = ops.clear_clipboard();
+        }
+        RestorePayload::Plain(prev) => {
             let _ = ops.write_clipboard(prev);
         }
-        None => {
-            let _ = ops.clear_clipboard();
+        RestorePayload::MultiMime(entries) => {
+            let _ = ops.restore_multi_mime_clipboard(entries);
         }
     }
 }
@@ -810,6 +875,79 @@ impl WaylandOps for WaylandDeliveryBackend {
             quick_paste_ready,
         }
     }
+
+    fn supports_rich_clipboard_restore(&self) -> bool {
+        cfg!(target_os = "linux") && command_in_path("wl-paste")
+    }
+
+    fn snapshot_rich_clipboard(&self, types: &str) -> Option<Vec<(String, Vec<u8>)>> {
+        if !command_in_path("wl-paste") {
+            return None;
+        }
+        let mut seen = Vec::<String>::new();
+        for raw_line in types.lines() {
+            let mime = raw_line.trim();
+            let lower = mime.to_ascii_lowercase();
+            if mime.is_empty()
+                || is_harmless_x11_meta_mime(&lower)
+                || seen.iter().any(|s| s.eq_ignore_ascii_case(mime))
+            {
+                continue;
+            }
+            seen.push(mime.to_owned());
+            if seen.len() > MAX_RICH_CLIPBOARD_MIMES {
+                return None;
+            }
+        }
+        if seen.is_empty() {
+            return None;
+        }
+        let mut total_bytes = 0usize;
+        let mut entries = Vec::with_capacity(seen.len());
+        for mime in seen {
+            let out = Command::new("wl-paste")
+                .args(["--no-newline", "--type", &mime])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(out.stdout.len());
+            if total_bytes > MAX_RICH_CLIPBOARD_BYTES {
+                return None;
+            }
+            entries.push((mime, out.stdout));
+        }
+        if entries.is_empty() {
+            None
+        } else {
+            Some(entries)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn restore_multi_mime_clipboard(
+        &self,
+        entries: &[(String, Vec<u8>)],
+    ) -> Result<(), DeliveryError> {
+        use wl_clipboard_rs::copy::{ClipboardType, MimeSource, MimeType, Options, Source};
+        let sources: Vec<MimeSource> = entries
+            .iter()
+            .map(|(mime, data)| MimeSource {
+                source: Source::Bytes(data.clone().into_boxed_slice()),
+                mime_type: MimeType::Specific(mime.clone()),
+            })
+            .collect();
+        let mut opts = Options::new();
+        // Strictly Regular clipboard — NEVER touch PRIMARY selection.
+        opts.clipboard(ClipboardType::Regular);
+        opts.copy_multi(sources)
+            .map_err(|e| DeliveryError::ClipboardWriteFailed {
+                reason: format!("wl-clipboard-rs multi-MIME restore failed: {e}"),
+            })
+    }
 }
 
 impl DeliveryBackend for WaylandDeliveryBackend {
@@ -832,7 +970,17 @@ impl DeliveryBackend for WaylandDeliveryBackend {
         let target_trust =
             target_trust_with_policy(start_window, current.as_ref(), window_level_paste);
         let clipboard_state = match self.list_clipboard_types() {
-            Ok(types) => classify_clipboard_mime_types(&types),
+            Ok(types) => {
+                let raw = classify_clipboard_mime_types(&types);
+                if raw == ClipboardState::NonText
+                    && self.supports_rich_clipboard_restore()
+                    && is_restorable_rich_text_mime_types(&types)
+                {
+                    ClipboardState::SafePlainText
+                } else {
+                    raw
+                }
+            }
             Err(_) => ClipboardState::Uncertain,
         };
         DeliveryPlan {
@@ -1167,7 +1315,17 @@ impl DeliveryBackend for FakeDeliveryBackend {
         let target_trust =
             target_trust_with_policy(start_window, current.as_ref(), window_level_paste);
         let clipboard_state = match self.list_clipboard_types() {
-            Ok(types) => classify_clipboard_mime_types(&types),
+            Ok(types) => {
+                let raw = classify_clipboard_mime_types(&types);
+                if raw == ClipboardState::NonText
+                    && self.supports_rich_clipboard_restore()
+                    && is_restorable_rich_text_mime_types(&types)
+                {
+                    ClipboardState::SafePlainText
+                } else {
+                    raw
+                }
+            }
             Err(_) => ClipboardState::Uncertain,
         };
         DeliveryPlan {
@@ -1548,5 +1706,26 @@ mod tests {
             target_trust_with_policy(Some(&ide_clean), Some(&ide_dirty), true),
             TargetTrust::TrustedRegular
         );
+    }
+
+    #[test]
+    fn distinguishes_restorable_rich_text_from_protected_media_and_files() {
+        assert!(is_restorable_rich_text_mime_types(
+            "text/plain;charset=utf-8\ntext/html\nchromium/x-web-custom-data\nTARGETS"
+        ));
+        assert!(is_restorable_rich_text_mime_types(
+            "text/plain\ntext/html\ntext/x-vscode-editor-data"
+        ));
+        // Pure plain text does not need multi-MIME restore.
+        assert!(!is_restorable_rich_text_mime_types(
+            "text/plain;charset=utf-8\nUTF8_STRING\nTARGETS"
+        ));
+        // Images, files, audio, and video MUST NEVER be marked restorable rich text.
+        assert!(!is_restorable_rich_text_mime_types("image/png\ntext/plain"));
+        assert!(!is_restorable_rich_text_mime_types(
+            "text/uri-list\ntext/plain"
+        ));
+        assert!(!is_restorable_rich_text_mime_types("audio/wav\ntext/plain"));
+        assert!(!is_restorable_rich_text_mime_types("x-custom/opaque"));
     }
 }
