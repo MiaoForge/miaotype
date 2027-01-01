@@ -93,7 +93,7 @@ function makeMockStats(): UsageStatsDto {
 
 function makeMockOverview(): SettingsOverviewDto {
   return {
-    version: "0.1.3",
+    version: "0.1.4",
     repo_url: "https://github.com/MiaoForge/miaotype",
     daemon: {
       online: false,
@@ -277,7 +277,7 @@ export const settingsApi = {
   async checkForUpdates(): Promise<UpdateCheckDto> {
     if (!isTauriRuntime()) {
       return {
-        current_version: "0.1.3",
+        current_version: "0.1.4",
         status: "up_to_date",
         latest_version: null,
         release_url: null,

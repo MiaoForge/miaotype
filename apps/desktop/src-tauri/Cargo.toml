@@ -9,7 +9,7 @@ custom-protocol = ["tauri/custom-protocol"]
 [package]
 default-run = "miaotype-desktop"
 name = "miaotype-desktop"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Cross-platform Tauri settings client for MiaoType (isolated from the root GTK4 workspace)."
