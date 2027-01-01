@@ -71,6 +71,14 @@ pub enum Tone {
     Formal,
 }
 
+/// Curated `(spoken -> polished)` few-shot example explicitly saved by the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StyleExample {
+    pub spoken: String,
+    pub polished: String,
+}
+
 /// Style preferences for Layer 2 polishing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -79,6 +87,18 @@ pub struct StyleConfig {
     pub tone: Tone,
     /// Allow natural semantic paragraphing and quotation marks for direct speech/errors.
     pub semantic_formatting: bool,
+    /// Optional short personal style guidance appended to the local polish prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_prompt: Option<String>,
+    /// Optional personal filler words to remove (e.g. `["就是说", "然后的话"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_fillers: Vec<String>,
+    /// Optional tone words/phrases to preserve (e.g. `["我觉得", "吧"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep_words: Vec<String>,
+    /// Optional curated `(spoken -> polished)` few-shot examples (capped at 8).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<StyleExample>,
 }
 
 impl Default for StyleConfig {
@@ -87,6 +107,10 @@ impl Default for StyleConfig {
             conciseness: Conciseness::Light,
             tone: Tone::Balanced,
             semantic_formatting: true,
+            custom_prompt: None,
+            remove_fillers: Vec::new(),
+            keep_words: Vec::new(),
+            examples: Vec::new(),
         }
     }
 }
@@ -1184,6 +1208,13 @@ terms = [
                 conciseness: Conciseness::Concise,
                 tone: Tone::Formal,
                 semantic_formatting: false,
+                custom_prompt: Some("偏开发口语，少用书面连接词".to_owned()),
+                remove_fillers: vec!["就是说".to_owned()],
+                keep_words: vec!["我觉得".to_owned()],
+                examples: vec![StyleExample {
+                    spoken: "呃，就是说这个接口先别改".to_owned(),
+                    polished: "这个接口先别改。".to_owned(),
+                }],
             },
             features: FeaturesConfig {
                 selection_command_enabled: false,

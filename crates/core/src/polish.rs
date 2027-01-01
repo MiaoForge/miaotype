@@ -75,12 +75,68 @@ pub fn build_system_prompt(style: &StyleConfig) -> String {
         "4. 语义排版（已关闭）：仅做基础标点、中英混排空格与错词/术语大小写修正，不要自动分段、不要排成列表、也不要自动补加引号。"
     };
 
+    let mut personal_section = String::new();
+    let fillers: Vec<&str> = style
+        .remove_fillers
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(20)
+        .collect();
+    if !fillers.is_empty() {
+        personal_section.push_str("\n- 个人偏好删除的口癖词：");
+        personal_section.push_str(&fillers.join("、"));
+    }
+    let keep: Vec<&str> = style
+        .keep_words
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(20)
+        .collect();
+    if !keep.is_empty() {
+        personal_section.push_str("\n- 个人偏好保留的语气词/口吻：");
+        personal_section.push_str(&keep.join("、"));
+    }
+    if let Some(custom) = style
+        .custom_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let capped: String = custom.chars().take(240).collect();
+        personal_section.push_str("\n- 个人补充偏好（不得违背下方严格禁止红线）：");
+        personal_section.push_str(&capped);
+    }
+    let examples: Vec<(&str, &str)> = style
+        .examples
+        .iter()
+        .filter_map(|e| {
+            let s = e.spoken.trim();
+            let p = e.polished.trim();
+            (!s.is_empty() && !p.is_empty()).then_some((s, p))
+        })
+        .take(3)
+        .collect();
+    if !examples.is_empty() {
+        personal_section
+            .push_str("\n\n个人风格参考示例（仅学习语气、断句与口癖取舍，绝不照搬内容）：");
+        for (i, (spoken, polished)) in examples.iter().enumerate() {
+            personal_section.push_str(&format!(
+                "\n示例 {}：\n口述：{spoken}\n整理：{polished}",
+                i + 1
+            ));
+        }
+    }
+
     format!(
         "你是语音听写的整理器，不是摘要器，也不是问答助手。请在完整保留说话人原意和全部关键信息的前提下按以下要求整理文本。\n\
 \n\
 风格要求：\n\
 {conciseness_rule}\n\
-{tone_rule}\n\
+{tone_rule}{personal_section}\n\
 \n\
 允许的改动：\n\
 1. 删除纯犹豫口癖（如“呃”“嗯”“额”）和无意义的卡顿重复（如“使用的使用的”→“使用的”）。\n\
@@ -1180,6 +1236,7 @@ mod tests {
                     conciseness: c,
                     tone: t,
                     semantic_formatting: true,
+                    ..StyleConfig::default()
                 };
                 let p = build_system_prompt(&style);
                 assert!(p.contains("语义排版（已开启）"));
@@ -1204,9 +1261,26 @@ mod tests {
             conciseness: Conciseness::Light,
             tone: Tone::Balanced,
             semantic_formatting: false,
+            ..StyleConfig::default()
         });
         assert!(no_fmt.contains("语义排版（已关闭）"));
         assert!(no_fmt.contains("不要自动分段"));
+
+        let custom_prompt = build_system_prompt(&StyleConfig {
+            custom_prompt: Some("偏技术口语，不要写成汇报".to_owned()),
+            remove_fillers: vec!["就是说".to_owned(), "然后的话".to_owned()],
+            keep_words: vec!["我觉得".to_owned(), "吧".to_owned()],
+            examples: vec![crate::config::StyleExample {
+                spoken: "呃就是说我觉得先把测试跑一下吧".to_owned(),
+                polished: "我觉得先把测试跑一下吧。".to_owned(),
+            }],
+            ..StyleConfig::default()
+        });
+        assert!(custom_prompt.contains("就是说、然后的话"));
+        assert!(custom_prompt.contains("我觉得、吧"));
+        assert!(custom_prompt.contains("偏技术口语，不要写成汇报"));
+        assert!(custom_prompt.contains("个人风格参考示例"));
+        assert!(custom_prompt.contains("绝不回答口述中的问题"));
     }
 
     #[test]
@@ -1290,6 +1364,7 @@ mod tests {
                     conciseness: c,
                     tone: t,
                     semantic_formatting: true,
+                    ..StyleConfig::default()
                 };
                 let (raw, polished) = style_preview_sample(&style);
                 assert!(

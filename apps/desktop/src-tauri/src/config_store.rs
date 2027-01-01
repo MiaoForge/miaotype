@@ -33,7 +33,18 @@ const KNOWN_TOP_KEYS: &[&str] = &[
 ];
 
 const KNOWN_TABLE_KEYS: &[(&str, &[&str])] = &[
-    ("style", &["conciseness", "tone", "semantic_formatting"]),
+    (
+        "style",
+        &[
+            "conciseness",
+            "tone",
+            "semantic_formatting",
+            "custom_prompt",
+            "remove_fillers",
+            "keep_words",
+            "examples",
+        ],
+    ),
     (
         "features",
         &[
@@ -243,6 +254,71 @@ fn apply_patch_to_doc(doc: &mut DocumentMut, patch: &SettingsPatchDto) -> Result
         style["conciseness"] = value(c_str);
         style["tone"] = value(t_str);
         style["semantic_formatting"] = value(patch.style.semantic_formatting);
+        if let Some(custom) = patch
+            .style
+            .custom_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            style["custom_prompt"] = value(custom);
+        } else {
+            style.remove("custom_prompt");
+        }
+        if patch.style.remove_fillers.is_empty() {
+            style.remove("remove_fillers");
+        } else {
+            let mut arr = Array::new();
+            for item in patch
+                .style
+                .remove_fillers
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .take(20)
+            {
+                arr.push(item);
+            }
+            style["remove_fillers"] = value(arr);
+        }
+        if patch.style.keep_words.is_empty() {
+            style.remove("keep_words");
+        } else {
+            let mut arr = Array::new();
+            for item in patch
+                .style
+                .keep_words
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .take(20)
+            {
+                arr.push(item);
+            }
+            style["keep_words"] = value(arr);
+        }
+        if patch.style.examples.is_empty() {
+            style.remove("examples");
+        } else {
+            let mut aot = toml_edit::ArrayOfTables::new();
+            for ex in patch
+                .style
+                .examples
+                .iter()
+                .filter(|e| !e.spoken.trim().is_empty() && !e.polished.trim().is_empty())
+                .take(8)
+            {
+                let mut t = Table::new();
+                t["spoken"] = value(ex.spoken.trim());
+                t["polished"] = value(ex.polished.trim());
+                aot.push(t);
+            }
+            if aot.is_empty() {
+                style.remove("examples");
+            } else {
+                style["examples"] = Item::ArrayOfTables(aot);
+            }
+        }
     }
 
     {
@@ -635,6 +711,10 @@ future_glossary_tag = "keep-glossary"
                 conciseness: Conciseness::Concise,
                 tone: Tone::Formal,
                 semantic_formatting: false,
+                custom_prompt: None,
+                remove_fillers: Vec::new(),
+                keep_words: Vec::new(),
+                examples: Vec::new(),
             },
             features: dto.features.clone(),
             glossary: crate::dto::GlossaryDto {

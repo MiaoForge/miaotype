@@ -14,7 +14,7 @@ pub mod updater;
 
 pub use config::{
     Conciseness, Config, ConfigError, FeaturesConfig, GlossaryConfig, PolishConfig, RedactedSecret,
-    StyleConfig, Tone, save_config_to_toml_file, upsert_glossary_in_toml_file,
+    StyleConfig, StyleExample, Tone, save_config_to_toml_file, upsert_glossary_in_toml_file,
 };
 pub use glossary::{
     Layer1Output, apply_layer1, extract_learned_alias, extract_learned_aliases,

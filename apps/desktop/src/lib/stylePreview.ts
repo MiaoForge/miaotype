@@ -1,7 +1,9 @@
 import type { StyleDto } from "../types/settings";
 
 /** Zero-latency preview matching `miaotype_core::style_preview_sample`. */
-export function stylePreviewSample(style: StyleDto): { raw: string; output: string } {
+export function stylePreviewSample(
+  style: Pick<StyleDto, "conciseness" | "tone" | "semantic_formatting">,
+): { raw: string; output: string } {
   const raw =
     "呃不过我觉得这个超时改成十五秒，呃不，五十秒应该还是要很多微调的，对了别碰 prod 啊";
 

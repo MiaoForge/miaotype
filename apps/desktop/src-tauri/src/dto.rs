@@ -11,10 +11,25 @@ use serde::{Deserialize, Serialize};
 
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StyleExampleDto {
+    pub spoken: String,
+    pub polished: String,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StyleDto {
     pub conciseness: Conciseness,
     pub tone: Tone,
     pub semantic_formatting: bool,
+    #[serde(default)]
+    pub custom_prompt: Option<String>,
+    #[serde(default)]
+    pub remove_fillers: Vec<String>,
+    #[serde(default)]
+    pub keep_words: Vec<String>,
+    #[serde(default)]
+    pub examples: Vec<StyleExampleDto>,
 }
 
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -132,6 +147,18 @@ impl SettingsDto {
                 conciseness: cfg.style.conciseness,
                 tone: cfg.style.tone,
                 semantic_formatting: cfg.style.semantic_formatting,
+                custom_prompt: cfg.style.custom_prompt.clone(),
+                remove_fillers: cfg.style.remove_fillers.clone(),
+                keep_words: cfg.style.keep_words.clone(),
+                examples: cfg
+                    .style
+                    .examples
+                    .iter()
+                    .map(|e| StyleExampleDto {
+                        spoken: e.spoken.clone(),
+                        polished: e.polished.clone(),
+                    })
+                    .collect(),
             },
             features: FeaturesDto {
                 selection_command_enabled: cfg.features.selection_command_enabled,
@@ -358,6 +385,7 @@ fn desktop_bindings() {
         UiSnapshot,
         UiCommand,
         OverlayFrame,
+        StyleExampleDto,
         StyleDto,
         FeaturesDto,
         GlossaryDto,

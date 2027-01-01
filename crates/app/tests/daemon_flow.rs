@@ -861,6 +861,7 @@ fn records_privacy_safe_stats_and_hot_reloads_full_config_and_polish_toggle() {
         conciseness: Conciseness::Concise,
         tone: Tone::Formal,
         semantic_formatting: false,
+        ..StyleConfig::default()
     };
     updated.polish = Some(PolishConfig {
         enabled: false,

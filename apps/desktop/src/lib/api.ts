@@ -39,6 +39,10 @@ function makeMockSettings(): SettingsDto {
       conciseness: "light",
       tone: "balanced",
       semantic_formatting: true,
+      custom_prompt: null,
+      remove_fillers: [],
+      keep_words: [],
+      examples: [],
     },
     features: {
       selection_command_enabled: true,

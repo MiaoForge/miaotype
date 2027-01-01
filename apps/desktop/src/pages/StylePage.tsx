@@ -1,5 +1,5 @@
-import type { CSSProperties } from "react";
-import { PageCard, SwitchRow } from "../components/Controls";
+import { useState, type CSSProperties } from "react";
+import { Divider, PageCard, SwitchRow } from "../components/Controls";
 import { stylePreviewSample } from "../lib/stylePreview";
 import type { Conciseness, SettingsDto, Tone } from "../types/settings";
 
@@ -7,6 +7,14 @@ const CONCISENESS_ORDER: Conciseness[] = ["verbatim", "light", "concise"];
 const CONCISENESS_LABELS = ["原汁原味", "轻度顺句", "干练精简"];
 const TONE_ORDER: Tone[] = ["casual", "balanced", "formal"];
 const TONE_LABELS = ["活泼口语", "平和适中", "正式严谨"];
+
+function splitTagInput(raw: string): string[] {
+  return raw
+    .split(/[,，、\n]/)
+    .map((s) => s.trim())
+    .filter((s, idx, arr) => s.length > 0 && arr.indexOf(s) === idx)
+    .slice(0, 20);
+}
 
 interface StylePageProps {
   settings: SettingsDto;
@@ -17,6 +25,26 @@ export function StylePage({ settings, onUpdate }: StylePageProps) {
   const cIdx = Math.max(0, CONCISENESS_ORDER.indexOf(settings.style.conciseness));
   const tIdx = Math.max(0, TONE_ORDER.indexOf(settings.style.tone));
   const preview = stylePreviewSample(settings.style);
+  const [customDraft, setCustomDraft] = useState(settings.style.custom_prompt ?? "");
+  const [fillersDraft, setFillersDraft] = useState(settings.style.remove_fillers.join("，"));
+  const [keepDraft, setKeepDraft] = useState(settings.style.keep_words.join("，"));
+  const [newSpoken, setNewSpoken] = useState("");
+  const [newPolished, setNewPolished] = useState("");
+
+  const addExample = () => {
+    const spoken = newSpoken.trim();
+    const polished = newPolished.trim();
+    if (!spoken || !polished || settings.style.examples.length >= 8) return;
+    onUpdate((prev) => ({
+      ...prev,
+      style: {
+        ...prev.style,
+        examples: [...prev.style.examples, { spoken, polished }].slice(0, 8),
+      },
+    }));
+    setNewSpoken("");
+    setNewPolished("");
+  };
 
   return (
     <div className="page">
@@ -111,6 +139,142 @@ export function StylePage({ settings, onUpdate }: StylePageProps) {
             }))
           }
         />
+      </PageCard>
+
+      <PageCard>
+        <span className="card-title">个人口吻与口癖偏好</span>
+        <span className="subtle">
+          仅作用于整理提示词，仍严格遵守不回答问题、不篡改否定与数字红线。
+        </span>
+
+        <div className="field-stack">
+          <label className="subtle" htmlFor="style-custom-prompt">
+            补充风格说明（可选）
+          </label>
+          <input
+            id="style-custom-prompt"
+            className="input"
+            type="text"
+            maxLength={240}
+            placeholder="例如：偏开发口语，少用书面连接词，保留“我觉得”"
+            value={customDraft}
+            onChange={(e) => setCustomDraft(e.target.value)}
+            onBlur={() => {
+              const trimmed = customDraft.trim();
+              const next = trimmed.length > 0 ? trimmed : null;
+              if (next !== (settings.style.custom_prompt ?? null)) {
+                onUpdate((prev) => ({
+                  ...prev,
+                  style: { ...prev.style, custom_prompt: next },
+                }));
+              }
+            }}
+          />
+        </div>
+
+        <div className="field-stack">
+          <label className="subtle" htmlFor="style-remove-fillers">
+            自定义删除口癖词（逗号分隔）
+          </label>
+          <input
+            id="style-remove-fillers"
+            className="input"
+            type="text"
+            placeholder="例如：就是说，然后的话，怎么说呢"
+            value={fillersDraft}
+            onChange={(e) => setFillersDraft(e.target.value)}
+            onBlur={() => {
+              const parsed = splitTagInput(fillersDraft);
+              onUpdate((prev) => ({
+                ...prev,
+                style: { ...prev.style, remove_fillers: parsed },
+              }));
+            }}
+          />
+        </div>
+
+        <div className="field-stack">
+          <label className="subtle" htmlFor="style-keep-words">
+            自定义保留语气词（逗号分隔）
+          </label>
+          <input
+            id="style-keep-words"
+            className="input"
+            type="text"
+            placeholder="例如：我觉得，吧，哈哈"
+            value={keepDraft}
+            onChange={(e) => setKeepDraft(e.target.value)}
+            onBlur={() => {
+              const parsed = splitTagInput(keepDraft);
+              onUpdate((prev) => ({
+                ...prev,
+                style: { ...prev.style, keep_words: parsed },
+              }));
+            }}
+          />
+        </div>
+
+        <Divider />
+
+        <div className="card-head">
+          <span className="card-title">个人风格范例（{settings.style.examples.length} / 8）</span>
+          <span className="subtle">整理时自动参考前 3 条，学习你的语气与断句</span>
+        </div>
+
+        {settings.style.examples.map((ex, idx) => (
+          <div key={`${idx}-${ex.spoken}`} className="preview-well">
+            <div className="card-row">
+              <div className="model-info">
+                <div className="preview-raw">口述：{ex.spoken}</div>
+                <div className="preview-out">整理：{ex.polished}</div>
+              </div>
+              <button
+                type="button"
+                className="btn"
+                onClick={() =>
+                  onUpdate((prev) => ({
+                    ...prev,
+                    style: {
+                      ...prev.style,
+                      examples: prev.style.examples.filter((_, i) => i !== idx),
+                    },
+                  }))
+                }
+              >
+                删除
+              </button>
+            </div>
+          </div>
+        ))}
+
+        {settings.style.examples.length < 8 ? (
+          <div className="field-stack">
+            <input
+              className="input"
+              type="text"
+              placeholder="口述原话（例：呃就是说我觉得先把测试跑一下吧）"
+              value={newSpoken}
+              onChange={(e) => setNewSpoken(e.target.value)}
+            />
+            <input
+              className="input"
+              type="text"
+              placeholder="你满意的整理版（例：我觉得先把测试跑一下吧。）"
+              value={newPolished}
+              onChange={(e) => setNewPolished(e.target.value)}
+            />
+            <div>
+              <button
+                type="button"
+                className="btn btn-accent"
+                disabled={!newSpoken.trim() || !newPolished.trim()}
+                onClick={addExample}
+              >
+                添加风格范例
+              </button>
+            </div>
+          </div>
+        ) : null}
       </PageCard>
     </div>
   );
