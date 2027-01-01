@@ -29,5 +29,6 @@
 | [技术架构设计](design-zh.md) | 守护进程编排、三层文字管线、诚实投递状态机与隐私保护设计 |
 | [桌面功能需求](desktop-features-zh.md) · [桌面架构设计](desktop-design-zh.md) · [任务与验收](desktop-goals-zh.md) | 专注 Linux 打磨的共享桌面需求、平台适配边界与验收标准（保留通用架构，Windows/macOS 不主动官方维护）。另见 [Linux 共享客户端试用与验收](desktop-linux-zh.md) |
 | [功能支持清单](features-zh.md) | 逐项功能实现状态、启用条件、降级行为与实测范围说明 |
+| [自适应学习与 Hyprland 优化规划](adaptive-learning-zh.md) | 免 `Ctrl+C` 原处改词学习（AT-SPI2）、含糊多变体纠错、个人风格 Few-Shot 与多 MIME 无损剪贴板规划 |
 | [视觉规范总览](assets/miaotype-design-spec.svg) | 图标、悬浮胶囊与草稿条矢量设计稿（预览图：[miaotype-design-spec-preview.png](assets/miaotype-design-spec-preview.png)） |
 | [示例配置](../config.example.toml) | 无私有路径的 `config.toml` 模板，受仓内测试持续校验 |
