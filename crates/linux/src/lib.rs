@@ -1,4 +1,9 @@
 //! Read-only Linux desktop probes. No device, selection or clipboard access.
+
+pub mod atspi;
+
+pub use atspi::{AtspiFocusedTextObserver, AtspiProbe, probe_atspi_bus};
+
 use miaotype_audio::probe_audio_capability;
 use miaotype_core::Config;
 use miaotype_delivery::{DeliveryBackend, WaylandDeliveryBackend};

@@ -111,11 +111,18 @@ impl DaemonRuntime {
                         None
                     } else {
                         watch.tick_counter = watch.tick_counter.saturating_add(1);
-                        if watch.tick_counter.is_multiple_of(3) {
+                        let run_clip =
+                            watch.clipboard_enabled && watch.tick_counter.is_multiple_of(3);
+                        let run_atspi = watch.atspi_enabled && watch.tick_counter.is_multiple_of(6);
+                        if run_clip || run_atspi {
                             Some((
                                 watch.watch_id,
                                 watch.pasted_text.clone(),
                                 watch.baseline_clipboard.clone(),
+                                run_clip,
+                                run_atspi,
+                                watch.target_window,
+                                watch.last_atspi_text.clone(),
                             ))
                         } else {
                             None
@@ -139,75 +146,140 @@ impl DaemonRuntime {
         let expired_preparing_handle_stopped = expired_preparing_handle.is_some();
         drop(expired_preparing_handle);
 
-        // Probe plain clipboard outside the lock only every 3rd tick during the 30s watch window.
+        // Probe plain clipboard (every 3rd tick) and opt-in AT-SPI2 focused editable text
+        // (every 6th tick) outside the lock during the 30s watch window.
         // Re-verify `watch_id`, lock state, and Idle phase under the lock so late probes can
         // NEVER resurrect a suggestion after cancel, lock-screen, or a newer session.
         let mut promoted_to_save: Vec<(Option<std::path::PathBuf>, String, String)> = Vec::new();
         let mut learning_to_save: Option<(std::path::PathBuf, miaotype_core::LearningStore)> = None;
-        if let Some((probe_watch_id, pasted_text, baseline_clipboard)) = watch_probe
-            && let Some(copied) = self.delivery.read_plain_clipboard_text()
-            && copied != pasted_text
-            && Some(&copied) != baseline_clipboard.as_ref()
+        if let Some((
+            probe_watch_id,
+            pasted_text,
+            baseline_clipboard,
+            run_clip,
+            run_atspi,
+            target_window,
+            prev_atspi_text,
+        )) = watch_probe
         {
-            let pairs = extract_learned_aliases_from_snippet(&pasted_text, &copied);
-            if !pairs.is_empty() {
+            let mut observed_edited: Option<String> = None;
+            let mut atspi_sensitive = false;
+            let mut next_atspi_debounce: Option<String> = None;
+
+            if run_clip
+                && let Some(copied) = self.delivery.read_plain_clipboard_text()
+                && copied != pasted_text
+                && Some(&copied) != baseline_clipboard.as_ref()
+            {
+                observed_edited = Some(copied);
+            }
+
+            if observed_edited.is_none() && run_atspi {
+                // Verify active window hasn't changed before touching AT-SPI2.
+                let same_window = match (target_window, self.delivery.capture_window_ref()) {
+                    (Some(tw), Some(cw)) => tw.handle_hash == cw.handle_hash,
+                    (None, _) => true,
+                    _ => false,
+                };
+                if same_window {
+                    match self.focused_text.read_focused_editable_text() {
+                        crate::platform::FocusedTextObservation::SensitiveSkipped => {
+                            atspi_sensitive = true;
+                        }
+                        crate::platform::FocusedTextObservation::EditableText(cur_text) => {
+                            if cur_text != pasted_text {
+                                if prev_atspi_text.as_deref() == Some(cur_text.as_str()) {
+                                    // Stable across 2 consecutive probes (~1s): user paused editing.
+                                    observed_edited = Some(cur_text);
+                                } else {
+                                    next_atspi_debounce = Some(cur_text);
+                                }
+                            }
+                        }
+                        crate::platform::FocusedTextObservation::Unavailable => {}
+                    }
+                }
+            }
+
+            if atspi_sensitive {
                 let mut inner = self.inner.lock().unwrap();
-                let watch_still_valid = inner
+                if inner
                     .post_paste_watch
                     .as_ref()
-                    .is_some_and(|w| w.watch_id == probe_watch_id && now < w.expires_at_ms);
-                if watch_still_valid
-                    && !self.lock_state.is_blocking()
-                    && inner.state_machine.phase() == SessionPhase::Idle
+                    .is_some_and(|w| w.watch_id == probe_watch_id)
                 {
                     inner.post_paste_watch = None;
-                    let mut first_suggestion: Option<(String, String)> = None;
-                    let mut promoted_labels: Vec<String> = Vec::new();
-                    let mut learning_dirty = false;
+                }
+            } else if let Some(debounce_text) = next_atspi_debounce {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(w) = inner
+                    .post_paste_watch
+                    .as_mut()
+                    .filter(|w| w.watch_id == probe_watch_id)
+                {
+                    w.last_atspi_text = Some(debounce_text);
+                }
+            } else if let Some(edited) = observed_edited {
+                let pairs = extract_learned_aliases_from_snippet(&pasted_text, &edited);
+                if !pairs.is_empty() {
+                    let mut inner = self.inner.lock().unwrap();
+                    let watch_still_valid = inner
+                        .post_paste_watch
+                        .as_ref()
+                        .is_some_and(|w| w.watch_id == probe_watch_id && now < w.expires_at_ms);
+                    if watch_still_valid
+                        && !self.lock_state.is_blocking()
+                        && inner.state_machine.phase() == SessionPhase::Idle
+                    {
+                        inner.post_paste_watch = None;
+                        let mut first_suggestion: Option<(String, String)> = None;
+                        let mut promoted_labels: Vec<String> = Vec::new();
+                        let mut learning_dirty = false;
 
-                    for (from, to) in pairs {
-                        let already_mapped =
-                            inner.config.glossary.aliases.get(&from).map(String::as_str)
-                                == Some(to.as_str());
-                        if already_mapped || inner.learning.is_ignored(&from, &to) {
-                            continue;
-                        }
-                        let promoted = inner.learning.record_correction(
-                            &from,
-                            &to,
-                            now,
-                            DEFAULT_AUTO_PROMOTE_THRESHOLD,
-                        );
-                        learning_dirty = true;
-                        if promoted {
-                            inner
-                                .config
-                                .glossary
-                                .aliases
-                                .insert(from.clone(), to.clone());
-                            if !inner.config.glossary.terms.iter().any(|t| t == &to) {
-                                inner.config.glossary.terms.push(to.clone());
+                        for (from, to) in pairs {
+                            let already_mapped =
+                                inner.config.glossary.aliases.get(&from).map(String::as_str)
+                                    == Some(to.as_str());
+                            if already_mapped || inner.learning.is_ignored(&from, &to) {
+                                continue;
                             }
-                            promoted_labels.push(format!("{from}→{to}"));
-                            promoted_to_save.push((inner.config_path.clone(), from, to));
-                        } else if first_suggestion.is_none() {
-                            first_suggestion = Some((from, to));
+                            let promoted = inner.learning.record_correction(
+                                &from,
+                                &to,
+                                now,
+                                DEFAULT_AUTO_PROMOTE_THRESHOLD,
+                            );
+                            learning_dirty = true;
+                            if promoted {
+                                inner
+                                    .config
+                                    .glossary
+                                    .aliases
+                                    .insert(from.clone(), to.clone());
+                                if !inner.config.glossary.terms.iter().any(|t| t == &to) {
+                                    inner.config.glossary.terms.push(to.clone());
+                                }
+                                promoted_labels.push(format!("{from}→{to}"));
+                                promoted_to_save.push((inner.config_path.clone(), from, to));
+                            } else if first_suggestion.is_none() {
+                                first_suggestion = Some((from, to));
+                            }
                         }
-                    }
 
-                    if learning_dirty && let Some(path) = inner.learning_path.clone() {
-                        learning_to_save = Some((path, inner.learning.clone()));
+                        if learning_dirty && let Some(path) = inner.learning_path.clone() {
+                            learning_to_save = Some((path, inner.learning.clone()));
+                        }
+                        if !promoted_labels.is_empty() {
+                            inner.transient_notice = Some((
+                                format!("已自动记住：{}", promoted_labels.join("、")),
+                                now.saturating_add(NOTICE_DURATION_MS),
+                            ));
+                        } else if let Some((from, to)) = first_suggestion {
+                            inner.learn_suggestion =
+                                Some((from, to, now.saturating_add(LEARN_SUGGESTION_DURATION_MS)));
+                        }
+                        snap = self.build_ui_snapshot(&mut inner, now, self.current_rms());
                     }
-                    if !promoted_labels.is_empty() {
-                        inner.transient_notice = Some((
-                            format!("已自动记住：{}", promoted_labels.join("、")),
-                            now.saturating_add(NOTICE_DURATION_MS),
-                        ));
-                    } else if let Some((from, to)) = first_suggestion {
-                        inner.learn_suggestion =
-                            Some((from, to, now.saturating_add(LEARN_SUGGESTION_DURATION_MS)));
-                    }
-                    snap = self.build_ui_snapshot(&mut inner, now, self.current_rms());
                 }
             }
         }
@@ -1384,13 +1456,20 @@ impl DaemonRuntime {
                     if accepted && matches!(outcome, miaotype_core::DeliveryOutcome::Dispatched) {
                         inner.dispatched_capsule_until_ms =
                             Some(fin_now.saturating_add(DISPATCHED_CAPSULE_DURATION_MS));
-                        if clipboard_learn_enabled && !rt.lock_state.is_blocking() {
+                        let atspi_enabled = inner.config.features.atspi_inplace_learn_enabled;
+                        if (clipboard_learn_enabled || atspi_enabled)
+                            && !rt.lock_state.is_blocking()
+                        {
                             let wid = inner.next_watch_id;
                             inner.next_watch_id = inner.next_watch_id.wrapping_add(1).max(1);
                             inner.post_paste_watch = Some(PostPasteWatch {
                                 watch_id: wid,
                                 pasted_text: text,
                                 baseline_clipboard,
+                                clipboard_enabled: clipboard_learn_enabled,
+                                atspi_enabled,
+                                target_window: start_window,
+                                last_atspi_text: None,
                                 expires_at_ms: fin_now.saturating_add(POST_PASTE_WATCH_MS),
                                 tick_counter: 0,
                             });

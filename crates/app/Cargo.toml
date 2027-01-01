@@ -23,6 +23,7 @@ miaotype-audio = { path = "../audio" }
 miaotype-core = { path = "../core" }
 miaotype-delivery = { path = "../delivery" }
 miaotype-ipc = { path = "../ipc" }
+miaotype-linux = { path = "../linux" }
 miaotype-runtime = { path = "../runtime" }
 serde.workspace = true
 serde_json.workspace = true

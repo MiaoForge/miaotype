@@ -106,6 +106,31 @@ impl MprisController for NoopMprisController {
     fn resume_paused(&self, _players: &[PausedPlayer]) {}
 }
 
+/// Privacy-safe observation from an opt-in focused-text observer (e.g. Linux AT-SPI2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusedTextObservation {
+    /// Focused non-sensitive editable text widget returned bounded text.
+    EditableText(String),
+    /// Focused widget is a password field or terminal — MUST abort post-paste watch immediately.
+    SensitiveSkipped,
+    /// Accessibility bus unavailable or focused widget does not expose editable text.
+    Unavailable,
+}
+
+/// Platform-neutral observer for opt-in post-paste in-place edit learning.
+pub trait FocusedTextObserver: Send + Sync {
+    fn read_focused_editable_text(&self) -> FocusedTextObservation;
+}
+
+/// Default no-op observer used when AT-SPI2 is unavailable or in offline tests.
+pub struct NoopFocusedTextObserver;
+
+impl FocusedTextObserver for NoopFocusedTextObserver {
+    fn read_focused_editable_text(&self) -> FocusedTextObservation {
+        FocusedTextObservation::Unavailable
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

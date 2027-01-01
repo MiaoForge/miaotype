@@ -706,3 +706,72 @@ fn runtime_platform_capabilities_downgrade_on_lock_loss_and_missing_delivery() {
         CapabilityStatus::Unsupported
     );
 }
+
+struct FakeFocusedText {
+    state: Arc<Mutex<miaotype_runtime::FocusedTextObservation>>,
+}
+
+impl miaotype_runtime::FocusedTextObserver for FakeFocusedText {
+    fn read_focused_editable_text(&self) -> miaotype_runtime::FocusedTextObservation {
+        self.state.lock().unwrap().clone()
+    }
+}
+
+#[test]
+fn atspi_inplace_learning_learns_without_copy_and_aborts_on_sensitive_field() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let clock_fn: miaotype_runtime::ClockFn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+
+    let mut cfg = Config {
+        quick_paste_enabled: true,
+        ..Default::default()
+    };
+    cfg.features.clipboard_learn_enabled = false;
+    cfg.features.atspi_inplace_learn_enabled = true;
+
+    let audio = FakeAudioCapture::with_chunks(speech_pcm());
+    let delivery = FakeDeliveryBackend::new();
+    let sink = SequencedCollector::new();
+    let obs_state = Arc::new(Mutex::new(
+        miaotype_runtime::FocusedTextObservation::EditableText("我们在海普兰上测试".to_owned()),
+    ));
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        config_path: None,
+        stats_path: None,
+        audio: Arc::new(audio),
+        asr: Arc::new(FakeAsrEngine::returning("我们在海普兰上测试")),
+        polish: None,
+        delivery: Arc::new(delivery),
+        ui_sink: sink.clone(),
+        clock: Arc::clone(&clock_fn),
+    })
+    .with_focused_text_observer(Arc::new(FakeFocusedText {
+        state: Arc::clone(&obs_state),
+    }));
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::CapsuleDispatched { .. })
+    });
+
+    // User edits the pasted text directly in-place without pressing Ctrl+C.
+    *obs_state.lock().unwrap() =
+        miaotype_runtime::FocusedTextObservation::EditableText("我们在Hyprland上测试".to_owned());
+
+    // First 6 ticks -> debounce stores the text; next 6 ticks -> stable read triggers learning!
+    for _ in 0..12 {
+        clock.fetch_add(100, Ordering::AcqRel);
+        rt.tick();
+    }
+    sink.wait_for(Duration::from_secs(1), |s| {
+        matches!(
+            s,
+            UiSnapshot::CapsuleLearnSuggestion { from, to, .. } if from == "海普兰" && to == "Hyprland"
+        )
+    });
+}

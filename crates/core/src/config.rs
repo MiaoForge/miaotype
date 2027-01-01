@@ -97,6 +97,9 @@ impl Default for StyleConfig {
 pub struct FeaturesConfig {
     pub selection_command_enabled: bool,
     pub clipboard_learn_enabled: bool,
+    /// Opt-in Linux AT-SPI2 in-place edit learning after paste (skips password/terminal fields).
+    #[serde(default)]
+    pub atspi_inplace_learn_enabled: bool,
     pub offline_quick_ask_enabled: bool,
     pub mpris_pause_enabled: bool,
     pub global_shortcuts_portal_enabled: bool,
@@ -107,6 +110,7 @@ impl Default for FeaturesConfig {
         Self {
             selection_command_enabled: true,
             clipboard_learn_enabled: true,
+            atspi_inplace_learn_enabled: false,
             offline_quick_ask_enabled: false,
             mpris_pause_enabled: false,
             global_shortcuts_portal_enabled: false,
@@ -1184,6 +1188,7 @@ terms = [
             features: FeaturesConfig {
                 selection_command_enabled: false,
                 clipboard_learn_enabled: true,
+                atspi_inplace_learn_enabled: true,
                 offline_quick_ask_enabled: true,
                 mpris_pause_enabled: true,
                 global_shortcuts_portal_enabled: true,

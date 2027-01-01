@@ -39,6 +39,7 @@ const KNOWN_TABLE_KEYS: &[(&str, &[&str])] = &[
         &[
             "selection_command_enabled",
             "clipboard_learn_enabled",
+            "atspi_inplace_learn_enabled",
             "offline_quick_ask_enabled",
             "mpris_pause_enabled",
             "global_shortcuts_portal_enabled",
@@ -248,6 +249,7 @@ fn apply_patch_to_doc(doc: &mut DocumentMut, patch: &SettingsPatchDto) -> Result
         let features = ensure_table(doc, "features");
         features["selection_command_enabled"] = value(patch.features.selection_command_enabled);
         features["clipboard_learn_enabled"] = value(patch.features.clipboard_learn_enabled);
+        features["atspi_inplace_learn_enabled"] = value(patch.features.atspi_inplace_learn_enabled);
         features["offline_quick_ask_enabled"] = value(patch.features.offline_quick_ask_enabled);
         features["mpris_pause_enabled"] = value(patch.features.mpris_pause_enabled);
         features["global_shortcuts_portal_enabled"] =

@@ -95,13 +95,26 @@ export function ShortcutsPage({
         />
         <Divider />
         <SwitchRow
-          title="复制改词提示记词"
-          tooltip="直出后 10 秒内仅在检测到主动复制纯文本修正句时提示记入本地词表"
+          title="复制改词自动学习"
+          tooltip="直出后 30 秒内复制修正句或局部片段时自动提取多处改词；高频纠错自动写入本地词表"
           checked={settings.features.clipboard_learn_enabled}
           onChange={(checked) =>
             onUpdate((prev) => ({
               ...prev,
               features: { ...prev.features, clipboard_learn_enabled: checked },
+            }))
+          }
+        />
+        <Divider />
+        <SwitchRow
+          title="原处改词自动学习（AT-SPI2）"
+          description="直出后 30 秒内免按 Ctrl+C，直接在目标输入框修改错词即可学习（跳过密码框与终端）"
+          tooltip="通过 Linux 无障碍总线 AT-SPI2 读取当前焦点可编辑控件；GTK / Qt / Firefox 原生支持，Chrome / Electron 需开启无障碍树"
+          checked={settings.features.atspi_inplace_learn_enabled}
+          onChange={(checked) =>
+            onUpdate((prev) => ({
+              ...prev,
+              features: { ...prev.features, atspi_inplace_learn_enabled: checked },
             }))
           }
         />

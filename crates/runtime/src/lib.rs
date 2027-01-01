@@ -19,7 +19,8 @@ pub use capabilities::{
     evaluate_platform_capabilities,
 };
 pub use platform::{
-    LockScreenState, LockStateFlag, MprisController, NoopMprisController, PausedPlayer,
+    FocusedTextObservation, FocusedTextObserver, LockScreenState, LockStateFlag, MprisController,
+    NoopFocusedTextObserver, NoopMprisController, PausedPlayer,
 };
 pub use types::{
     AsrEngineStatus, AsrLoaderFn, ClockFn, DraftCapabilities, NoopUiSink, RuntimeDeps, UiCommand,
@@ -53,6 +54,7 @@ pub struct DaemonRuntime {
     asr_reload_gen: Arc<AtomicU64>,
     delivery: Arc<dyn DeliveryBackend>,
     mpris: Arc<dyn MprisController>,
+    focused_text: Arc<dyn FocusedTextObserver>,
     ui_sink: Arc<dyn UiSink>,
     clock: ClockFn,
     live_rms_bits: Arc<AtomicU32>,
@@ -120,6 +122,7 @@ impl DaemonRuntime {
             asr_reload_gen: Arc::new(AtomicU64::new(0)),
             delivery: deps.delivery,
             mpris: Arc::new(NoopMprisController),
+            focused_text: Arc::new(NoopFocusedTextObserver),
             ui_sink: deps.ui_sink,
             clock: deps.clock,
             live_rms_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
@@ -159,6 +162,13 @@ impl DaemonRuntime {
     /// Attach a custom [`MprisController`] (defaults to [`NoopMprisController`]).
     pub fn with_mpris(mut self, mpris: Arc<dyn MprisController>) -> Self {
         self.mpris = mpris;
+        self
+    }
+
+    /// Attach an opt-in [`FocusedTextObserver`] (e.g. Linux AT-SPI2) for post-paste
+    /// in-place edit learning without requiring `Ctrl+C`.
+    pub fn with_focused_text_observer(mut self, observer: Arc<dyn FocusedTextObserver>) -> Self {
+        self.focused_text = observer;
         self
     }
 

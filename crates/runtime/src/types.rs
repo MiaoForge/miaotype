@@ -276,6 +276,10 @@ pub(crate) struct PostPasteWatch {
     pub(crate) watch_id: u64,
     pub(crate) pasted_text: String,
     pub(crate) baseline_clipboard: Option<String>,
+    pub(crate) clipboard_enabled: bool,
+    pub(crate) atspi_enabled: bool,
+    pub(crate) target_window: Option<WindowRef>,
+    pub(crate) last_atspi_text: Option<String>,
     pub(crate) expires_at_ms: u64,
     pub(crate) tick_counter: u8,
 }

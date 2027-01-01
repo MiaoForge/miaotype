@@ -22,6 +22,7 @@ pub struct StyleDto {
 pub struct FeaturesDto {
     pub selection_command_enabled: bool,
     pub clipboard_learn_enabled: bool,
+    pub atspi_inplace_learn_enabled: bool,
     pub offline_quick_ask_enabled: bool,
     pub mpris_pause_enabled: bool,
     pub global_shortcuts_portal_enabled: bool,
@@ -135,6 +136,7 @@ impl SettingsDto {
             features: FeaturesDto {
                 selection_command_enabled: cfg.features.selection_command_enabled,
                 clipboard_learn_enabled: cfg.features.clipboard_learn_enabled,
+                atspi_inplace_learn_enabled: cfg.features.atspi_inplace_learn_enabled,
                 offline_quick_ask_enabled: cfg.features.offline_quick_ask_enabled,
                 mpris_pause_enabled: cfg.features.mpris_pause_enabled,
                 global_shortcuts_portal_enabled: cfg.features.global_shortcuts_portal_enabled,

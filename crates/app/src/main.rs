@@ -188,6 +188,7 @@ fn build_runtime(
     .with_asr_status(asr_status)
     .with_asr_loader(Arc::new(load_sherpa_asr_engine))
     .with_mpris(Arc::new(DbusMprisController::new()))
+    .with_focused_text_observer(Arc::new(miaotype_linux::AtspiFocusedTextObserver))
 }
 
 fn main() -> ExitCode {
