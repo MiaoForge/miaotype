@@ -47,7 +47,7 @@ function makeMockSettings(): SettingsDto {
     features: {
       selection_command_enabled: true,
       clipboard_learn_enabled: true,
-      atspi_inplace_learn_enabled: false,
+      atspi_inplace_learn_enabled: true,
       offline_quick_ask_enabled: false,
       mpris_pause_enabled: false,
       global_shortcuts_portal_enabled: false,

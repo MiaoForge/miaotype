@@ -24,8 +24,24 @@ interface ToastState {
   text: string;
 }
 
+function initialPageFromQuery(): SettingsPageId {
+  if (typeof window === "undefined") return "overview";
+  const p = new URLSearchParams(window.location.search).get("page");
+  if (
+    p === "overview" ||
+    p === "style" ||
+    p === "shortcuts" ||
+    p === "glossary" ||
+    p === "models" ||
+    p === "general"
+  ) {
+    return p;
+  }
+  return "overview";
+}
+
 export function App() {
-  const [activePage, setActivePage] = useState<SettingsPageId>("overview");
+  const [activePage, setActivePage] = useState<SettingsPageId>(initialPageFromQuery);
   const [settings, setSettings] = useState<SettingsDto | null>(null);
   const [stats, setStats] = useState<UsageStatsDto | null>(null);
   const [overview, setOverview] = useState<SettingsOverviewDto | null>(null);

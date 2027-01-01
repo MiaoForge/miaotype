@@ -53,6 +53,7 @@ export function ShortcutsPage({
         <Divider />
         <SwitchRow
           title="本地离线快问"
+          description="无选区时按指令键，由本机整理模型直接简短回答"
           tooltip="仅在启用本地回环整理模型且确认选区为空时生效"
           checked={settings.features.offline_quick_ask_enabled}
           onChange={(checked) =>
@@ -65,7 +66,7 @@ export function ShortcutsPage({
       </PageCard>
 
       <PageCard>
-        <span className="card-title">投递行为</span>
+        <span className="section-label">投递行为</span>
         <SwitchRow
           title="自动粘贴到输入框"
           description="遇到语义风险、图片剪贴板或锁屏状态不明时保留草稿"
@@ -93,28 +94,31 @@ export function ShortcutsPage({
             onUpdate((prev) => ({ ...prev, auto_expand_draft: checked }))
           }
         />
-        <Divider />
+      </PageCard>
+
+      <PageCard>
+        <span className="section-label">自动学习</span>
         <SwitchRow
-          title="复制改词自动学习"
-          tooltip="直出后 30 秒内复制修正句或局部片段时自动提取多处改词；高频纠错自动写入本地词表"
-          checked={settings.features.clipboard_learn_enabled}
-          onChange={(checked) =>
-            onUpdate((prev) => ({
-              ...prev,
-              features: { ...prev.features, clipboard_learn_enabled: checked },
-            }))
-          }
-        />
-        <Divider />
-        <SwitchRow
-          title="原处改词自动学习（AT-SPI2）"
-          description="直出后 30 秒内免按 Ctrl+C，直接在目标输入框修改错词即可学习（跳过密码框与终端）"
-          tooltip="通过 Linux 无障碍总线 AT-SPI2 读取当前焦点可编辑控件；GTK / Qt / Firefox 原生支持，Chrome / Electron 需开启无障碍树"
+          title="原处改词自动学习"
+          description="粘贴后 30 秒内直接在目标输入框改错词即可学习，无需按 Ctrl+C（自动跳过密码框与终端）"
+          tooltip="基于 Linux AT-SPI2 无障碍总线；GTK / Qt / Firefox 原生支持，Chrome / Electron 需开启无障碍树"
           checked={settings.features.atspi_inplace_learn_enabled}
           onChange={(checked) =>
             onUpdate((prev) => ({
               ...prev,
               features: { ...prev.features, atspi_inplace_learn_enabled: checked },
+            }))
+          }
+        />
+        <Divider />
+        <SwitchRow
+          title="复制改词自动学习"
+          description="粘贴后 30 秒内复制修改后的句子或片段时，自动提取多处错词并高频写入本地词表"
+          checked={settings.features.clipboard_learn_enabled}
+          onChange={(checked) =>
+            onUpdate((prev) => ({
+              ...prev,
+              features: { ...prev.features, clipboard_learn_enabled: checked },
             }))
           }
         />

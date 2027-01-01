@@ -61,7 +61,7 @@ export function ModelsPage({
       <h1 className="page-title" data-tauri-drag-region>本地模型</h1>
 
       <PageCard>
-        <span className="card-title">本地引擎</span>
+        <span className="section-label">本地引擎</span>
 
         <div className="card-row">
           <div className="card-row-left">
@@ -126,7 +126,11 @@ export function ModelsPage({
             {overview.local_llm.available ? (
               <button
                 type="button"
-                className={overview.local_llm.active ? "btn" : "btn btn-accent"}
+                className={
+                  overview.local_llm.active
+                    ? "btn btn-secondary"
+                    : "btn btn-accent btn-download"
+                }
                 disabled={
                   llmBusy ||
                   (!overview.local_llm.active &&

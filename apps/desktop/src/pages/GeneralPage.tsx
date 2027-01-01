@@ -114,7 +114,7 @@ export function GeneralPage({
       <h1 className="page-title" data-tauri-drag-region>通用</h1>
 
       <PageCard>
-        <span className="card-title">系统</span>
+        <span className="section-label">系统</span>
 
         <div className="card-row" title="登录桌面后自动常驻">
           <div className="stack-xs">
