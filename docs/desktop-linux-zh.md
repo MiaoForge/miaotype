@@ -67,4 +67,4 @@ WEBKIT_DISABLE_DMABUF_RENDERER=1 dbus-run-session -- xvfb-run -a -s "-screen 0 1
 
 修改 Rust 数据结构或 GTK 样式后，在已有前端构建的基础上，从 `apps/desktop/src-tauri` 执行 `MIAOTYPE_GENERATE_BINDINGS=1 cargo test --locked desktop_` 更新[类型](../apps/desktop/src/types/generated.ts)和[样式变量](../apps/desktop/src/theme.css)。普通测试校验生成结果，随后重建前端和客户端。
 
-尚需实机验收的项目包括真实麦克风与设备切换、系统锁屏、中文输入法、不同缩放与多屏、按应用核对焦点恢复及实际写入。模拟按键、进程成功退出和剪贴板读取均无法确认目标应用已写入。三系统运行时测试已配置到 CI，远程结果待运行。Windows 和 macOS 原生宿主、安装与实机验收另行开展。
+尚需实机验收的项目包括真实麦克风与设备切换、系统锁屏、中文输入法、不同缩放与多屏、按应用核对焦点恢复及实际写入。模拟按键、进程成功退出和剪贴板读取均无法确认目标应用已写入。`miaotype-runtime` 的多平台契约测试已配置到 CI 以保持架构通用性；Windows 和 macOS 原生宿主不再作为官方主动开发目标，仅保留扩展边界供社区按需适配。

@@ -55,16 +55,16 @@
 | --- | --- | --- |
 | 核心进程与状态机 | Rust（单常驻进程） | 低内存、单二进制、强类型状态机、易于绑定 C/HTTP/IPC |
 | CLI 控制端 | Rust 薄二进制 (`miaotype`) | 毫秒级启动，经本地 Unix Socket 向常驻进程发指令，供 WM 绑定或脚本调用 |
-| 桌面 UI | Rust + GTK4 (`gtk4-rs`)，直接内嵌常驻进程 | 零 JS/QML 工具链、内存占用低；省去 Daemon↔UI 双向事件同步复杂度 |
+| 桌面 UI | 共享桌面客户端（React + Tauri）优先，内置 GTK4 (`gtk4-rs`) 回退 | 共享设置与草稿编辑器提供统一交互，真实听写胶囊默认保留 GTK4 路径以保护焦点 |
 | 无焦点胶囊 | 可选 `gtk4-layer-shell` | 在 Hyprland/Sway 等 wlroots 合成器上实现不抢焦点悬浮胶囊；在 GNOME Wayland 等不支持 `wlr-layer-shell` 的环境自动降级为桌面通知或普通结果窗 |
 | 音频采集 | PipeWire / `pipewire-pulse` | 跟随系统默认麦克风，转为 16 kHz 单声道 PCM；仅在录音状态打开流 |
 | 本地 ASR | `sherpa-onnx` C API + Qwen3-ASR 0.6B INT8（CPU） | 只读复用已有本地权重目录；独立工作线程运行，不阻塞 GTK 主循环与状态机 |
 | 整理推理接口 | 本地服务（如 `llama.cpp`）或用户显式授权的 OpenAI 兼容 HTTP API | 首版仅对接一种标准协议，默认仅连本机不出机；未配置时可纯规则运行 |
-| 配置与词典 | TOML 文件（`~/.config/miaotype/`） | 纯文本易版本管理；图形设置界面后置 |
+| 配置与词典 | TOML 文件（`~/.config/miaotype/`） | 纯文本易版本管理，并由 6 页图形设置界面读写与原子保存 |
 
 ### 2.1 早期 UI 交互与视觉规格
 
-三端共用[同一套界面与交互](desktop-design-zh.md#共享界面与平台适配)，系统差异由平台适配层和窗口宿主处理。下列矢量稿保留作设计参考。
+共享桌面客户端与回退路径共用[同一套界面与交互](desktop-design-zh.md#共享界面与平台适配)，系统差异由平台适配层和窗口宿主处理。下列矢量稿保留作设计参考。
 
 完整纯矢量设计总览见 [miaotype-design-spec.svg](assets/miaotype-design-spec.svg)，拆分后的独立矢量组件统一存放在 `assets/`：
 
@@ -242,4 +242,4 @@ Processing ──(cancel / 锁屏)──► Idle（作废 session_id，迟到结
 - 完整 TOML 配置与个人词典加载；
 - 首次自检、60 秒到期清理、锁屏清理与异常恢复验证。
 
-全桌面矩阵适配、XDG `GlobalShortcuts` Portal、草稿卡内追说编辑与发行版打包均在 v0.1 验证日常价值后再逐步展开。
+当前各功能实现状态与实测范围见[功能支持清单](features-zh.md)，Linux 共享客户端与后续验收计划见[桌面任务与验收](desktop-goals-zh.md)。

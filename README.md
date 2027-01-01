@@ -125,7 +125,7 @@ miaotype settings
 | --- | --- |
 | [产品需求文档（PRD）](docs/prd-zh.md) | 产品目标、核心规则（R01–R09）与目标应用矩阵 |
 | [技术架构设计](docs/design-zh.md) | 状态机、三层文字管线、诚实投递模型与安全边界 |
-| [三端功能需求](docs/desktop-features-zh.md) · [桌面设计](docs/desktop-design-zh.md) · [任务与验收](docs/desktop-goals-zh.md) | 目标是 Linux、Windows、macOS 共用一套 UI，底层分别适配系统能力。另见 [Linux 共享客户端试用与验收](docs/desktop-linux-zh.md) |
+| [桌面功能需求](docs/desktop-features-zh.md) · [桌面架构设计](docs/desktop-design-zh.md) · [任务与验收](docs/desktop-goals-zh.md) | 专注 Linux 体验，同时保持共享 UI 与平台适配层解耦，便于社区按需扩展其他平台。另见 [Linux 共享客户端试用与验收](docs/desktop-linux-zh.md) |
 | [功能支持清单](docs/features-zh.md) | 逐项功能状态、启用条件与实测范围 |
 | [示例配置](config.example.toml) | 无私有路径的标准 TOML 配置模板 |
 | [开发协作规范](AGENTS.md) | 代码约定、验证清单与行为红线 |
@@ -142,7 +142,10 @@ miaotype settings
 | **Sway / Niri / River（wlroots 合成器）** | **待实机验证**（无 `hyprctl` 时焦点视为不确定并保守降级待取草稿；手动复制与 `wtype` 回退可用） |
 | **GNOME / KDE Plasma（Wayland）** | **待实机验证**（可绑定薄 CLI 或启用 XDG `GlobalShortcuts` Portal；默认待取草稿 + 手动复制基线可用） |
 | **可选 `gtk4-layer-shell` feature** | **GitHub Actions CI 自动编译与 clippy 校验**（默认构建使用无边框浮窗，启用此特性需安装对应系统库） |
+| **Windows / macOS** | **不主动官方支持**（在这两个平台上，我们认为微信输入法已经做得更好，没有必要重复造轮子；核心运行时与共享界面仍保持通用分层，欢迎有兴趣的社区开发者自行适配） |
 | **桌面锁屏自动清理监听** | 已接入 `systemd-logind` 锁屏/休眠监听（先订后查、唤醒查询失败 fail-closed；启动时无可用 logind 会话则仅允许手动取稿并定期重试）；更多桌面实机验证待补 |
+
+> **平台定位说明**：MiaoType 现阶段专注于 **Linux** 平台的日常听写体验与深度优化。如果你主要使用 Windows 或 macOS，建议直接尝试**微信输入法**等成熟方案。同时我们会继续把核心运行时、状态机和平台适配边界做得尽量通用，方便将来有需要的开发者扩展支持其他系统。
 
 ### 隐私与安全承诺
 
@@ -154,7 +157,7 @@ miaotype settings
 
 ## 开发与评测
 
-- 自动化检查：`cargo test --workspace`（146 项测试：145 passed，1 `#[ignore]` 实机 WAV 用例）、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --all --check`。
+- 自动化检查：`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --all --check`。
 - 仓内文字质量与延迟评测可使用 `miaotype-eval`（仅用于开发验证，不作为稳定公开 CLI，输出不含正文与密钥）。
 
 ## 许可证与贡献

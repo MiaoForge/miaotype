@@ -102,7 +102,7 @@
 ### 6.1 暂缓项
 - Meeting Mode（长录音/说话人分离/字幕导出）、Zero-Daemon oneshot 模式、任意外部 `stdin→stdout` 脚本管道、十余种 ASR 引擎大矩阵、显式开启的本地历史记录。
 
-Windows 和 macOS 已纳入[三端桌面计划](desktop-goals-zh.md)，尚未提供可用实现。
+Windows 和 macOS 不再作为官方主动维护目标（在这两个平台上微信输入法等方案体验更好）；本项目专注于 Linux 的深度优化，同时保留通用运行时与平台适配边界，详见[桌面架构设计](desktop-design-zh.md)与[任务与验收](desktop-goals-zh.md)。
 
 ### 6.2 产品红线（明确不做）
 - **语音自动发送回车 / 自动提交**（发送权永远归用户）。
