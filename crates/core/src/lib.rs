@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod glossary;
+pub mod learning;
 pub mod models;
 pub mod pipeline;
 pub mod polish;
@@ -15,7 +16,13 @@ pub use config::{
     Conciseness, Config, ConfigError, FeaturesConfig, GlossaryConfig, PolishConfig, RedactedSecret,
     StyleConfig, Tone, save_config_to_toml_file, upsert_glossary_in_toml_file,
 };
-pub use glossary::{Layer1Output, apply_layer1, extract_learned_alias};
+pub use glossary::{
+    Layer1Output, apply_layer1, extract_learned_alias, extract_learned_aliases,
+    extract_learned_aliases_from_snippet,
+};
+pub use learning::{
+    CandidateEntry, DEFAULT_AUTO_PROMOTE_THRESHOLD, LearningStore, TermUsage, default_learning_path,
+};
 pub use models::{
     DEFAULT_LOCAL_LLM_PORT, DownloadProgress, ModelKind, ModelSpec, builtin_model_catalog,
     default_models_dir, download_model, find_installed_asr_runtime_lib,

@@ -8,12 +8,14 @@ use std::time::Instant;
 use crate::platform::PausedPlayer;
 use miaotype_asr::AsrEngine;
 use miaotype_audio::{AudioCapture, CaptureHandle};
-use miaotype_core::{Config, Draft, PolishProvider, SessionId, SessionStateMachine, UsageStats};
+use miaotype_core::{
+    Config, Draft, LearningStore, PolishProvider, SessionId, SessionStateMachine, UsageStats,
+};
 use miaotype_delivery::{DeliveryBackend, WindowRef};
 
 pub(crate) const NOTICE_DURATION_MS: u64 = 2_200;
 pub(crate) const DISPATCHED_CAPSULE_DURATION_MS: u64 = 4_000;
-pub(crate) const POST_PASTE_WATCH_MS: u64 = 10_000;
+pub(crate) const POST_PASTE_WATCH_MS: u64 = 30_000;
 pub(crate) const LEARN_SUGGESTION_DURATION_MS: u64 = 6_000;
 pub(crate) const PREPARING_TIMEOUT_MS: u64 = 5_000;
 pub(crate) const DELAYED_PASTE_FOCUS_MS: u64 = 90;
@@ -304,6 +306,8 @@ pub(crate) struct RuntimeInner {
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) stats_path: Option<PathBuf>,
     pub(crate) stats: UsageStats,
+    pub(crate) learning_path: Option<PathBuf>,
+    pub(crate) learning: LearningStore,
     pub(crate) polish: Option<Arc<dyn PolishProvider>>,
     pub(crate) state_machine: SessionStateMachine,
     pub(crate) active_capture: Option<(SessionId, CaptureHandle)>,

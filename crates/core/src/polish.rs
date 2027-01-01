@@ -139,6 +139,7 @@ pub fn style_preview_sample(style: &StyleConfig) -> (&'static str, &'static str)
 pub struct PolishRequest {
     pub text: String,
     pub terms: Vec<String>,
+    pub aliases: Vec<(String, String)>,
     pub system_prompt: String,
     wrap_as_transcript: bool,
 }
@@ -148,6 +149,7 @@ impl PolishRequest {
         Self {
             text: text.into(),
             terms,
+            aliases: Vec::new(),
             system_prompt: SYSTEM_PROMPT.to_owned(),
             wrap_as_transcript: true,
         }
@@ -161,9 +163,15 @@ impl PolishRequest {
         Self {
             text: text.into(),
             terms,
+            aliases: Vec::new(),
             system_prompt: build_system_prompt(style),
             wrap_as_transcript: true,
         }
+    }
+
+    pub fn with_aliases(mut self, aliases: Vec<(String, String)>) -> Self {
+        self.aliases = aliases;
+        self
     }
 }
 
@@ -317,6 +325,7 @@ pub trait PolishProvider: Send + Sync {
         self.polish(&PolishRequest {
             text: user_content.to_owned(),
             terms: Vec::new(),
+            aliases: Vec::new(),
             system_prompt: system_prompt.to_owned(),
             wrap_as_transcript: false,
         })
@@ -344,6 +353,18 @@ pub fn polish_with_fallback_styled(
     provider: Option<&dyn PolishProvider>,
     style: &StyleConfig,
 ) -> PolishOutcome {
+    polish_with_fallback_styled_with_aliases(layer1_text, matched_terms, &[], provider, style)
+}
+
+/// Execute Layer 2 polish with optional personal mishearing alias hints
+/// (local loopback models only) and fall back to `layer1_text`.
+pub fn polish_with_fallback_styled_with_aliases(
+    layer1_text: &str,
+    matched_terms: &[String],
+    alias_hints: &[(String, String)],
+    provider: Option<&dyn PolishProvider>,
+    style: &StyleConfig,
+) -> PolishOutcome {
     let Some(provider) = provider else {
         return PolishOutcome::Degraded {
             text: layer1_text.to_owned(),
@@ -358,7 +379,8 @@ pub fn polish_with_fallback_styled(
         };
     }
 
-    let request = PolishRequest::new_with_style(layer1_text, matched_terms.to_vec(), style);
+    let request = PolishRequest::new_with_style(layer1_text, matched_terms.to_vec(), style)
+        .with_aliases(alias_hints.to_vec());
     match provider.polish(&request) {
         Ok(resp) => match sanitize_polish_output(&resp.text, layer1_text) {
             Some(cleaned) if is_polish_semantic_drift(layer1_text, &cleaned) => {
@@ -735,15 +757,22 @@ pub fn build_chat_completion_request(
     model: &str,
     request: &PolishRequest,
 ) -> ChatCompletionRequest {
-    let system_content = if request.terms.is_empty() {
-        request.system_prompt.clone()
-    } else {
-        format!(
-            "{}\n\n参考术语（仅在出现明显同音误写或大小写不规范时参考）：{}",
-            request.system_prompt,
-            request.terms.join(", ")
-        )
-    };
+    let mut system_content = request.system_prompt.clone();
+    if !request.terms.is_empty() {
+        system_content.push_str("\n\n参考术语（仅在出现明显同音误写或大小写不规范时参考）：");
+        system_content.push_str(&request.terms.join(", "));
+    }
+    if !request.aliases.is_empty() {
+        let pairs: Vec<String> = request
+            .aliases
+            .iter()
+            .map(|(from, to)| format!("{from}→{to}"))
+            .collect();
+        system_content.push_str(
+            "\n参考个人常见误识（若出现相同或高度近音的口述误写，结合上下文还原为目标词，不要强行替换无关词）：",
+        );
+        system_content.push_str(&pairs.join("、"));
+    }
     let user_content = if request.wrap_as_transcript {
         format_polish_user_message(&request.text)
     } else {
@@ -1276,6 +1305,7 @@ mod tests {
         let req = PolishRequest {
             text: "git revert 怎么用？".to_owned(),
             terms: Vec::new(),
+            aliases: Vec::new(),
             system_prompt: "test".to_owned(),
             wrap_as_transcript: false,
         };

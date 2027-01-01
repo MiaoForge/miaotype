@@ -9,10 +9,11 @@ use miaotype_audio::{
     AudioError, AudioEvent, CaptureHandle, SilenceConfig, analyze_and_trim_audio,
 };
 use miaotype_core::{
-    Action, BlockedReason, DeliveryPlan, Event, Notice, RiskAssessment, SessionError, SessionId,
-    SessionPhase, assess_risk, build_draft_edit_prompt, build_quick_ask_prompt,
-    build_selection_command_prompt, extract_learned_alias, run_pipeline_with_options,
-    sanitize_polish_output, today_local_date_string,
+    Action, BlockedReason, DEFAULT_AUTO_PROMOTE_THRESHOLD, DeliveryPlan, Event, Notice,
+    RiskAssessment, SessionError, SessionId, SessionPhase, assess_risk, build_draft_edit_prompt,
+    build_quick_ask_prompt, build_selection_command_prompt, extract_learned_aliases_from_snippet,
+    run_pipeline_with_options, sanitize_polish_output, today_local_date_string,
+    upsert_glossary_in_toml_file,
 };
 use miaotype_ipc::IpcResponse;
 
@@ -138,33 +139,85 @@ impl DaemonRuntime {
         let expired_preparing_handle_stopped = expired_preparing_handle.is_some();
         drop(expired_preparing_handle);
 
-        // Probe plain clipboard outside the lock only every 3rd tick during the 10s watch window.
+        // Probe plain clipboard outside the lock only every 3rd tick during the 30s watch window.
         // Re-verify `watch_id`, lock state, and Idle phase under the lock so late probes can
         // NEVER resurrect a suggestion after cancel, lock-screen, or a newer session.
+        let mut promoted_to_save: Vec<(Option<std::path::PathBuf>, String, String)> = Vec::new();
+        let mut learning_to_save: Option<(std::path::PathBuf, miaotype_core::LearningStore)> = None;
         if let Some((probe_watch_id, pasted_text, baseline_clipboard)) = watch_probe
             && let Some(copied) = self.delivery.read_plain_clipboard_text()
             && copied != pasted_text
             && Some(&copied) != baseline_clipboard.as_ref()
-            && let Some((from, to)) = extract_learned_alias(&pasted_text, &copied)
         {
-            let mut inner = self.inner.lock().unwrap();
-            let watch_still_valid = inner
-                .post_paste_watch
-                .as_ref()
-                .is_some_and(|w| w.watch_id == probe_watch_id && now < w.expires_at_ms);
-            if watch_still_valid
-                && !self.lock_state.is_blocking()
-                && inner.state_machine.phase() == SessionPhase::Idle
-            {
-                let already_mapped = inner.config.glossary.aliases.get(&from).map(String::as_str)
-                    == Some(to.as_str());
-                inner.post_paste_watch = None;
-                if !already_mapped {
-                    inner.learn_suggestion =
-                        Some((from, to, now.saturating_add(LEARN_SUGGESTION_DURATION_MS)));
+            let pairs = extract_learned_aliases_from_snippet(&pasted_text, &copied);
+            if !pairs.is_empty() {
+                let mut inner = self.inner.lock().unwrap();
+                let watch_still_valid = inner
+                    .post_paste_watch
+                    .as_ref()
+                    .is_some_and(|w| w.watch_id == probe_watch_id && now < w.expires_at_ms);
+                if watch_still_valid
+                    && !self.lock_state.is_blocking()
+                    && inner.state_machine.phase() == SessionPhase::Idle
+                {
+                    inner.post_paste_watch = None;
+                    let mut first_suggestion: Option<(String, String)> = None;
+                    let mut promoted_labels: Vec<String> = Vec::new();
+                    let mut learning_dirty = false;
+
+                    for (from, to) in pairs {
+                        let already_mapped =
+                            inner.config.glossary.aliases.get(&from).map(String::as_str)
+                                == Some(to.as_str());
+                        if already_mapped || inner.learning.is_ignored(&from, &to) {
+                            continue;
+                        }
+                        let promoted = inner.learning.record_correction(
+                            &from,
+                            &to,
+                            now,
+                            DEFAULT_AUTO_PROMOTE_THRESHOLD,
+                        );
+                        learning_dirty = true;
+                        if promoted {
+                            inner
+                                .config
+                                .glossary
+                                .aliases
+                                .insert(from.clone(), to.clone());
+                            if !inner.config.glossary.terms.iter().any(|t| t == &to) {
+                                inner.config.glossary.terms.push(to.clone());
+                            }
+                            promoted_labels.push(format!("{from}→{to}"));
+                            promoted_to_save.push((inner.config_path.clone(), from, to));
+                        } else if first_suggestion.is_none() {
+                            first_suggestion = Some((from, to));
+                        }
+                    }
+
+                    if learning_dirty && let Some(path) = inner.learning_path.clone() {
+                        learning_to_save = Some((path, inner.learning.clone()));
+                    }
+                    if !promoted_labels.is_empty() {
+                        inner.transient_notice = Some((
+                            format!("已自动记住：{}", promoted_labels.join("、")),
+                            now.saturating_add(NOTICE_DURATION_MS),
+                        ));
+                    } else if let Some((from, to)) = first_suggestion {
+                        inner.learn_suggestion =
+                            Some((from, to, now.saturating_add(LEARN_SUGGESTION_DURATION_MS)));
+                    }
                     snap = self.build_ui_snapshot(&mut inner, now, self.current_rms());
                 }
             }
+        }
+        for (cfg_path, from, to) in promoted_to_save {
+            if let Some(path) = cfg_path.as_deref() {
+                let _ = upsert_glossary_in_toml_file(path, Some((&from, &to)), Some(&to));
+            }
+        }
+        if let Some((path, store)) = learning_to_save {
+            let _ = store.save_atomic(&path);
         }
 
         self.emit_snapshot(snap);

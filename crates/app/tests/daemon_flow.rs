@@ -1145,7 +1145,7 @@ fn post_paste_10s_copy_watch_suggests_alias_and_stops_after_expiry() {
         }
         thread::sleep(Duration::from_millis(10));
     }
-    clock.store(30_000, Ordering::Release);
+    clock.store(60_000, Ordering::Release);
     delivery.set_clipboard_text(Some("用DeepSeek吧".to_owned()));
     let after_paste_len = sink.all().len();
     for _ in 0..6 {

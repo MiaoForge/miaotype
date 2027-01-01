@@ -895,14 +895,210 @@ pub fn extract_learned_alias(before: &str, after: &str) -> Option<(String, Strin
     if from.chars().all(|c| c.is_ascii_digit() || c.is_numeric()) {
         return None;
     }
-    if from
-        .chars()
-        .all(|c| c.is_ascii_punctuation() || is_cjk_punct(c) || c.is_whitespace())
-    {
+    if !is_valid_learned_alias(&from, &to) {
         return None;
     }
 
     Some((from, to))
+}
+
+fn is_valid_learned_alias(from: &str, to: &str) -> bool {
+    if from.is_empty() || to.is_empty() || from == to {
+        return false;
+    }
+    if from.contains(['\n', '\r']) || to.contains(['\n', '\r']) {
+        return false;
+    }
+    let from_len = from.chars().count();
+    let to_len = to.chars().count();
+    if !(2..=20).contains(&from_len) || !(1..=32).contains(&to_len) {
+        return false;
+    }
+    if from.chars().any(|c| {
+        matches!(
+            c,
+            '，' | '。' | '！' | '？' | '；' | '：' | ',' | '.' | '!' | '?' | ';' | ':'
+        )
+    }) {
+        return false;
+    }
+    if from.chars().all(|c| c.is_ascii_digit() || c.is_numeric()) {
+        return false;
+    }
+    if from
+        .chars()
+        .all(|c| c.is_ascii_punctuation() || is_cjk_punct(c) || c.is_whitespace())
+    {
+        return false;
+    }
+    // Reject negation/constraint flips so meaning edits are never learned as aliases.
+    const GUARD_WORDS: &[&str] = &[
+        "不要", "不能", "不是", "没有", "别碰", "别改", "禁止", "必须", "只能", "除了",
+    ];
+    !GUARD_WORDS
+        .iter()
+        .any(|w| from.contains(w) != to.contains(w))
+}
+
+/// Tokenize text into ASCII word runs (`[A-Za-z0-9_.-]+`) and single non-ASCII/punctuation chars
+/// for multi-edit diffing.
+fn tokenize_for_alias_diff(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = text[i..].chars().next().unwrap();
+        if is_ascii_word_char(ch) {
+            let start = i;
+            i += ch.len_utf8();
+            while i < bytes.len() {
+                let next = text[i..].chars().next().unwrap();
+                if is_ascii_word_char(next)
+                    || (next == '.'
+                        && i + 1 < bytes.len()
+                        && text[i + 1..].chars().next().is_some_and(is_ascii_word_char))
+                {
+                    i += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            out.push(&text[start..i]);
+        } else {
+            let end = i + ch.len_utf8();
+            out.push(&text[i..end]);
+            i = end;
+        }
+    }
+    out
+}
+
+/// Extract up to 6 word/phrase corrections between `before` and `after` using
+/// token-level LCS diffing, supporting multiple corrections in one utterance.
+pub fn extract_learned_aliases(before: &str, after: &str) -> Vec<(String, String)> {
+    if before == after || before.trim().is_empty() || after.trim().is_empty() {
+        return Vec::new();
+    }
+
+    let a = tokenize_for_alias_diff(before);
+    let b = tokenize_for_alias_diff(after);
+    // Bound DP table size so very long edits stay fast (< 1ms); fall back to single-edit.
+    if a.len() > 260 || b.len() > 260 {
+        return extract_learned_alias(before, after).into_iter().collect();
+    }
+
+    let n = a.len();
+    let m = b.len();
+    let mut dp = vec![vec![0u16; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if a[i] == b[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+
+    // Walk LCS to collect contiguous replacement hunks `(a_span, b_span)`.
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut matched_tokens = 0usize;
+    let mut hunks: Vec<(String, String)> = Vec::new();
+    let mut cur_a = String::new();
+    let mut cur_b = String::new();
+
+    while i < n || j < m {
+        if i < n && j < m && a[i] == b[j] {
+            if !cur_a.is_empty() || !cur_b.is_empty() {
+                hunks.push((std::mem::take(&mut cur_a), std::mem::take(&mut cur_b)));
+            }
+            matched_tokens += 1;
+            i += 1;
+            j += 1;
+        } else if i < n && (j == m || dp[i + 1][j] >= dp[i][j + 1]) {
+            cur_a.push_str(a[i]);
+            i += 1;
+        } else {
+            cur_b.push_str(b[j]);
+            j += 1;
+        }
+    }
+    if !cur_a.is_empty() || !cur_b.is_empty() {
+        hunks.push((cur_a, cur_b));
+    }
+
+    // Require strong shared context (>= 45% tokens unchanged) so unrelated texts never produce aliases.
+    let denom = n.max(m).max(1);
+    if matched_tokens.saturating_mul(100) < denom.saturating_mul(45) {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for (raw_from, raw_to) in hunks {
+        let from = raw_from.trim().to_owned();
+        let to = raw_to.trim().to_owned();
+        if is_valid_learned_alias(&from, &to) && !out.iter().any(|(f, t)| f == &from && t == &to) {
+            out.push((from, to));
+            if out.len() >= 6 {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        return extract_learned_alias(before, after).into_iter().collect();
+    }
+    out
+}
+
+/// Extract learned aliases even when `edited_snippet` is only a partial excerpt
+/// (e.g. one edited sentence copied from a longer pasted paragraph).
+pub fn extract_learned_aliases_from_snippet(
+    full_before: &str,
+    edited_snippet: &str,
+) -> Vec<(String, String)> {
+    let direct = extract_learned_aliases(full_before, edited_snippet);
+    if !direct.is_empty() {
+        return direct;
+    }
+
+    let snippet = edited_snippet.trim();
+    if snippet.chars().count() < 4 || snippet.len() >= full_before.len() {
+        return Vec::new();
+    }
+
+    // Split `full_before` into clauses/sentences and align `snippet` against the best match.
+    let mut best_clause = "";
+    let mut best_score = 0usize;
+    let snippet_tokens = tokenize_for_alias_diff(snippet);
+    if snippet_tokens.is_empty() {
+        return Vec::new();
+    }
+
+    for clause in full_before.split(['\n', '。', '！', '？', '；']) {
+        let c = clause.trim();
+        if c.chars().count() < 4 {
+            continue;
+        }
+        let c_tokens = tokenize_for_alias_diff(c);
+        let shared = snippet_tokens
+            .iter()
+            .filter(|t| !t.trim().is_empty() && c_tokens.contains(t))
+            .count();
+        if shared > best_score {
+            best_score = shared;
+            best_clause = c;
+        }
+    }
+
+    // Require at least 45% token overlap with the matched clause.
+    if !best_clause.is_empty()
+        && best_score.saturating_mul(100) >= snippet_tokens.len().saturating_mul(45)
+    {
+        return extract_learned_aliases(best_clause, snippet);
+    }
+
+    Vec::new()
 }
 
 fn is_list_sep(ch: char) -> bool {
@@ -1428,5 +1624,27 @@ mod tests {
             extract_learned_alias("ab", "123456789012345678901234567890123"),
             None
         );
+    }
+
+    #[test]
+    fn extracts_multiple_edits_and_partial_snippets_while_rejecting_negation_flips() {
+        let multi = extract_learned_aliases(
+            "我们在海普兰上用维瓦多和 LMMCP 跑一下",
+            "我们在Hyprland上用Vivado和 llama.cpp 跑一下",
+        );
+        assert!(multi.contains(&("海普兰".to_owned(), "Hyprland".to_owned())));
+        assert!(multi.contains(&("维瓦多".to_owned(), "Vivado".to_owned())));
+        assert!(multi.contains(&("LMMCP".to_owned(), "llama.cpp".to_owned())));
+
+        // Partial snippet copied from a longer pasted paragraph.
+        let full =
+            "今天先把前端页面改一下。然后我们在海普兰上把 LMMCP 的端口调好。最后再跑一遍测试。";
+        let snippet = "然后我们在Hyprland上把 llama.cpp 的端口调好";
+        let from_snippet = extract_learned_aliases_from_snippet(full, snippet);
+        assert!(from_snippet.contains(&("海普兰".to_owned(), "Hyprland".to_owned())));
+        assert!(from_snippet.contains(&("LMMCP".to_owned(), "llama.cpp".to_owned())));
+
+        // Negation flip must never be learned as an alias.
+        assert!(extract_learned_aliases("不要修改这个文件", "要修改这个文件").is_empty());
     }
 }

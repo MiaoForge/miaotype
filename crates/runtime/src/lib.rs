@@ -72,6 +72,15 @@ impl DaemonRuntime {
             .as_deref()
             .and_then(|p| UsageStats::load_from_file(p).ok())
             .unwrap_or_default();
+        let learning_path = deps
+            .stats_path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(|dir| dir.join("learning.json"));
+        let learning = learning_path
+            .as_deref()
+            .map(miaotype_core::LearningStore::load_or_default)
+            .unwrap_or_default();
         let initial_asr_status = AsrEngineStatus::Ready {
             model_dir: deps.config.model_dir.clone(),
         };
@@ -82,6 +91,8 @@ impl DaemonRuntime {
                 config_path: deps.config_path,
                 stats_path: deps.stats_path,
                 stats,
+                learning_path,
+                learning,
                 polish: deps.polish,
                 state_machine: SessionStateMachine::new(sm_cfg),
                 active_capture: None,

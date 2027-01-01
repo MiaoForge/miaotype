@@ -4,7 +4,9 @@ use std::fmt;
 
 use crate::config::{GlossaryConfig, StyleConfig};
 use crate::glossary::apply_layer1;
-use crate::polish::{PolishDegradeReason, PolishProvider, polish_with_fallback_styled};
+use crate::polish::{
+    PolishDegradeReason, PolishProvider, polish_with_fallback_styled_with_aliases,
+};
 use crate::risk::{RiskAssessment, assess_risk};
 
 /// Complete result of running the 3-layer text pipeline on one ASR transcript.
@@ -33,6 +35,7 @@ impl fmt::Debug for PipelineResult {
 }
 
 const MAX_POLISH_TERMS: usize = 32;
+const MAX_POLISH_ALIAS_HINTS: usize = 24;
 
 /// Run Layer 1 -> Layer 2 (default style, with fallback) -> Layer 3 (ordered-span risk check).
 pub fn run_pipeline(
@@ -71,7 +74,18 @@ pub fn run_pipeline_with_options(
     } else {
         layer1.matched_terms.clone()
     };
-    let polish = polish_with_fallback_styled(&layer1.text, &polish_terms, provider, style);
+    let polish_aliases = if allow_full_glossary_hints {
+        build_polish_alias_hints(glossary)
+    } else {
+        Vec::new()
+    };
+    let polish = polish_with_fallback_styled_with_aliases(
+        &layer1.text,
+        &polish_terms,
+        &polish_aliases,
+        provider,
+        style,
+    );
     let degrade_reason = polish.degrade_reason();
     let candidate_text = polish.text().to_owned();
     // Compare Layer 2 output against Layer 1 output so explicit user-configured
@@ -101,6 +115,16 @@ fn build_polish_terms(matched_terms: &[String], all_terms: &[String]) -> Vec<Str
         }
     }
     out
+}
+
+fn build_polish_alias_hints(glossary: &GlossaryConfig) -> Vec<(String, String)> {
+    glossary
+        .aliases
+        .iter()
+        .filter(|(from, to)| !from.trim().is_empty() && !to.trim().is_empty())
+        .take(MAX_POLISH_ALIAS_HINTS)
+        .map(|(from, to)| (from.trim().to_owned(), to.trim().to_owned()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -190,5 +214,50 @@ mod tests {
         let alt = run_pipeline("15 秒还是 50 秒，先不定", &g, None);
         assert_eq!(alt.candidate_text, "15 秒还是 50 秒，先不定");
         assert_eq!(alt.risk, RiskAssessment::Clear);
+    }
+
+    #[test]
+    fn loopback_pipeline_forwards_alias_hints_but_remote_omits_them() {
+        let mut glossary = GlossaryConfig::default();
+        glossary.terms.push("Hyprland".to_owned());
+        glossary
+            .aliases
+            .insert("海普兰".to_owned(), "Hyprland".to_owned());
+        glossary
+            .aliases
+            .insert("LMMCP".to_owned(), "llama.cpp".to_owned());
+
+        let seen = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
+        let seen_clone = Arc::clone(&seen);
+        let provider = crate::polish::FakePolishProvider::from_fn(move |req| {
+            seen_clone.lock().unwrap().push(req.aliases.clone());
+            Ok(crate::polish::PolishResponse {
+                text: req.text.clone(),
+            })
+        });
+
+        let _ = run_pipeline_with_options(
+            "我们在海婆兰上跑一下",
+            &glossary,
+            Some(&provider),
+            &StyleConfig::default(),
+            true,
+        );
+        let _ = run_pipeline_with_options(
+            "我们在海婆兰上跑一下",
+            &glossary,
+            Some(&provider),
+            &StyleConfig::default(),
+            false,
+        );
+
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].contains(&("海普兰".to_owned(), "Hyprland".to_owned())));
+        assert!(calls[0].contains(&("LMMCP".to_owned(), "llama.cpp".to_owned())));
+        assert!(
+            calls[1].is_empty(),
+            "remote polish must not receive unmatched aliases"
+        );
     }
 }
