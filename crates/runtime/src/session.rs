@@ -321,9 +321,10 @@ impl DaemonRuntime {
                             learning_to_save = Some((path, inner.learning.clone()));
                         }
                         if !promoted_labels.is_empty() {
+                            inner.dispatched_capsule_until_ms = None;
                             inner.transient_notice = Some((
                                 format!("已自动记住：{}", promoted_labels.join("、")),
-                                now.saturating_add(NOTICE_DURATION_MS),
+                                now.saturating_add(3_500),
                             ));
                         } else if let Some((from, to)) = first_suggestion {
                             inner.learn_suggestion =

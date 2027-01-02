@@ -775,3 +775,79 @@ fn atspi_inplace_learning_learns_without_copy_and_aborts_on_sensitive_field() {
         )
     });
 }
+
+#[test]
+fn draft_bar_edits_auto_learn_on_copy_and_persist_to_config_with_visible_notice() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let clock_fn: miaotype_runtime::ClockFn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "miaotype-draft-learn-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cfg_path = tmp_dir.join("config.toml");
+
+    let cfg = Config {
+        quick_paste_enabled: false,
+        auto_expand_draft: true,
+        ..Default::default()
+    };
+    miaotype_core::save_config_to_toml_file(&cfg_path, &cfg).unwrap();
+
+    let audio = FakeAudioCapture::with_chunks(speech_pcm());
+    let delivery = FakeDeliveryBackend::new();
+    let sink = SequencedCollector::new();
+    let rt = DaemonRuntime::new(RuntimeDeps {
+        config: cfg,
+        config_path: Some(cfg_path.clone()),
+        stats_path: Some(tmp_dir.join("stats.json")),
+        audio: Arc::new(audio),
+        asr: Arc::new(FakeAsrEngine::returning("我们在海普兰上运行 LMMCP 测试")),
+        polish: None,
+        delivery: Arc::new(delivery),
+        ui_sink: sink.clone(),
+        clock: Arc::clone(&clock_fn),
+    });
+
+    assert_eq!(rt.handle_ipc(IpcRequest::Start).exit_code, EXIT_OK);
+    assert_eq!(rt.handle_ipc(IpcRequest::Stop).exit_code, EXIT_OK);
+    sink.wait_for(Duration::from_secs(2), |s| {
+        matches!(s, UiSnapshot::ExpandedDraftBar { .. })
+    });
+
+    // User edits two misheard words directly in the draft bar and hits Copy (without clicking `+ 记词`).
+    rt.handle_ui_command(UiCommand::UpdateText(
+        "我们在Hyprland上运行 llama.cpp 测试".to_owned(),
+    ));
+    rt.handle_ui_command(UiCommand::CopyFull);
+
+    sink.wait_for(Duration::from_secs(1), |s| {
+        matches!(
+            s,
+            UiSnapshot::CapsuleNotice { text }
+                if text.contains("已记住词表") && text.contains("Hyprland") && text.contains("llama.cpp")
+        )
+    });
+
+    let reloaded = Config::from_toml_file(&cfg_path).unwrap();
+    assert_eq!(
+        reloaded.glossary.aliases.get("海普兰").map(String::as_str),
+        Some("Hyprland")
+    );
+    assert_eq!(
+        reloaded.glossary.aliases.get("LMMCP").map(String::as_str),
+        Some("llama.cpp")
+    );
+    assert!(reloaded.glossary.terms.iter().any(|t| t == "Hyprland"));
+    assert!(reloaded.glossary.terms.iter().any(|t| t == "llama.cpp"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
