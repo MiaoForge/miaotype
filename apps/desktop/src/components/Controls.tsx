@@ -79,6 +79,7 @@ interface SegOption<T extends string | number> {
 
 interface SegGroupProps<T extends string | number> {
   options: SegOption<T>[];
+  disabled?: boolean;
   value: T;
   onChange: (next: T) => void;
   ariaLabel: string;
@@ -89,6 +90,7 @@ export function SegGroup<T extends string | number>({
   value,
   onChange,
   ariaLabel,
+  disabled,
 }: SegGroupProps<T>) {
   return (
     <div className="seg-group" role="group" aria-label={ariaLabel}>
@@ -97,6 +99,7 @@ export function SegGroup<T extends string | number>({
           key={String(opt.value)}
           type="button"
           className={`seg-btn ${opt.value === value ? "active" : ""}`}
+          disabled={disabled}
           aria-pressed={opt.value === value}
           onClick={() => onChange(opt.value)}
         >

@@ -155,3 +155,15 @@ export async function runGuardedTryDictateStart<T extends { generation: number }
     }
   }
 }
+
+/** A finished take is the initial source. Never silently substitute a sample for a cleared take. */
+export function comparisonInput(
+  manualText: string,
+  take: { phase: string; original_text: string | null } | null,
+  editedTake: string | null,
+  useManual: boolean,
+) {
+  const hasTake = take?.phase === "done" && Boolean(take.original_text);
+  const usingTake = hasTake && !useManual;
+  return { hasTake, usingTake, text: usingTake ? editedTake ?? take.original_text ?? "" : manualText };
+}

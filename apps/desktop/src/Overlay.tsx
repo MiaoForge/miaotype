@@ -762,12 +762,15 @@ function DraftBarView({
       ) : null}
 
       {!snapshot.showing_original && (snapshot.disambiguations?.length ?? 0) > 0 ? (
-        <div className="ov-draft-controls" style={{ justifyContent: "flex-start", flexWrap: "wrap", gap: 6, padding: "4px 10px 0" }}>
+        <div className="ov-draft-tools">
           {snapshot.disambiguations.map((opt, idx) => (
             <span
               key={`${snapshot.draft_revision}-${opt.byte_start}-${opt.byte_end}`}
-              style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}
+              className="ov-suggestion"
             >
+              <span className="ov-source" title={opt.context}>
+                {snapshot.disambiguations.length > 1 ? `#${idx + 1} · ` : ""}{opt.original} →
+              </span>
               {opt.candidates.map((cand) => (
                 <button
                   key={`${cand}`}
@@ -786,11 +789,11 @@ function DraftBarView({
                     })
                   }
                 >
-                  #{idx + 1} · {opt.original} → {cand}
+                  {cand}
                 </button>
               ))}
               <span
-                style={{ fontSize: 11, opacity: 0.72 }}
+                className="ov-hint-muted"
                 title={opt.context}
               >
                 {opt.reason}
@@ -800,7 +803,7 @@ function DraftBarView({
         </div>
       ) : null}
 
-      <div className="ov-draft-controls" style={{ justifyContent: "flex-start", flexWrap: "wrap", gap: 6, padding: "4px 10px 0" }}>
+      <div className="ov-draft-tools ov-repolish">
         {([
           ["tighter", "再精简"],
           ["natural", "自然些"],
@@ -851,7 +854,7 @@ function DraftBarView({
           </button>
         ) : null}
         {snapshot.repolish_remote_warning ? (
-          <span className="ov-hint-muted" style={{ fontSize: 11 }}>
+          <span className="ov-hint-muted">
             远端整理（不含个人记录）
           </span>
         ) : null}

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  comparisonInput,
   formatTryDictateScene,
   needsRemotePreviewConfirm,
   runGuardedTryDictateStart,
@@ -84,5 +85,23 @@ describe("stylePreview try-dictate helpers", () => {
     expect(applied).toEqual([2]);
     expect(cancelledGens).toEqual([1]);
     expect(onError).not.toHaveBeenCalled();
+  });
+});
+
+describe("comparison source", () => {
+  const take = { phase: "done", original_text: "改成 15 秒，不，50 秒" };
+  it("uses the take by default without destroying a manual sample", () => {
+    expect(comparisonInput("手动输入", take, null, false).text).toBe(take.original_text);
+    expect(comparisonInput("手动输入", take, "修改", true).text).toBe("手动输入");
+    expect(comparisonInput("手动输入", take, "修改", false).text).toBe("修改");
+  });
+  it("does not replace an intentionally erased take with the original or a sample", () => {
+    expect(comparisonInput("示例", take, "", false).text).toBe("");
+  });
+  it("drops the take on clear, lock or restart", () => {
+    for (const phase of ["recording", "transcribing", "cancelled", "error", "idle"]) {
+      expect(comparisonInput("手动输入", { ...take, phase }, "试说改稿", false))
+        .toEqual({ hasTake: false, usingTake: false, text: "手动输入" });
+    }
   });
 });

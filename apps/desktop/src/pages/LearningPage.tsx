@@ -1,6 +1,6 @@
 import { useMemo, useState, type FormEvent } from "react";
-import { PageCard, SegGroup } from "../components/Controls";
-import { CloseIcon, SearchIcon } from "../components/Icons";
+import { Divider, PageCard, SegGroup, SwitchRow, ToggleSwitch } from "../components/Controls";
+import { CloseIcon, NavIcon, SearchIcon } from "../components/Icons";
 import type {
   FillerAdaptLevel,
   LearningCenterDto,
@@ -36,11 +36,11 @@ interface LearningPageProps {
 function stateBadgeClass(state: LearningRuleState): string {
   switch (state) {
     case "active":
-      return "badge badge-term";
+      return "badge badge-green";
     case "candidate":
       return "badge badge-alias";
     case "conflict":
-      return "badge badge-warn";
+      return "badge badge-amber";
     case "ignored":
       return "badge badge-muted";
   }
@@ -88,6 +88,7 @@ export function LearningPage({
   const [filter, setFilter] = useState<LearningFilter>("all");
   const [query, setQuery] = useState("");
   const [confirmClear, setConfirmClear] = useState(false);
+  const [adding, setAdding] = useState(false);
   const [spoken, setSpoken] = useState("");
   const [polished, setPolished] = useState("");
   const [exampleError, setExampleError] = useState<string | null>(null);
@@ -101,10 +102,7 @@ export function LearningPage({
     return out;
   }, [rules]);
 
-  const filteredRules = useMemo(
-    () => filterLearningRules(rules, filter, query),
-    [rules, filter, query],
-  );
+  const filteredRules = useMemo(() => filterLearningRules(rules, filter, query), [rules, filter, query]);
 
   const corrupted = Boolean(center?.corrupted);
   const paused = Boolean(center?.paused);
@@ -134,83 +132,35 @@ export function LearningPage({
         examples: [...prev.style.examples, { spoken: s, polished: p, enabled: true }],
       },
     }));
+    setAdding(false);
     setSpoken("");
     setPolished("");
   };
 
-  return (
-    <div className="page">
-      <div className="page-header-row">
-        <div>
-          <h1 className="page-title" data-tauri-drag-region>学习中心</h1>
-          <p className="page-sub">
-            {corrupted
-              ? "学习文件损坏，自动写入已冻结"
-              : paused
-                ? "自动学习已暂停（手动词表仍可用）"
-                : "自动学习运行中（手动词表始终优先）"}
-            {" · "}
-            {counts.active} 已启用 · {counts.candidate} 待确认 · {counts.conflict} 冲突 ·{" "}
-            {counts.ignored} 忽略
-          </p>
-        </div>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={busy || loading}
-            onClick={onRefresh}
-          >
-            刷新
-          </button>
-          <button
-            type="button"
-            className={paused ? "btn btn-accent" : "btn btn-secondary"}
-            disabled={actionsDisabled}
-            onClick={() => onSetPaused(!paused)}
-          >
-            {paused ? "恢复学习" : "暂停学习"}
-          </button>
-          {confirmClear ? (
-            <>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                disabled={actionsDisabled}
-                onClick={() => {
-                  setConfirmClear(false);
-                  onClearAuto();
-                }}
-              >
-                确认清空
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                disabled={busy}
-                onClick={() => setConfirmClear(false)}
-              >
-                取消
-              </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={actionsDisabled}
-              onClick={() => setConfirmClear(true)}
-            >
-              清空自动数据
-            </button>
-          )}
-        </div>
-      </div>
+  const adopted = (center?.adapted_filler_count ?? 0) + (center?.adapted_layout_count ?? 0);
+  const examples = settings.style.examples;
 
+  return (
+    <div className="page learning-page">
+      <div className="page-header-row">
+        <h1 className="page-title" data-tauri-drag-region>
+          学习中心
+        </h1>
+        <button
+          type="button"
+          className="btn btn-secondary"
+          disabled={busy || loading}
+          onClick={onRefresh}
+        >
+          {loading ? "刷新中…" : "刷新"}
+        </button>
+      </div>
       {corrupted && center?.error ? (
         <PageCard>
           <span className="error-text">{center.error}</span>
           <span className="subtle">
-            文件位置：{center.learning_path}。修复或备份后点击“刷新”重新加载；手动词表与普通听写不受影响。
+            文件位置：{center.learning_path}
+            。修复或备份后点击“刷新”重新加载；手动词表与普通听写不受影响。
           </span>
         </PageCard>
       ) : null}
@@ -222,347 +172,319 @@ export function LearningPage({
       ) : null}
 
       <PageCard>
-        <div className="card-head" style={{ flexWrap: "wrap", gap: 10 }}>
-          <SegGroup<LearningFilter>
-            ariaLabel="学习记录筛选"
-            value={filter}
-            onChange={setFilter}
-            options={[
-              { value: "all", label: `全部 (${counts.all})` },
-              { value: "active", label: `已启用 (${counts.active})` },
-              { value: "candidate", label: `待确认 (${counts.candidate})` },
-              { value: "conflict", label: `冲突 (${counts.conflict})` },
-              { value: "ignored", label: `忽略 (${counts.ignored})` },
-            ]}
-          />
-          <div className="search-wrap" style={{ minWidth: 200, flex: 1 }}>
-            <SearchIcon size={15} className="search-icon" />
-            <input
-              className="input search-input"
-              type="search"
-              placeholder="搜索词对、来源或理由…"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
+        <SwitchRow
+          title="自动学习"
+          description={
+            corrupted
+              ? "学习文件损坏，已停止写入。"
+              : !center
+                ? loading
+                  ? "正在读取学习状态…"
+                  : "暂时无法读取学习状态"
+                : paused
+                  ? "已暂停记录新的修改，手动词表仍可用。"
+                  : "从你确认的改词中学习，优先使用个人词表。"
+          }
+          checked={Boolean(center) && !paused && !corrupted}
+          disabled={actionsDisabled}
+          onChange={(enabled) => onSetPaused(!enabled)}
+        />
+        <Divider />
+        {rules.length > 0 && (
+          <div className="learning-filters">
+            <SegGroup<LearningFilter>
+              ariaLabel="学习记录筛选"
+              value={filter}
+              onChange={setFilter}
+              options={[
+                { value: "all", label: `全部 (${counts.all})` },
+                { value: "active", label: `已启用 (${counts.active})` },
+                { value: "candidate", label: `待确认 (${counts.candidate})` },
+                { value: "conflict", label: `冲突 (${counts.conflict})` },
+                { value: "ignored", label: `忽略 (${counts.ignored})` },
+              ]}
             />
+            <div className="search-wrap">
+              <SearchIcon size={15} className="search-icon" />
+              <input
+                className="input search-input"
+                type="search"
+                aria-label="搜索学习记录"
+                placeholder="搜索词对、来源或理由"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </div>
           </div>
-        </div>
-
-        <span className="subtle">
-          分类顺序：敏感内容与意义变化跳过 → 拼写/音译修正 → 歧义候选（绝不自动晋升；累计 ≥2 次后仅在本机作为逐处点选易混词建议，含歧义建议时暂停自动投递；语境排序线索仅保存在进程内存加盐哈希、不落盘、不发远端，重启后重置） → 口癖统计 → 排版偏好统计。
-          自动规则与手动 config.toml 分开保存，冲突时自动冻结且手动优先。
-          「清空自动数据」会清空规则、待确认、冲突、忽略、来源屏蔽与观察次数，保留暂停状态、已采纳偏好、手动 config.toml 与收藏示例。
-        </span>
-
+        )}
         {loading && !center ? (
           <div className="empty-hint">正在加载学习记录…</div>
-        ) : filteredRules.length === 0 ? (
-          <div className="empty-hint">
-            {rules.length === 0
-              ? "暂无自动学习记录 · 编辑草稿或直贴观察到无冲突改词后会出现在这里"
-              : "当前筛选下无匹配记录"}
+        ) : !center || corrupted ? null : filteredRules.length === 0 ? (
+          <div className="learning-empty">
+            <NavIcon id={rules.length ? "glossary" : "learning"} size={24} />
+            <span className="card-title">{rules.length ? "没有匹配的记录" : "还没有改词记录"}</span>
+            <span className="muted">
+              {rules.length
+                ? "换个关键词或筛选条件试试。"
+                : paused
+                  ? "恢复自动学习后，新记录会显示在这里。"
+                  : "在草稿里改词并确认后，可以在这里查看和管理。"}
+            </span>
           </div>
         ) : (
-          <div className="stack-xs">
+          <div className="learning-list">
             {filteredRules.map((rule) => (
-              <div key={`${rule.state}:${rule.from}->${rule.to}`} className="preview-well">
-                <div className="card-head" style={{ gap: 8, flexWrap: "wrap" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <div key={`${rule.state}:${rule.from}->${rule.to}`} className="learning-item">
+                <div className="card-head">
+                  <div className="settings-actions">
                     <span className="card-title">
                       {rule.from} → {rule.to}
                     </span>
                     <span className={stateBadgeClass(rule.state)}>{rule.state_label}</span>
                     {rule.state === "candidate" && !rule.auto_promotable ? (
-                      <span className="badge badge-muted">歧义候选 · 不自动晋升</span>
+                      <span className="badge badge-muted">仅供点选</span>
                     ) : null}
                   </div>
                   <span className="subtle">
-                    来源：{rule.source_label} · 次数：
+                    {rule.source_label}
+                    {" · "}
                     {rule.state === "candidate" && rule.auto_promotable
                       ? `${rule.count}/${rule.threshold}`
                       : `${rule.count} 次`}
-                    {" · "}最近：{rule.last_seen_label}
+                    {" · "}
+                    {rule.last_seen_label}
                   </span>
                 </div>
-                <div className="subtle">
-                  理由：{rule.reason} · 范围：{rule.scope}
-                </div>
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 6 }}>
-                  {rule.state === "candidate" ? (
-                    <>
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        disabled={actionsDisabled}
-                        onClick={() => onRevoke(rule.from, rule.to)}
-                      >
-                        仅本次
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        disabled={actionsDisabled}
-                        onClick={() => onAsTerm(rule.from, rule.to)}
-                      >
-                        作为术语
-                      </button>
-                      {rule.auto_promotable ? (
-                        <button
-                          type="button"
-                          className="btn btn-accent"
-                          disabled={actionsDisabled}
-                          onClick={() => onAlwaysReplace(rule.from, rule.to)}
-                        >
-                          总是替换
-                        </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        disabled={actionsDisabled}
-                        onClick={() => onIgnore(rule.from, rule.to)}
-                      >
-                        忽略
-                      </button>
-                    </>
-                  ) : null}
-                  {rule.state === "active" ? (
-                    <>
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        disabled={actionsDisabled}
-                        onClick={() => onRevoke(rule.from, rule.to)}
-                      >
-                        撤销
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        disabled={actionsDisabled}
-                        onClick={() => onIgnore(rule.from, rule.to)}
-                      >
-                        忽略
-                      </button>
-                    </>
-                  ) : null}
-                  {rule.state === "conflict" ? (
-                    <>
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        disabled={actionsDisabled}
-                        onClick={() => onAsTerm(rule.from, rule.to)}
-                      >
-                        作为术语
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        disabled={actionsDisabled}
-                        onClick={() => onRevoke(rule.from, rule.to)}
-                      >
-                        撤销
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        disabled={actionsDisabled}
-                        onClick={() => onIgnore(rule.from, rule.to)}
-                      >
-                        忽略
-                      </button>
-                    </>
-                  ) : null}
-                  {rule.state === "ignored" ? (
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      disabled={actionsDisabled}
-                      onClick={() => onUnignore(rule.from, rule.to)}
-                    >
-                      撤销忽略
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </PageCard>
-
-      <PageCard>
-        <div className="card-head" style={{ gap: 8, flexWrap: "wrap" }}>
-          <div>
-            <span className="section-label">
-              风格适配建议（显式采纳才生效 · 已采纳{" "}
-              {(center?.adapted_filler_count ?? 0) + (center?.adapted_layout_count ?? 0)} 项）
-            </span>
-            <div className="subtle">
-              未采纳的统计绝不影响整理；已采纳偏好仅在本机生效且不改写手动 config.toml，显式开关/原声保留/只纠错始终优先。
-              「恢复未适配」仅清空已采纳的口癖/排版偏好，保留学习规则、观察次数、忽略列表、手动配置与收藏示例。
-            </div>
-          </div>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={
-              actionsDisabled ||
-              ((center?.adapted_filler_count ?? 0) === 0 &&
-                (center?.adapted_layout_count ?? 0) === 0)
-            }
-            onClick={onResetAdaptations}
-          >
-            恢复未适配
-          </button>
-        </div>
-
-        {center && center.style_suggestions.length > 0 ? (
-          <div className="stack-xs">
-            {center.style_suggestions.map((sug) => (
-              <div key={`${sug.kind}:${sug.key}`} className="preview-well">
-                <div className="card-head" style={{ gap: 8, flexWrap: "wrap" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <span className="card-title">{sug.label}</span>
-                    <span className="badge badge-muted">
-                      {sug.kind === "filler" ? "口癖" : "排版"}
-                    </span>
-                    {sug.adopted ? (
-                      <span className="badge badge-term">
-                        {sug.kind === "filler"
-                          ? `已采纳 · ${
-                              sug.level === "strong"
-                                ? "积极清理"
-                                : sug.level === "medium"
-                                  ? "适中清理"
-                                  : "保守清理"
-                            }`
-                          : "已采纳"}
-                      </span>
-                    ) : (
-                      <span className="badge badge-alias">仅观察</span>
-                    )}
+                <div className="rule-detail">
+                  <div className="subtle">
+                    {rule.reason} · {rule.scope}
                   </div>
-                  <span className="subtle">已观察 {sug.count} 次</span>
-                </div>
-                <div className="subtle">
-                  {sug.reason} · 范围：{sug.scope}
-                </div>
-                {sug.overridden_by_setting && sug.override_note ? (
-                  <div className="subtle" style={{ color: "var(--amber)" }}>
-                    当前被显式设置覆盖：{sug.override_note}
-                  </div>
-                ) : null}
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 6 }}>
-                  {sug.kind === "filler" ? (
-                    <>
-                      <button
-                        type="button"
-                        className={
-                          sug.adopted && sug.level === "light"
-                            ? "btn btn-accent"
-                            : "btn btn-secondary"
-                        }
-                        disabled={actionsDisabled}
-                        onClick={() => onAdoptFiller(sug.key, "light")}
-                      >
-                        采纳(保守)
-                      </button>
-                      <button
-                        type="button"
-                        className={
-                          sug.adopted && sug.level === "medium"
-                            ? "btn btn-accent"
-                            : "btn btn-secondary"
-                        }
-                        disabled={actionsDisabled}
-                        onClick={() => onAdoptFiller(sug.key, "medium")}
-                      >
-                        采纳(适中)
-                      </button>
-                      <button
-                        type="button"
-                        className={
-                          sug.adopted && sug.level === "strong"
-                            ? "btn btn-accent"
-                            : "btn btn-secondary"
-                        }
-                        disabled={actionsDisabled}
-                        onClick={() => onAdoptFiller(sug.key, "strong")}
-                      >
-                        采纳(积极)
-                      </button>
-                      {sug.adopted ? (
+                  <div className="settings-actions rule-actions">
+                    {rule.state === "candidate" ? (
+                      <>
                         <button
                           type="button"
                           className="btn btn-secondary"
                           disabled={actionsDisabled}
-                          onClick={() => onRevokeFiller(sug.key)}
+                          onClick={() => onRevoke(rule.from, rule.to)}
                         >
-                          撤销采纳
+                          仅本次
                         </button>
-                      ) : null}
-                    </>
-                  ) : sug.adopted ? (
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      disabled={actionsDisabled}
-                      onClick={() => onRevokeLayout(sug.key)}
-                    >
-                      撤销采纳
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn btn-accent"
-                      disabled={actionsDisabled}
-                      onClick={() => onAdoptLayout(sug.key)}
-                    >
-                      采纳
-                    </button>
-                  )}
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={actionsDisabled}
+                          onClick={() => onAsTerm(rule.from, rule.to)}
+                        >
+                          作为术语
+                        </button>
+                        {rule.auto_promotable ? (
+                          <button
+                            type="button"
+                            className="btn btn-accent"
+                            disabled={actionsDisabled}
+                            onClick={() => onAlwaysReplace(rule.from, rule.to)}
+                          >
+                            总是替换
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={actionsDisabled}
+                          onClick={() => onIgnore(rule.from, rule.to)}
+                        >
+                          忽略
+                        </button>
+                      </>
+                    ) : null}
+                    {rule.state === "active" ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={actionsDisabled}
+                          onClick={() => onRevoke(rule.from, rule.to)}
+                        >
+                          撤销
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={actionsDisabled}
+                          onClick={() => onIgnore(rule.from, rule.to)}
+                        >
+                          忽略
+                        </button>
+                      </>
+                    ) : null}
+                    {rule.state === "conflict" ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={actionsDisabled}
+                          onClick={() => onAsTerm(rule.from, rule.to)}
+                        >
+                          作为术语
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={actionsDisabled}
+                          onClick={() => onRevoke(rule.from, rule.to)}
+                        >
+                          撤销
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={actionsDisabled}
+                          onClick={() => onIgnore(rule.from, rule.to)}
+                        >
+                          忽略
+                        </button>
+                      </>
+                    ) : null}
+                    {rule.state === "ignored" ? (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        disabled={actionsDisabled}
+                        onClick={() => onUnignore(rule.from, rule.to)}
+                      >
+                        撤销忽略
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
               </div>
             ))}
           </div>
-        ) : (
-          <span className="subtle">
-            暂无口癖或排版观察记录；编辑草稿或直贴观察到相关调整后会在这里生成可选建议。
-          </span>
         )}
       </PageCard>
 
       <PageCard>
-        <span className="section-label">
-          手动收藏的风格示例（{settings.style.examples.length} / 8）
-        </span>
-        <span className="subtle">
-          为保护隐私，喵言绝不会自动保存整句；仅显式收藏的示例会用于本机整理，远端请求绝不发送。
-        </span>
-        <form className="stack-xs" onSubmit={handleAddExample}>
-          <input
-            className="input"
-            type="text"
-            placeholder="口述原话（仅手动填写）"
-            value={spoken}
-            onChange={(e) => setSpoken(e.target.value)}
-          />
-          <input
-            className="input"
-            type="text"
-            placeholder="你的改稿（期望输出）"
-            value={polished}
-            onChange={(e) => setPolished(e.target.value)}
-          />
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            {exampleError ? <span className="error-text">{exampleError}</span> : <span />}
-            <button type="submit" className="btn btn-accent">
-              收藏示例
-            </button>
+        <div className="card-row">
+          <div className="stack-xs">
+            <span className="card-title">口癖与排版</span>
+            <span className="muted">
+              {center?.style_suggestions.length
+                ? "采纳后仅在本机生效，手动设置优先。"
+                : "经常删掉的口癖和调整的排版会出现在这里，采纳后才生效。"}
+            </span>
           </div>
-        </form>
+          {adopted > 0 && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={actionsDisabled}
+              title="只撤销已采纳的口癖和排版偏好，保留观察记录"
+              onClick={onResetAdaptations}
+            >
+              撤销全部采纳 ({adopted})
+            </button>
+          )}
+        </div>
+        {center?.style_suggestions.some((s) => s.kind === "filler") && (
+          <div className="subtle">保守清理重复口癖，适中加上句首停顿，积极还会清理句中犹豫词。</div>
+        )}
+        {center?.style_suggestions.map((sug) => (
+          <div key={`${sug.kind}:${sug.key}`} className="card-row suggestion-row">
+            <div className="stack-xs">
+              <span className="card-title">{sug.label}</span>
+              <span className="subtle" title={`${sug.reason} · ${sug.scope}`}>
+                {sug.kind === "filler" ? "手动删除" : "手动调整"} {sug.count} 次
+              </span>
+              {sug.overridden_by_setting && sug.override_note && (
+                <span className="subtle override-note">{sug.override_note}</span>
+              )}
+            </div>
+            {sug.kind === "filler" ? (
+              <SegGroup<FillerAdaptLevel | "off">
+                ariaLabel={`${sug.label}清理强度`}
+                disabled={actionsDisabled}
+                value={sug.adopted ? (sug.level ?? "light") : "off"}
+                onChange={(level) => {
+                  if (level === "off") {
+                    if (sug.adopted) onRevokeFiller(sug.key);
+                  } else if (!sug.adopted || sug.level !== level) {
+                    onAdoptFiller(sug.key, level);
+                  }
+                }}
+                options={[
+                  { value: "off", label: "仅观察" },
+                  { value: "light", label: "保守" },
+                  { value: "medium", label: "适中" },
+                  { value: "strong", label: "积极" },
+                ]}
+              />
+            ) : (
+              <ToggleSwitch
+                label={sug.label}
+                checked={sug.adopted}
+                disabled={actionsDisabled}
+                onChange={(enabled) => (enabled ? onAdoptLayout(sug.key) : onRevokeLayout(sug.key))}
+              />
+            )}
+          </div>
+        ))}
+      </PageCard>
 
-        {settings.style.examples.length > 0 ? (
+      <PageCard>
+        <div className="card-row">
+          <div className="stack-xs">
+            <div className="settings-actions">
+              <span className="card-title">风格示例</span>
+              <span className="badge badge-muted">{examples.length} / 8</span>
+            </div>
+            <span className="muted">用原话和改稿示范你喜欢的表达。仅手动收藏，供本机整理使用。</span>
+          </div>
+          <button
+            type="button"
+            className={adding ? "btn btn-secondary" : "btn btn-accent"}
+            aria-expanded={adding}
+            disabled={!adding && examples.length >= 8}
+            onClick={() => {
+              setAdding(!adding);
+              setExampleError(null);
+            }}
+          >
+            {adding ? "取消" : "添加示例"}
+          </button>
+        </div>
+        {adding && (
+          <form className="example-form" onSubmit={handleAddExample}>
+            <label className="stack-xs muted">
+              口述原话
+              <textarea
+                className="input"
+                rows={2}
+                autoFocus
+                value={spoken}
+                onChange={(e) => setSpoken(e.target.value)}
+              />
+            </label>
+            <label className="stack-xs muted">
+              期望改稿
+              <textarea
+                className="input"
+                rows={2}
+                value={polished}
+                onChange={(e) => setPolished(e.target.value)}
+              />
+            </label>
+            <div className="card-head">
+              <span role="alert" className="error-text">
+                {exampleError}
+              </span>
+              <button type="submit" className="btn btn-accent">
+                收藏示例
+              </button>
+            </div>
+          </form>
+        )}
+        {examples.length > 0 ? (
           <div className="style-example-list">
             {settings.style.examples.map((ex, idx) => (
               <div
@@ -577,7 +499,7 @@ export function LearningPage({
                   </div>
                   <div className="preview-out">你的改稿：{ex.polished}</div>
                 </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <div className="settings-actions">
                   <button
                     type="button"
                     className="btn btn-secondary"
@@ -617,6 +539,62 @@ export function LearningPage({
             ))}
           </div>
         ) : null}
+      </PageCard>
+      <PageCard>
+        <div className="card-row">
+          <div className="stack-xs">
+            <span className="card-title">学习数据</span>
+            <span className="muted">改词记录和场景偏好只保存在本机。</span>
+          </div>
+          {!confirmClear && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={actionsDisabled}
+              onClick={() => setConfirmClear(true)}
+            >
+              清空自动数据
+            </button>
+          )}
+        </div>
+        {confirmClear && (
+          <div className="stack-xs">
+            <span className="muted">
+              将删除自动规则、候选、冲突、忽略、来源屏蔽和观察统计。保留暂停状态、已采纳偏好、手动配置和风格示例。此操作无法撤销。
+            </span>
+            <div className="settings-actions rule-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={busy}
+                onClick={() => setConfirmClear(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={actionsDisabled}
+                onClick={() => {
+                  setConfirmClear(false);
+                  onClearAuto();
+                }}
+              >
+                确认清空
+              </button>
+            </div>
+          </div>
+        )}
+        <Divider />
+        <details className="learning-help">
+          <summary>了解自动学习</summary>
+          <p>
+            喵言会跳过敏感内容和改变原意的修改。拼写和音译修正可以形成规则，与个人词表冲突时暂停使用。
+          </p>
+          <p>
+            易混词累计两次后只提供点选建议，并暂停自动投递。附近的词只用于临时排序，重启后重置。按场景统计的确认次数会保留。
+          </p>
+        </details>
       </PageCard>
     </div>
   );

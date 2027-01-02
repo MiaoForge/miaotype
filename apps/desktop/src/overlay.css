@@ -407,3 +407,18 @@ html.overlay-mode #root {
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
 }
+
+.ov-draft-tools, .ov-suggestion {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.ov-draft-tools { padding: 6px 14px; border-bottom: 1px solid var(--border-divider); }
+.ov-suggestion { width: 100%; }
+.ov-source { color: var(--text-strong); font-size: 12px; overflow-wrap: anywhere; }
+.ov-hint-muted { font-size: 11px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.ov-repolish .ov-btn-ghost { background: transparent; border-color: transparent; color: var(--text-secondary); }
+.ov-repolish .ov-btn-ghost:hover:not(:disabled) { background: var(--bg-control-hover); color: var(--text-primary); }
+.ov-suggestion .ov-btn-learn { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }

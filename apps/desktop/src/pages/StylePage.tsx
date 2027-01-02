@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
-import { Divider, PageCard, SwitchRow } from "../components/Controls";
+import { Divider, PageCard, SegGroup, SwitchRow } from "../components/Controls";
+import { TryRecorder } from "../components/TryRecorder";
 import { CloseIcon } from "../components/Icons";
 import { settingsApi } from "../lib/api";
 import {
+  comparisonInput,
   filterObservedFillers,
   formatFillerObservationLabel,
-  formatTryDictateScene,
   needsRemotePreviewConfirm,
   runGuardedTryDictateStart,
   shouldPollTryDictate,
@@ -20,13 +21,7 @@ import type {
   TryDictateSnapshot,
 } from "../types/settings";
 
-const CONCISENESS_ORDER: Conciseness[] = [
-  "verbatim",
-  "light",
-  "natural",
-  "concise",
-  "structured",
-];
+const CONCISENESS_ORDER: Conciseness[] = ["verbatim", "light", "natural", "concise", "structured"];
 const CONCISENESS_LABELS = ["原声保留", "轻度清理", "自然顺句", "精简表达", "深度整理"];
 const TONE_ORDER: Tone[] = ["casual", "balanced", "formal"];
 const TONE_LABELS = ["活泼口语", "平和适中", "正式严谨"];
@@ -62,7 +57,7 @@ export function StylePage({ settings, learning, onUpdate }: StylePageProps) {
   const cIdx = Math.max(0, CONCISENESS_ORDER.indexOf(settings.style.conciseness));
   const tIdx = Math.max(0, TONE_ORDER.indexOf(settings.style.tone));
   const preview = stylePreviewSample(settings.style);
-  const [previewInput, setPreviewInput] = useState(DEFAULT_SAMPLE_INPUT);
+  const [manualInput, setManualInput] = useState(DEFAULT_SAMPLE_INPUT);
   const [previewRunning, setPreviewRunning] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewResult, setPreviewResult] = useState<StylePreviewResponse | null>(null);
@@ -75,7 +70,32 @@ export function StylePage({ settings, learning, onUpdate }: StylePageProps) {
   const [tryStarting, setTryStarting] = useState(false);
   const trySeqRef = useRef(0);
   const mountedRef = useRef(true);
-  const copiedFromTryRef = useRef(false);
+  const [editedTake, setEditedTake] = useState<string | null>(null);
+  const [useManual, setUseManual] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const {
+    hasTake,
+    usingTake,
+    text: previewInput,
+  } = comparisonInput(manualInput, trySnap, editedTake, useManual);
+  const resetComparison = () => {
+    previewRunSeqRef.current += 1;
+    if (previewRunning) void settingsApi.cancelStylePreview();
+    setConfirmRemoteSend(false);
+    setPreviewRunning(false);
+    setPreviewResult(null);
+    setPreviewError(null);
+  };
+  const resetTake = () => {
+    setTrySnap(null);
+    setEditedTake(null);
+    setUseManual(false);
+    setTryError(null);
+    setStopping(false);
+    setTryStarting(false);
+    resetComparison();
+  };
 
   const isTryActive = Boolean(trySnap && shouldPollTryDictate(trySnap.phase));
   const remoteConfirmRequired = needsRemotePreviewConfirm(settings.polish);
@@ -87,27 +107,11 @@ export function StylePage({ settings, learning, onUpdate }: StylePageProps) {
     const clearOnLeave = () => {
       trySeqRef.current += 1;
       void settingsApi.clearTryDictate();
-      if (copiedFromTryRef.current) {
-        copiedFromTryRef.current = false;
-        previewRunSeqRef.current += 1;
-        void settingsApi.cancelStylePreview();
-        if (mountedRef.current) {
-          setPreviewInput("");
-          setPreviewResult(null);
-          setPreviewRunning(false);
-          setConfirmRemoteSend(false);
-        }
-      }
+      void settingsApi.cancelStylePreview();
+      if (mountedRef.current) resetTake();
     };
     const handleVisibility = () => {
-      if (document.hidden) {
-        clearOnLeave();
-        if (mountedRef.current) {
-          setTrySnap(null);
-          setTryError(null);
-          setTryStarting(false);
-        }
-      }
+      if (document.hidden) clearOnLeave();
     };
     document.addEventListener("visibilitychange", handleVisibility);
     window.addEventListener("pagehide", clearOnLeave);
@@ -122,7 +126,7 @@ export function StylePage({ settings, learning, onUpdate }: StylePageProps) {
   // Poll fast (80ms) while recording/transcribing, and lightly (1000ms) while a
   // finished `done` result is displayed so a screen lock clears displayed & copied text.
   useEffect(() => {
-    if (!trySnap) return;
+    if (!trySnap || stopping) return;
     const isActive = shouldPollTryDictate(trySnap.phase);
     const isDone = trySnap.phase === "done";
     if (!isActive && !isDone) {
@@ -131,39 +135,39 @@ export function StylePage({ settings, learning, onUpdate }: StylePageProps) {
     const pollSeq = trySeqRef.current;
     let active = true;
     const intervalMs = isActive ? 80 : 1000;
+    let pending = false;
     const timer = window.setInterval(() => {
+      if (pending) return;
+      pending = true;
       void settingsApi
         .getTryDictateStatus()
         .then((next) => {
           if (!active || !mountedRef.current || trySeqRef.current !== pollSeq) return;
           setTrySnap(next);
-          if (next.phase === "cancelled" && next.error_message) {
-            if (copiedFromTryRef.current) {
-              copiedFromTryRef.current = false;
-              setPreviewInput("");
-            }
-            previewRunSeqRef.current += 1;
-            void settingsApi.cancelStylePreview();
-            setPreviewResult(null);
-            setPreviewRunning(false);
-            setConfirmRemoteSend(false);
+          if (next.phase === "cancelled" || next.phase === "idle") {
+            resetTake();
+            setTrySnap(next.phase === "idle" ? null : next);
           }
           if (next.phase === "error" && next.error_message) {
             setTryError(next.error_message);
           }
         })
         .catch(() => {
-          // Ignore transient poll errors; explicit action handlers report errors.
+          // A transient IPC error should not end an active recording.
+        })
+        .finally(() => {
+          pending = false;
         });
     }, intervalMs);
     return () => {
       active = false;
       window.clearInterval(timer);
     };
-  }, [trySnap?.phase]);
+  }, [trySnap?.phase, stopping]);
 
   const handleStartTryDictate = async () => {
-    if (tryStarting || isTryActive) return;
+    if (tryStarting || isTryActive || clearing) return;
+    resetTake();
     const seq = trySeqRef.current + 1;
     trySeqRef.current = seq;
     setTryStarting(true);
@@ -179,61 +183,42 @@ export function StylePage({ settings, learning, onUpdate }: StylePageProps) {
   };
 
   const handleStopTryDictate = async () => {
-    const seq = trySeqRef.current + 1;
-    trySeqRef.current = seq;
+    if (stopping) return;
+    const seq = ++trySeqRef.current;
+    setStopping(true);
     setTryError(null);
     try {
-      const snap = await settingsApi.stopTryDictate();
-      if (mountedRef.current && trySeqRef.current === seq) {
-        setTrySnap(snap);
-      }
+      // The 15-second timer can finish first. Read the resulting state instead of
+      // leaving a stale recording screen with polling disabled.
+      const snap = await settingsApi.stopTryDictate().catch(async (err) => {
+        const current = await settingsApi.getTryDictateStatus();
+        if (current.phase === "recording") throw err;
+        return current;
+      });
+      if (!mountedRef.current || seq !== trySeqRef.current) return;
+      setTrySnap(snap);
+      setTryError(snap.phase === "error" ? snap.error_message : null);
     } catch (err) {
-      if (mountedRef.current && trySeqRef.current === seq) {
+      if (mountedRef.current && seq === trySeqRef.current) {
         setTryError(err instanceof Error ? err.message : String(err));
       }
-    }
-  };
-
-  const handleCancelTryDictate = async () => {
-    trySeqRef.current += 1;
-    setTryStarting(false);
-    setTryError(null);
-    await settingsApi.cancelTryDictate();
-    if (mountedRef.current) {
-      setTrySnap((prev) =>
-        prev ? { ...prev, phase: "cancelled", level_rms: 0, error_message: null } : null,
-      );
+    } finally {
+      if (mountedRef.current && seq === trySeqRef.current) setStopping(false);
     }
   };
 
   const handleClearTryDictate = async () => {
-    trySeqRef.current += 1;
-    setTryStarting(false);
-    setTryError(null);
-    const snap = await settingsApi.clearTryDictate();
-    if (copiedFromTryRef.current) {
-      copiedFromTryRef.current = false;
-      previewRunSeqRef.current += 1;
-      void settingsApi.cancelStylePreview();
-      setPreviewInput("");
-      setPreviewResult(null);
-      setPreviewRunning(false);
-      setConfirmRemoteSend(false);
-    }
-    if (mountedRef.current) {
-      setTrySnap(snap.phase === "idle" ? null : snap);
-    }
-  };
-
-  const handleFillPreviewFromTry = (text: string) => {
-    setPreviewInput(text);
-    copiedFromTryRef.current = true;
-    setConfirmRemoteSend(false);
-    if (previewRunning || previewResult) {
-      previewRunSeqRef.current += 1;
-      void settingsApi.cancelStylePreview();
-      setPreviewRunning(false);
-      setPreviewResult(null);
+    const seq = ++trySeqRef.current;
+    resetTake();
+    setClearing(true);
+    try {
+      await settingsApi.clearTryDictate();
+    } catch (err) {
+      if (mountedRef.current && seq === trySeqRef.current) {
+        setTryError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (mountedRef.current) setClearing(false);
     }
   };
 
@@ -251,6 +236,7 @@ export function StylePage({ settings, learning, onUpdate }: StylePageProps) {
     const seq = previewRunSeqRef.current + 1;
     previewRunSeqRef.current = seq;
     setPreviewRunning(true);
+    setPreviewResult(null);
     setPreviewError(null);
     try {
       const resp = await settingsApi.previewStyleTiers(
@@ -279,6 +265,9 @@ export function StylePage({ settings, learning, onUpdate }: StylePageProps) {
   };
 
   const styleSignature = JSON.stringify([
+    settings.polish.enabled,
+    settings.polish.is_remote,
+    settings.polish.allow_remote,
     settings.style.conciseness,
     settings.style.tone,
     settings.style.semantic_formatting,
@@ -316,8 +305,10 @@ export function StylePage({ settings, learning, onUpdate }: StylePageProps) {
   const hasAnySection = hasManualStyle || observingFillers.length > 0;
 
   return (
-    <div className="page">
-      <h1 className="page-title" data-tauri-drag-region>表达风格</h1>
+    <div className="page style-page">
+      <h1 className="page-title" data-tauri-drag-region>
+        表达风格
+      </h1>
 
       <PageCard className="card-spacious">
         <div className="slider-group">
@@ -395,257 +386,162 @@ export function StylePage({ settings, learning, onUpdate }: StylePageProps) {
         <div className="preview-well">
           <div className="preview-raw">口述：{preview.raw}</div>
           <div className="preview-out">整理：{preview.output}</div>
-          <div className="subtle" style={{ marginTop: 4 }}>
-            以上为静态示例（非实时模型输出）；未启用整理模型时仅运行基础词表与安全规则，不会全局删除口癖。
-          </div>
+          <span className="subtle">静态示例 · 实际效果取决于当前规则和整理模型</span>
         </div>
       </PageCard>
 
-      <PageCard>
-        <div className="card-head" style={{ flexWrap: "wrap", gap: 8 }}>
-          <span className="section-label">试说一次（本地听写验证）</span>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            {trySnap?.phase === "recording" ? (
-              <>
-                <button
-                  type="button"
-                  className="btn btn-accent"
-                  onClick={() => void handleStopTryDictate()}
-                >
-                  停止并识别
-                </button>
+      <PageCard className="try-card">
+        <TryRecorder
+          snapshot={trySnap}
+          starting={tryStarting}
+          stopping={stopping}
+          clearing={clearing}
+          error={tryError}
+          onStart={handleStartTryDictate}
+          onStop={handleStopTryDictate}
+          onClear={handleClearTryDictate}
+        />
+      </PageCard>
+      {!tryStarting && !isTryActive && (
+        <PageCard className="style-test">
+          <div className="card-head">
+            {hasTake ? (
+              <SegGroup
+                ariaLabel="对比文本来源"
+                value={usingTake ? "take" : "manual"}
+                onChange={(source) => {
+                  resetComparison();
+                  setUseManual(source === "manual");
+                }}
+                options={[
+                  { value: "take", label: "本次试说" },
+                  { value: "manual", label: "手动输入" },
+                ]}
+              />
+            ) : (
+              <span className="card-title">对比整理效果</span>
+            )}
+            <div className="settings-actions">
+              {usingTake ? (
                 <button
                   type="button"
                   className="btn btn-secondary"
-                  onClick={() => void handleCancelTryDictate()}
+                  disabled={previewRunning}
+                  onClick={() => {
+                    resetComparison();
+                    setEditedTake(editedTake === null ? (trySnap?.original_text ?? "") : null);
+                  }}
                 >
-                  取消
+                  {editedTake === null ? "编辑原文" : "还原原文"}
                 </button>
-              </>
-            ) : trySnap?.phase === "transcribing" ? (
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => void handleCancelTryDictate()}
-              >
-                取消识别
-              </button>
-            ) : (
-              <>
+              ) : (
                 <button
                   type="button"
-                  className="btn btn-accent"
-                  disabled={tryStarting}
-                  onClick={() => void handleStartTryDictate()}
+                  className="btn btn-secondary"
+                  disabled={previewRunning}
+                  onClick={() => {
+                    resetComparison();
+                    setManualInput(preview.raw);
+                  }}
                 >
-                  {tryStarting ? "正在打开麦克风…" : "试说一次"}
+                  填入示例
                 </button>
-                {trySnap || tryError ? (
+              )}
+              {previewRunning ? (
+                <button type="button" className="btn btn-secondary" onClick={handleCancelPreview}>
+                  取消
+                </button>
+              ) : confirmRemoteSend ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-accent"
+                    onClick={() => void handleRunPreview()}
+                  >
+                    确认发送到远端
+                  </button>
                   <button
                     type="button"
                     className="btn btn-secondary"
-                    onClick={() => void handleClearTryDictate()}
+                    onClick={() => setConfirmRemoteSend(false)}
                   >
-                    清除结果
+                    取消发送
                   </button>
-                ) : null}
-              </>
-            )}
-          </div>
-        </div>
-        <span className="subtle">
-          仅在你点击「试说一次」后开启麦克风（最长 15 秒自动停止）；仅运行本地语音识别与基础规则，绝不自动外发、投递、写入统计、触发学习或影响普通听写。切页、隐藏或关闭窗口将立即释放麦克风并丢弃迟到结果。
-        </span>
-        {trySnap?.phase === "recording" ? (
-          <div className="preview-well" role="status">
-            <div className="card-head">
-              <span className="card-title" style={{ color: "var(--amber)" }}>
-                ● 正在录音… {(trySnap.elapsed_ms / 1000).toFixed(1)}s /{" "}
-                {(trySnap.max_duration_ms / 1000).toFixed(0)}s
-              </span>
-              <span className="subtle">
-                场景：{formatTryDictateScene(trySnap.scene)} · 热词 {trySnap.hotword_count} 个
-              </span>
-            </div>
-            <div
-              style={{
-                height: 6,
-                borderRadius: 999,
-                background: "var(--border)",
-                overflow: "hidden",
-                marginTop: 6,
-              }}
-              aria-label="麦克风音量电平"
-            >
-              <div
-                style={{
-                  width: `${Math.min(100, Math.round(trySnap.level_rms * 250))}%`,
-                  height: "100%",
-                  background: "var(--accent)",
-                  transition: "width 80ms linear",
-                }}
-              />
-            </div>
-            {trySnap.fell_back_to_default_mic ? (
-              <span className="subtle">指定麦克风不可用，已临时回退到系统默认输入。</span>
-            ) : null}
-          </div>
-        ) : null}
-        {trySnap?.phase === "transcribing" ? (
-          <div className="preview-well" role="status">
-            <span className="card-title">正在本地识别…（可随时取消）</span>
-          </div>
-        ) : null}
-        {trySnap?.phase === "cancelled" ? (
-          <span className="subtle">{trySnap.error_message ?? "已取消试说并释放麦克风。"}</span>
-        ) : null}
-        {tryError ? (
-          <span className="error-text" role="alert">
-            {tryError}
-          </span>
-        ) : null}
-        {trySnap?.phase === "done" && trySnap.original_text ? (
-          <div className="stack-xs">
-            <div className="preview-well">
-              <div className="card-head" style={{ flexWrap: "wrap", gap: 6 }}>
-                <span className="card-title">1. 识别原文（固定基准）</span>
-                <span className="subtle">
-                  识别耗时：{trySnap.asr_elapsed_ms ?? 0}ms · 场景：
-                  {formatTryDictateScene(trySnap.scene)} · 热词 {trySnap.hotword_count} 个
-                </span>
-              </div>
-              <div className="preview-raw">{trySnap.original_text}</div>
-              {trySnap.hotword_echo_warning ? (
-                <div className="error-text" style={{ marginTop: 4 }}>
-                  ⚠ 疑似热词表回显，请先核对识别原文后再决定是否用于下方预览。
-                </div>
-              ) : null}
-            </div>
-            <div className="preview-well">
-              <div className="card-head" style={{ flexWrap: "wrap", gap: 6 }}>
-                <span className="card-title">2. 基础规则结果（无整理模型）</span>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => handleFillPreviewFromTry(trySnap.original_text ?? "")}
-                >
-                  填入原文到下方预览
-                </button>
-              </div>
-              <div className="preview-out">{trySnap.layer1_text ?? trySnap.original_text}</div>
-            </div>
-            <span className="subtle">
-              可对照上方「识别原文」与「基础规则结果」，再点击「填入原文到下方预览」并手动运行「试跑对比」，定位问题出在识别、改词还是整理阶段。
-            </span>
-          </div>
-        ) : null}
-      </PageCard>
-
-      <PageCard>
-        <div className="card-head">
-          <span className="section-label">真实试跑预览（当前档与相邻档）</span>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={previewRunning}
-              onClick={() => {
-                copiedFromTryRef.current = false;
-                setPreviewInput(preview.raw);
-                setConfirmRemoteSend(false);
-              }}
-            >
-              填入示例
-            </button>
-            {previewRunning ? (
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={handleCancelPreview}
-              >
-                取消
-              </button>
-            ) : confirmRemoteSend ? (
-              <>
+                </>
+              ) : (
                 <button
                   type="button"
                   className="btn btn-accent"
+                  disabled={!previewInput.trim()}
                   onClick={() => void handleRunPreview()}
                 >
-                  确认发送到远端
+                  开始对比
                 </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => setConfirmRemoteSend(false)}
-                >
-                  取消发送
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-accent"
-                onClick={() => void handleRunPreview()}
-              >
-                试跑对比
-              </button>
-            )}
+              )}
+            </div>
           </div>
-        </div>
-        <textarea
-          className="input"
-          rows={2}
-          aria-label="真实预览样本输入"
-          placeholder="输入合成文本或粘贴一次转写，按需对比当前档与相邻档…"
-          value={previewInput}
-          onChange={(e) => {
-            // Keep `copiedFromTryRef` true even after minor edits to copied try-dictate
-            // text so page switch/hide/lock/clear still wipes it; reset only when emptied.
-            if (e.target.value.trim() === "") {
-              copiedFromTryRef.current = false;
-            }
-            setPreviewInput(e.target.value);
-            if (previewRunning || previewResult) {
-              previewRunSeqRef.current += 1;
-              void settingsApi.cancelStylePreview();
-              setPreviewRunning(false);
-              setPreviewResult(null);
-            }
-          }}
-        />
-        <span className="subtle">
-          仅按需运行当前档与相邻档，不会写入学习记录或统计。
-          {settings.polish.is_remote
-            ? settings.polish.allow_remote
-              ? " 当前将发送到已授权远端（不含个人示例、提示词或未命中词表）。"
-              : " 当前配置为远端地址且未开启 allow_remote，试跑将被拒绝。"
-            : " 当前使用本机模型或未启用整理模型。"}
-        </span>
-        {previewError ? <span className="error-text">{previewError}</span> : null}
-        {previewResult ? (
-          <div className="stack-xs">
-            {previewResult.remote_notice ? (
-              <span className="subtle">{previewResult.remote_notice}</span>
-            ) : null}
-            {previewResult.items.map((item) => (
-              <div key={item.conciseness} className="preview-well">
-                <div className="card-head">
-                  <span className="card-title">
-                    {TIER_LABEL_MAP[item.conciseness]}
-                    {item.is_current ? "（当前）" : ""}
+          {(!usingTake || editedTake !== null) && (
+            <textarea
+              className="input"
+              rows={2}
+              aria-label={usingTake ? "编辑本次试说" : "对比样本"}
+              placeholder="输入一段口述，对比当前精炼度和相邻档位的效果…"
+              value={previewInput}
+              onChange={(e) => {
+                resetComparison();
+                if (usingTake) setEditedTake(e.target.value);
+                else setManualInput(e.target.value);
+              }}
+            />
+          )}
+          <span className="subtle">
+            {usingTake ? (editedTake === null ? "将用识别原文" : "将用编辑后的文本") : "使用上方文本"}
+            对比「{TIER_LABEL_MAP[settings.style.conciseness]}」与相邻档。
+            {settings.polish.enabled && settings.polish.is_remote
+              ? settings.polish.allow_remote
+                ? " 当前将发送到已授权远端（不含个人示例、提示词或未命中词表）。"
+                : " 未授权远端整理，无法对比。"
+              : " 仅在本机运行。"}
+          </span>
+          {previewError ? <span className="error-text">{previewError}</span> : null}
+          {previewResult ? (
+            <div className="stack-xs">
+              {previewResult.remote_notice ? (
+                <span className="subtle">{previewResult.remote_notice}</span>
+              ) : null}
+              {previewResult.items.length > 1 &&
+                previewResult.items.every((item) => item.text === previewResult.items[0].text) && (
+                  <span className="muted">
+                    {previewResult.items.every((item) => item.polish_status === "disabled")
+                      ? "未启用整理模型，这段话在各档的基础清理结果相同。"
+                      : "这段话在各档的输出相同。"}
                   </span>
-                  <span className="subtle">
-                    {POLISH_STATUS_MAP[item.polish_status] ?? item.polish_status} · {item.diff_summary} ·{" "}
-                    {item.elapsed_ms}ms{item.risk_flagged ? " · ⚠ 需核对" : ""}
-                  </span>
-                </div>
-                <div className="preview-out">{item.text}</div>
-              </div>
-            ))}
-          </div>
-        ) : null}
-      </PageCard>
+                )}
+              {[...previewResult.items]
+                .sort((a, b) => Number(b.is_current) - Number(a.is_current))
+                .map((item) => (
+                  <div
+                    key={item.conciseness}
+                    className={item.is_current ? "preview-well" : "preview-well adjacent-tier"}
+                  >
+                    <div className="card-head">
+                      <span className="card-title">
+                        {TIER_LABEL_MAP[item.conciseness]}
+                        {item.is_current ? "（当前）" : ""}
+                      </span>
+                      <span className="subtle">
+                        {POLISH_STATUS_MAP[item.polish_status] ?? item.polish_status} ·{" "}
+                        {item.diff_summary} · {item.elapsed_ms}ms
+                        {item.risk_flagged ? " · ⚠ 需核对" : ""}
+                      </span>
+                    </div>
+                    <div className="preview-out">{item.text}</div>
+                  </div>
+                ))}
+            </div>
+          ) : null}
+        </PageCard>
+      )}
 
       <PageCard>
         <SwitchRow
@@ -673,12 +569,8 @@ export function StylePage({ settings, learning, onUpdate }: StylePageProps) {
         />
         <Divider />
         <div className="card-head">
-          <span className="section-label">高级整理选项</span>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={() => setShowAdvanced((v) => !v)}
-          >
+          <span className="card-title">高级整理选项</span>
+          <button type="button" className="btn btn-secondary" onClick={() => setShowAdvanced((v) => !v)}>
             {showAdvanced ? "收起" : "展开"}
           </button>
         </div>
@@ -750,7 +642,7 @@ export function StylePage({ settings, learning, onUpdate }: StylePageProps) {
 
       <PageCard>
         <div className="card-head">
-          <span className="section-label">口癖统计与手动风格配置</span>
+          <span className="card-title">个人风格</span>
           {hasManualStyle ? (
             <button
               type="button"
@@ -774,16 +666,12 @@ export function StylePage({ settings, learning, onUpdate }: StylePageProps) {
         </div>
 
         {!hasAnySection ? (
-          <span className="subtle">
-            删除常见口癖仅在本地统计次数，不会自动修改配置；为保护隐私，喵言不会自动保存整句表达范例，口癖移除列表与范例仅保留你的手动配置。
-          </span>
+          <span className="subtle">在学习中心采纳口癖建议，或添加自己的风格示例。</span>
         ) : (
           <>
             {observingFillers.length > 0 ? (
               <div className="stack-xs">
-                <span className="subtle">
-                  口癖删除统计（仅统计次数，不会自动加入移除列表）
-                </span>
+                <span className="subtle">口癖删除统计（仅统计次数，不会自动加入移除列表）</span>
                 <div className="chip-wrap">
                   {observingFillers.map((obs) => (
                     <span key={obs.word} className="learned-chip">
@@ -798,9 +686,7 @@ export function StylePage({ settings, learning, onUpdate }: StylePageProps) {
               <>
                 {observingFillers.length > 0 ? <Divider /> : null}
                 <div className="stack-xs">
-                  <span className="subtle">
-                    手动配置的口癖移除词（受保护，不被自动学习修改）
-                  </span>
+                  <span className="subtle">手动配置的口癖移除词（受保护，不被自动学习修改）</span>
                   <div className="chip-wrap">
                     {settings.style.remove_fillers.map((word) => (
                       <span key={word} className="learned-chip">
@@ -843,9 +729,7 @@ export function StylePage({ settings, learning, onUpdate }: StylePageProps) {
                         <div className="model-info">
                           <div className="preview-raw">
                             原话：{ex.spoken}{" "}
-                            {ex.enabled ? null : (
-                              <span className="badge badge-muted">已停用</span>
-                            )}
+                            {ex.enabled ? null : <span className="badge badge-muted">已停用</span>}
                           </div>
                           <div className="preview-out">你的改稿：{ex.polished}</div>
                         </div>
