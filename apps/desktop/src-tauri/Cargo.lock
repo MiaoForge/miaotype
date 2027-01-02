@@ -1801,7 +1801,7 @@ dependencies = [
 
 [[package]]
 name = "miaotype-asr"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "libloading 0.8.9",
  "serde",
@@ -1810,7 +1810,7 @@ dependencies = [
 
 [[package]]
 name = "miaotype-audio"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "rustix",
  "serde",
@@ -1819,7 +1819,7 @@ dependencies = [
 
 [[package]]
 name = "miaotype-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -1831,7 +1831,7 @@ dependencies = [
 
 [[package]]
 name = "miaotype-delivery"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "miaotype-core",
  "serde",
@@ -1842,7 +1842,7 @@ dependencies = [
 
 [[package]]
 name = "miaotype-desktop"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "miaotype-asr",
  "miaotype-audio",
@@ -1861,7 +1861,7 @@ dependencies = [
 
 [[package]]
 name = "miaotype-ipc"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "miaotype-core",
  "serde",
@@ -1871,7 +1871,7 @@ dependencies = [
 
 [[package]]
 name = "miaotype-linux"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "miaotype-audio",
  "miaotype-core",
@@ -1882,7 +1882,7 @@ dependencies = [
 
 [[package]]
 name = "miaotype-runtime"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "miaotype-asr",
  "miaotype-audio",
