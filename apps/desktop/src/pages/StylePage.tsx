@@ -2,7 +2,7 @@ import type { CSSProperties } from "react";
 import { Divider, PageCard, SwitchRow } from "../components/Controls";
 import { CloseIcon } from "../components/Icons";
 import { stylePreviewSample } from "../lib/stylePreview";
-import type { Conciseness, SettingsDto, Tone } from "../types/settings";
+import type { Conciseness, LearningSummaryDto, SettingsDto, Tone } from "../types/settings";
 
 const CONCISENESS_ORDER: Conciseness[] = ["verbatim", "light", "concise"];
 const CONCISENESS_LABELS = ["原汁原味", "轻度顺句", "干练精简"];
@@ -11,18 +11,23 @@ const TONE_LABELS = ["活泼口语", "平和适中", "正式严谨"];
 
 interface StylePageProps {
   settings: SettingsDto;
+  learning: LearningSummaryDto;
   onUpdate: (mutator: (prev: SettingsDto) => SettingsDto) => void;
 }
 
-export function StylePage({ settings, onUpdate }: StylePageProps) {
+export function StylePage({ settings, learning, onUpdate }: StylePageProps) {
   const cIdx = Math.max(0, CONCISENESS_ORDER.indexOf(settings.style.conciseness));
   const tIdx = Math.max(0, TONE_ORDER.indexOf(settings.style.tone));
   const preview = stylePreviewSample(settings.style);
+  const observingFillers = learning.filler_observations.filter(
+    (obs) => !settings.style.remove_fillers.includes(obs.word),
+  );
   const hasLearned =
     settings.style.remove_fillers.length > 0 ||
     settings.style.keep_words.length > 0 ||
     settings.style.examples.length > 0 ||
     Boolean(settings.style.custom_prompt);
+  const hasAnyLearning = hasLearned || observingFillers.length > 0;
 
   return (
     <div className="page">
@@ -144,12 +149,27 @@ export function StylePage({ settings, onUpdate }: StylePageProps) {
           ) : null}
         </div>
 
-        {!hasLearned ? (
+        {!hasAnyLearning ? (
           <span className="subtle">
-            无需手动填写。平时修改草稿或在输入框原处改字后，喵言会自动总结你的口癖取舍与表达节奏，越用越贴合你的风格。
+            无需手动填写。平时在草稿条或输入框里改词、删口癖后，喵言会自动记录并展示在这里，越用越贴合你的风格。
           </span>
         ) : (
           <>
+            {observingFillers.length > 0 ? (
+              <div className="stack-xs">
+                <span className="subtle">正在观察的口癖词（累计删除 2 次自动生效）</span>
+                <div className="chip-wrap">
+                  {observingFillers.map((obs) => (
+                    <span key={obs.word} className="learned-chip">
+                      <span>
+                        {obs.word} ({obs.count}/{obs.threshold})
+                      </span>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
             {settings.style.remove_fillers.length > 0 ? (
               <div className="stack-xs">
                 <span className="subtle">已学会自动去掉的口癖词</span>

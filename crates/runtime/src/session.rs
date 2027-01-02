@@ -1414,6 +1414,10 @@ impl DaemonRuntime {
                     inner.draft_is_quick_ask = false;
                     if inner.config.auto_expand_draft && !hide_body {
                         inner.expanded = true;
+                        let _ = inner.state_machine.handle(Event::DraftSetEditing {
+                            now_ms: done_now,
+                            editing: true,
+                        });
                     }
                 }
                 apply_notice_actions(&mut inner, &actions, done_now);

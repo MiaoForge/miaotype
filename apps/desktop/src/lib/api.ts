@@ -127,6 +127,10 @@ function makeMockOverview(): SettingsOverviewDto {
       model_name: null,
       detail: "浏览器预览模式",
     },
+    learning: {
+      alias_candidates: [],
+      filler_observations: [],
+    },
     models_dir: "<preview>/models",
     models: [
       {

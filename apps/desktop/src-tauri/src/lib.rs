@@ -32,9 +32,9 @@ use dto::{
 };
 use probes::{
     check_updates, probe_asr_status, probe_audio_devices, probe_autostart_status,
-    probe_capabilities, probe_daemon_status, probe_local_llm_service, probe_models_catalog,
-    probe_portal_status, restart_daemon_systemd_if_active, set_autostart_enabled,
-    start_local_llm_service as start_local_llm_service_impl,
+    probe_capabilities, probe_daemon_status, probe_learning_summary, probe_local_llm_service,
+    probe_models_catalog, probe_portal_status, restart_daemon_systemd_if_active,
+    set_autostart_enabled, start_local_llm_service as start_local_llm_service_impl,
     stop_local_llm_service as stop_local_llm_service_impl,
 };
 
@@ -152,6 +152,7 @@ async fn get_overview() -> Result<SettingsOverviewDto, String> {
         let portal = probe_portal_status(&cfg);
         let autostart = probe_autostart_status();
         let local_llm = probe_local_llm_service();
+        let learning = probe_learning_summary();
         let (models_dir, models) = probe_models_catalog(&cfg);
         let capabilities = probe_capabilities(&cfg);
 
@@ -163,6 +164,7 @@ async fn get_overview() -> Result<SettingsOverviewDto, String> {
             portal,
             autostart,
             local_llm,
+            learning,
             models_dir,
             models,
             capabilities,

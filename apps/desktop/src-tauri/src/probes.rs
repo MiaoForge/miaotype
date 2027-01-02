@@ -84,8 +84,9 @@ pub fn run_command_with_timeout(
 use miaotype_asr::inspect_qwen3_asr_model_dir;
 use miaotype_audio::list_input_devices;
 use miaotype_core::{
-    Config, DEFAULT_LOCAL_LLM_PORT, DEFAULT_RELEASES_API_URL, ModelKind, UpdateCheckResult,
-    builtin_model_catalog, check_latest_release, default_models_dir, find_installed_llama_server,
+    Config, DEFAULT_AUTO_PROMOTE_THRESHOLD, DEFAULT_LOCAL_LLM_PORT, DEFAULT_RELEASES_API_URL,
+    LearningStore, ModelKind, UpdateCheckResult, builtin_model_catalog, check_latest_release,
+    default_learning_path, default_models_dir, find_installed_llama_server,
     find_installed_llm_gguf, format_bytes_human, is_model_installed,
     render_llama_server_systemd_unit,
 };
@@ -96,7 +97,8 @@ use miaotype_runtime::{PlatformCapabilityInput, evaluate_platform_capabilities};
 
 use crate::dto::{
     AsrStatusDto, AudioDeviceDto, AudioDevicesResultDto, AutostartStatusDto, DaemonStatusDto,
-    LocalLlmServiceDto, ModelEntryDto, PortalStatusDto, UpdateCheckDto,
+    FillerObservationDto, LearningCandidateDto, LearningSummaryDto, LocalLlmServiceDto,
+    ModelEntryDto, PortalStatusDto, UpdateCheckDto,
 };
 
 pub fn probe_audio_devices() -> AudioDevicesResultDto {
@@ -551,6 +553,42 @@ pub fn stop_local_llm_service() -> Result<LocalLlmServiceDto, String> {
 #[cfg(not(target_os = "linux"))]
 pub fn stop_local_llm_service() -> Result<LocalLlmServiceDto, String> {
     Err("当前平台暂不支持托管本地整理服务".to_owned())
+}
+
+pub fn probe_learning_summary() -> LearningSummaryDto {
+    let store = default_learning_path()
+        .as_deref()
+        .map(LearningStore::load_or_default)
+        .unwrap_or_default();
+    let mut alias_candidates: Vec<LearningCandidateDto> = store
+        .candidates
+        .values()
+        .map(|c| LearningCandidateDto {
+            from: c.from.clone(),
+            to: c.to.clone(),
+            count: c.count,
+            threshold: DEFAULT_AUTO_PROMOTE_THRESHOLD,
+        })
+        .collect();
+    alias_candidates.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.from.cmp(&b.from)));
+    alias_candidates.truncate(12);
+
+    let mut filler_observations: Vec<FillerObservationDto> = store
+        .filler_removals
+        .into_iter()
+        .map(|(word, count)| FillerObservationDto {
+            word,
+            count,
+            threshold: DEFAULT_AUTO_PROMOTE_THRESHOLD,
+        })
+        .collect();
+    filler_observations.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.word.cmp(&b.word)));
+    filler_observations.truncate(12);
+
+    LearningSummaryDto {
+        alias_candidates,
+        filler_observations,
+    }
 }
 
 pub fn check_updates() -> UpdateCheckDto {

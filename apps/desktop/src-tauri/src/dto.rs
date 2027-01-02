@@ -361,6 +361,30 @@ pub struct LocalLlmServiceDto {
 
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LearningCandidateDto {
+    pub from: String,
+    pub to: String,
+    pub count: u32,
+    pub threshold: u32,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FillerObservationDto {
+    pub word: String,
+    pub count: u32,
+    pub threshold: u32,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LearningSummaryDto {
+    pub alias_candidates: Vec<LearningCandidateDto>,
+    pub filler_observations: Vec<FillerObservationDto>,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsOverviewDto {
     pub version: String,
     pub repo_url: String,
@@ -369,6 +393,7 @@ pub struct SettingsOverviewDto {
     pub portal: PortalStatusDto,
     pub autostart: AutostartStatusDto,
     pub local_llm: LocalLlmServiceDto,
+    pub learning: LearningSummaryDto,
     pub models_dir: Option<String>,
     pub models: Vec<ModelEntryDto>,
     pub capabilities: PlatformCapabilityReport,
@@ -418,6 +443,9 @@ fn desktop_bindings() {
         UpdateCheckDto,
         UpdateInstallResultDto,
         MicTestResultDto,
+        LearningCandidateDto,
+        FillerObservationDto,
+        LearningSummaryDto,
         SettingsOverviewDto
     );
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/types/generated.ts");

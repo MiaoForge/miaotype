@@ -2,14 +2,15 @@ import { useMemo, useState, type FormEvent } from "react";
 import { SegGroup } from "../components/Controls";
 import { CloseIcon, SearchIcon } from "../components/Icons";
 import { buildGlossaryRows, type GlossaryFilter } from "../lib/glossary";
-import type { SettingsDto } from "../types/settings";
+import type { LearningSummaryDto, SettingsDto } from "../types/settings";
 
 interface GlossaryPageProps {
   settings: SettingsDto;
+  learning: LearningSummaryDto;
   onUpdateGlossary: (mutator: (prev: SettingsDto) => SettingsDto) => void;
 }
 
-export function GlossaryPage({ settings, onUpdateGlossary }: GlossaryPageProps) {
+export function GlossaryPage({ settings, learning, onUpdateGlossary }: GlossaryPageProps) {
   const [filter, setFilter] = useState<GlossaryFilter>("all");
   const [query, setQuery] = useState("");
   const [target, setTarget] = useState("");
@@ -23,6 +24,14 @@ export function GlossaryPage({ settings, onUpdateGlossary }: GlossaryPageProps) 
   const rows = useMemo(
     () => buildGlossaryRows(settings.glossary, filter, query),
     [settings.glossary, filter, query],
+  );
+
+  const pendingCandidates = useMemo(
+    () =>
+      learning.alias_candidates.filter(
+        (c) => settings.glossary.aliases[c.from] !== c.to,
+      ),
+    [learning.alias_candidates, settings.glossary.aliases],
   );
 
   const handleAdd = (e: FormEvent) => {
@@ -106,6 +115,43 @@ export function GlossaryPage({ settings, onUpdateGlossary }: GlossaryPageProps) 
         </div>
         {error ? <span className="error-text">{error}</span> : null}
       </form>
+
+      {pendingCandidates.length > 0 ? (
+        <div className="card" style={{ padding: "12px 16px", gap: 8 }}>
+          <span className="subtle">
+            正在观察的改词候选（累计 2 次自动入表，也可点击立即记住）
+          </span>
+          <div className="chip-wrap">
+            {pendingCandidates.map((cand) => (
+              <button
+                key={`${cand.from}->${cand.to}`}
+                type="button"
+                className="learned-chip"
+                style={{ cursor: "pointer" }}
+                title="点击立即加入个人词表"
+                onClick={() =>
+                  onUpdateGlossary((prev) => ({
+                    ...prev,
+                    glossary: {
+                      terms: prev.glossary.terms.includes(cand.to)
+                        ? prev.glossary.terms
+                        : [...prev.glossary.terms, cand.to],
+                      aliases: {
+                        ...prev.glossary.aliases,
+                        [cand.from]: cand.to,
+                      },
+                    },
+                  }))
+                }
+              >
+                <span>
+                  + {cand.from} → {cand.to} ({cand.count}/{cand.threshold})
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
 
       <div className="table-card">
         <div className="table-header">

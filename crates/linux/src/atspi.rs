@@ -14,10 +14,11 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 const ATSPI_ROLE_PASSWORD_TEXT: u32 = 40;
 const ATSPI_ROLE_TERMINAL: u32 = 60;
+const ATSPI_STATE_ACTIVE: u32 = 1;
 const ATSPI_STATE_EDITABLE: u32 = 8;
 const ATSPI_STATE_FOCUSED: u32 = 12;
 const MAX_ATSPI_READ_CHARS: i32 = 4_096;
-const MAX_WALK_NODES: usize = 256;
+const MAX_WALK_NODES: usize = 1_024;
 
 /// Read-only probe result for AT-SPI2 availability on the current Linux desktop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,7 +179,31 @@ fn read_focused_editable_from_connection(conn: &Connection) -> FocusedTextObserv
         "org.a11y.atspi.Registry",
         "/org/a11y/atspi/accessible/root",
     );
-    let mut stack: Vec<(String, String)> = apps;
+    // Prioritize top-level windows that actually have `STATE_ACTIVE` so background
+    // applications never consume the traversal budget.
+    let mut active_windows: Vec<(String, String)> = Vec::new();
+    let mut fallback_roots: Vec<(String, String)> = Vec::new();
+    for (app_bus, app_path) in apps {
+        let windows = get_children(conn, &app_bus, &app_path);
+        let mut found_active = false;
+        for (w_bus, w_path) in windows {
+            if let Some(states) = get_states(conn, &w_bus, &w_path)
+                && has_state(&states, ATSPI_STATE_ACTIVE)
+            {
+                active_windows.push((w_bus, w_path));
+                found_active = true;
+            }
+        }
+        if !found_active {
+            fallback_roots.push((app_bus, app_path));
+        }
+    }
+
+    let mut stack: Vec<(String, String)> = if !active_windows.is_empty() {
+        active_windows
+    } else {
+        fallback_roots
+    };
     let mut visited = 0usize;
 
     while let Some((bus, path)) = stack.pop() {
@@ -201,7 +226,7 @@ fn read_focused_editable_from_connection(conn: &Connection) -> FocusedTextObserv
             }
         }
         let children = get_children(conn, &bus, &path);
-        for child in children.into_iter().rev().take(32) {
+        for child in children.into_iter().rev().take(64) {
             stack.push(child);
         }
     }

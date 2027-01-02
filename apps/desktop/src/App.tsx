@@ -320,7 +320,11 @@ export function App() {
             />
           ) : null}
           {activePage === "style" ? (
-            <StylePage settings={settings} onUpdate={(m) => commitSettings(m, false)} />
+            <StylePage
+              settings={settings}
+              learning={overview.learning}
+              onUpdate={(m) => commitSettings(m, false)}
+            />
           ) : null}
           {activePage === "shortcuts" ? (
             <ShortcutsPage
@@ -333,6 +337,7 @@ export function App() {
           {activePage === "glossary" ? (
             <GlossaryPage
               settings={settings}
+              learning={overview.learning}
               onUpdateGlossary={(m) => commitSettings(m, true)}
             />
           ) : null}

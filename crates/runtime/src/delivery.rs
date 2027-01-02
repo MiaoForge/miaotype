@@ -27,6 +27,10 @@ impl DaemonRuntime {
                 }
                 inner.expanded = true;
                 inner.transient_notice = None;
+                let _ = inner.state_machine.handle(Event::DraftSetEditing {
+                    now_ms: now,
+                    editing: true,
+                });
                 let snap = self.build_ui_snapshot(&mut inner, now, 0.0);
                 let status = inner.state_machine.snapshot(now);
                 (IpcResponse::ok_status(status), Some(snap))
@@ -38,6 +42,10 @@ impl DaemonRuntime {
                     inner.draft_initial_candidate = Some(draft.candidate_text.clone());
                     inner.expanded = true;
                     inner.transient_notice = None;
+                    let _ = inner.state_machine.handle(Event::DraftSetEditing {
+                        now_ms: now,
+                        editing: true,
+                    });
                     let snap = self.build_ui_snapshot(&mut inner, now, 0.0);
                     let status = inner.state_machine.snapshot(now);
                     (IpcResponse::ok_status(status), Some(snap))
