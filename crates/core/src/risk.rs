@@ -51,6 +51,17 @@ pub struct RiskFinding {
 }
 
 impl RiskFinding {
+    /// Construct a privacy-safe warning finding without embedding raw transcript spans.
+    pub fn custom_warning(kind: RiskKind, summary: impl Into<String>) -> Self {
+        Self {
+            kind,
+            direction: ChangeDirection::Added,
+            summary: summary.into(),
+            original_span: None,
+            candidate_span: None,
+        }
+    }
+
     pub fn summary(&self) -> &str {
         &self.summary
     }

@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, EventControllerFocus, Label, Orientation, PolicyType,
-    ScrolledWindow, TextView, WrapMode,
+    Align, Box as GtkBox, Button, EventControllerFocus, Label, MenuButton, Orientation, PolicyType,
+    Popover, ScrolledWindow, TextView, WrapMode,
 };
 
 use crate::runtime::{DraftCapabilities, UiCommand};
@@ -62,10 +62,14 @@ fn append_draft_action_controls(
     container: &GtkBox,
     showing_original: bool,
     suggested_alias: Option<&(String, String)>,
+    repolish_busy: bool,
+    can_undo_repolish: bool,
+    repolish_remote_warning: bool,
     remaining_ttl_secs: u64,
     capabilities: &DraftCapabilities,
     on_cmd: &UiCommandHandler,
     active_suggested_alias: &Rc<RefCell<Option<(String, String)>>>,
+    active_draft_revision: &Rc<Cell<u64>>,
 ) {
     let learn_btn = Button::with_label("");
     learn_btn.set_widget_name("miao-learn-btn");
@@ -107,6 +111,89 @@ fn append_draft_action_controls(
     let cb_voice_edit = Rc::clone(on_cmd);
     voice_edit_btn.connect_clicked(move |_| cb_voice_edit(UiCommand::ToggleDraftVoiceEdit));
     container.append(&voice_edit_btn);
+
+    // Compact repolish popover menu so short drafts stay single-line without overflowing buttons.
+    let repolish_menu_btn = MenuButton::builder().label("重整").build();
+    repolish_menu_btn.set_widget_name("miao-repolish-menu-btn");
+    repolish_menu_btn.add_css_class("miao-btn-ghost");
+    repolish_menu_btn.set_valign(Align::Center);
+    repolish_menu_btn.set_tooltip_text(Some(if repolish_remote_warning {
+        "重新整理当前草稿（将发往已授权远端，不含个人记录）"
+    } else {
+        "重新整理当前草稿（不写入学习记录，不自动粘贴）"
+    }));
+    let pop_box = GtkBox::new(Orientation::Vertical, 4);
+    pop_box.set_margin_top(6);
+    pop_box.set_margin_bottom(6);
+    pop_box.set_margin_start(6);
+    pop_box.set_margin_end(6);
+    let popover = Popover::builder().child(&pop_box).build();
+    if repolish_remote_warning {
+        let remote_lbl = Label::new(Some("远端整理（不含个人记录）"));
+        remote_lbl.add_css_class("miao-hint-muted");
+        remote_lbl.set_halign(Align::Start);
+        pop_box.append(&remote_lbl);
+    }
+    for mode in [
+        miaotype_core::DraftRepolishMode::Tighter,
+        miaotype_core::DraftRepolishMode::Natural,
+        miaotype_core::DraftRepolishMode::Verbatim,
+        miaotype_core::DraftRepolishMode::List,
+        miaotype_core::DraftRepolishMode::FixOnly,
+        miaotype_core::DraftRepolishMode::RestoreOriginal,
+    ] {
+        let item_btn = Button::with_label(mode.label());
+        item_btn.set_widget_name(&format!("miao-repolish-btn-{}", mode.as_str()));
+        item_btn.add_css_class("miao-btn-ghost");
+        item_btn.set_halign(Align::Fill);
+        item_btn.set_sensitive(
+            !repolish_busy || mode == miaotype_core::DraftRepolishMode::RestoreOriginal,
+        );
+        let cb = Rc::clone(on_cmd);
+        let rev_ref = Rc::clone(active_draft_revision);
+        let pop_ref = popover.clone();
+        item_btn.connect_clicked(move |_| {
+            pop_ref.popdown();
+            cb(UiCommand::RepolishDraft {
+                draft_revision: rev_ref.get(),
+                mode,
+            });
+        });
+        pop_box.append(&item_btn);
+    }
+    if can_undo_repolish {
+        let undo_repolish_btn = Button::with_label("撤销整理");
+        undo_repolish_btn.set_widget_name("miao-undo-repolish-btn");
+        undo_repolish_btn.add_css_class("miao-btn-ghost");
+        undo_repolish_btn.set_halign(Align::Fill);
+        let cb = Rc::clone(on_cmd);
+        let rev_ref = Rc::clone(active_draft_revision);
+        let pop_ref = popover.clone();
+        undo_repolish_btn.connect_clicked(move |_| {
+            pop_ref.popdown();
+            cb(UiCommand::UndoRepolish {
+                draft_revision: rev_ref.get(),
+            });
+        });
+        pop_box.append(&undo_repolish_btn);
+    }
+    repolish_menu_btn.set_popover(Some(&popover));
+    container.append(&repolish_menu_btn);
+
+    if repolish_busy {
+        let cancel_btn = Button::with_label("取消整理");
+        cancel_btn.set_widget_name("miao-cancel-repolish-btn");
+        cancel_btn.add_css_class("miao-btn-ghost");
+        cancel_btn.set_valign(Align::Center);
+        let cb = Rc::clone(on_cmd);
+        let rev_ref = Rc::clone(active_draft_revision);
+        cancel_btn.connect_clicked(move |_| {
+            cb(UiCommand::CancelRepolish {
+                draft_revision: rev_ref.get(),
+            });
+        });
+        container.append(&cancel_btn);
+    }
 
     let toggle_btn = Button::with_label(if showing_original { "整理" } else { "原文" });
     toggle_btn.set_widget_name("miao-toggle-btn");
@@ -190,20 +277,43 @@ fn apply_paste_copy_button_state(
     }
 }
 
+/// Short badge text shown on the draft bar to distinguish original transcript,
+/// polished text, unchanged output, disabled rules mode, or degradation reason.
+pub fn polish_mode_badge_label(
+    showing_original: bool,
+    polish_status: Option<miaotype_core::PolishStatus>,
+) -> &'static str {
+    if showing_original {
+        return "说话原文";
+    }
+    match polish_status {
+        Some(status) => status.short_label(),
+        None => "整理版",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_expanded_draft_bar(
     text: &str,
     showing_original: bool,
     risk_summaries: &[String],
     pending_hint: Option<&str>,
+    polish_status: Option<miaotype_core::PolishStatus>,
     suggested_alias: Option<&(String, String)>,
+    disambiguations: &[miaotype_core::DisambiguationOption],
+    repolish_busy: bool,
+    can_undo_repolish: bool,
+    repolish_remote_warning: bool,
     remaining_ttl_secs: u64,
     capabilities: &DraftCapabilities,
     on_cmd: &UiCommandHandler,
     updating_buffer: &Rc<Cell<bool>>,
     active_suggested_alias: &Rc<RefCell<Option<(String, String)>>>,
+    active_draft_revision: &Rc<Cell<u64>>,
 ) -> (GtkBox, TextView) {
-    let stacked = pending_hint.is_some() || is_stacked_draft_layout(text, risk_summaries);
+    let stacked = pending_hint.is_some()
+        || !disambiguations.is_empty()
+        || is_stacked_draft_layout(text, risk_summaries);
     let card = GtkBox::new(Orientation::Vertical, 0);
     card.add_css_class("miao-draft-card");
     if stacked {
@@ -378,11 +488,10 @@ pub(super) fn build_expanded_draft_bar(
             info_group.append(&fallback);
         }
 
-        let mode_badge = Label::new(Some(if showing_original {
-            "说话原文"
-        } else {
-            "整理版"
-        }));
+        let mode_badge = Label::new(Some(polish_mode_badge_label(
+            showing_original,
+            polish_status,
+        )));
         mode_badge.set_widget_name("miao-view-mode-label");
         mode_badge.add_css_class("miao-mode-badge");
         mode_badge.set_valign(Align::Center);
@@ -405,14 +514,58 @@ pub(super) fn build_expanded_draft_bar(
             &actions,
             showing_original,
             suggested_alias,
+            repolish_busy,
+            can_undo_repolish,
+            repolish_remote_warning,
             remaining_ttl_secs,
             capabilities,
             on_cmd,
             active_suggested_alias,
+            active_draft_revision,
         );
 
         footer.append(&info_group);
         footer.append(&actions);
+        if !disambiguations.is_empty() && !showing_original {
+            let disambig_row = GtkBox::new(Orientation::Horizontal, 6);
+            disambig_row.set_widget_name("miao-disambig-row");
+            disambig_row.set_halign(Align::Start);
+            disambig_row.set_valign(Align::Center);
+            for (idx, opt) in disambiguations.iter().enumerate() {
+                for cand in &opt.candidates {
+                    let btn =
+                        Button::with_label(&format!("#{} · {} → {}", idx + 1, opt.original, cand));
+                    btn.add_css_class("miao-btn-learn");
+                    btn.set_tooltip_text(Some(&format!("{} · {}", opt.context, opt.reason)));
+                    btn.set_valign(Align::Center);
+                    let cb = Rc::clone(on_cmd);
+                    let rev_ref = Rc::clone(active_draft_revision);
+                    let byte_start = opt.byte_start;
+                    let byte_end = opt.byte_end;
+                    let original = opt.original.clone();
+                    let replacement = cand.clone();
+                    btn.connect_clicked(move |_| {
+                        cb(UiCommand::ApplyDisambiguation {
+                            draft_revision: rev_ref.get(),
+                            byte_start,
+                            byte_end,
+                            original: original.clone(),
+                            replacement: replacement.clone(),
+                        });
+                    });
+                    disambig_row.append(&btn);
+                }
+                let reason_lbl = Label::new(Some(&format!("#{} {}", idx + 1, opt.reason)));
+                reason_lbl.add_css_class("miao-draft-hint");
+                reason_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                reason_lbl.set_max_width_chars(24);
+                reason_lbl.set_tooltip_text(Some(&opt.reason));
+                reason_lbl.set_valign(Align::Center);
+                disambig_row.append(&reason_lbl);
+            }
+            card.append(&disambig_row);
+        }
+        let _ = repolish_busy;
         card.append(&footer);
     } else {
         // Compact single-line Spotlight bar for clean short sentences.
@@ -434,6 +587,15 @@ pub(super) fn build_expanded_draft_bar(
         divider.set_valign(Align::Center);
         row.append(&divider);
 
+        let mode_badge = Label::new(Some(polish_mode_badge_label(
+            showing_original,
+            polish_status,
+        )));
+        mode_badge.set_widget_name("miao-view-mode-label");
+        mode_badge.add_css_class("miao-mode-badge");
+        mode_badge.set_valign(Align::Center);
+        row.append(&mode_badge);
+
         let scroller = ScrolledWindow::builder()
             .hscrollbar_policy(PolicyType::Never)
             .vscrollbar_policy(PolicyType::Automatic)
@@ -452,10 +614,14 @@ pub(super) fn build_expanded_draft_bar(
             &row,
             showing_original,
             suggested_alias,
+            repolish_busy,
+            can_undo_repolish,
+            repolish_remote_warning,
             remaining_ttl_secs,
             capabilities,
             on_cmd,
             active_suggested_alias,
+            active_draft_revision,
         );
 
         card.append(&row);
@@ -470,6 +636,7 @@ pub(super) fn update_expanded_draft_bar(
     text: &str,
     showing_original: bool,
     pending_hint: Option<&str>,
+    polish_status: Option<miaotype_core::PolishStatus>,
     suggested_alias: Option<&(String, String)>,
     remaining_ttl_secs: u64,
     capabilities: &DraftCapabilities,
@@ -483,11 +650,7 @@ pub(super) fn update_expanded_draft_bar(
     if let Some(mode) = find_widget_by_name(root.upcast_ref(), "miao-view-mode-label")
         && let Ok(label) = mode.downcast::<Label>()
     {
-        label.set_text(if showing_original {
-            "说话原文"
-        } else {
-            "整理版"
-        });
+        label.set_text(polish_mode_badge_label(showing_original, polish_status));
     }
     if let Some(hint) = find_widget_by_name(root.upcast_ref(), "miao-pending-hint-label")
         && let Ok(label) = hint.downcast::<Label>()

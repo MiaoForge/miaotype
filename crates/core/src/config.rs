@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::scene::{DEFAULT_HOTWORD_BUDGET, DictationScene, MAX_HOTWORD_BUDGET};
+
 pub const DEFAULT_RECORDING_MAX_SECS: u64 = 0;
 pub const DEFAULT_DRAFT_TTL_SECS: u64 = 60;
 pub const DEFAULT_POLISH_TIMEOUT_MS: u64 = 8_000;
@@ -48,13 +50,17 @@ impl fmt::Debug for RedactedSecret {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Conciseness {
-    /// Verbatim cleanup: keep wording intact, remove only pure fillers and stutters.
+    /// Tier 1 (原声保留): keep wording, order, and expressions intact; clean only pure hesitation fillers and stutters.
     Verbatim,
-    /// Light cleanup (default): minimal edits preserving spoken tone and wording.
+    /// Tier 2 (轻度清理, default): remove meaningless connectors and local repetition while preserving personal tone.
     #[default]
     Light,
-    /// Concise cleanup: tighten redundant phrasing while preserving all facts and constraints.
+    /// Tier 3 (自然顺句): merge repeated sentence starts and fix broken phrasing while keeping subjective judgments.
+    Natural,
+    /// Tier 4 (精简表达): merge synonymous repetition and trim redundant preamble without dropping any requirement.
     Concise,
+    /// Tier 5 (深度整理): reorganize long utterances and group by semantics without inventing conclusions or deciding options.
+    Structured,
 }
 
 /// Controls the register/voice of Layer 2 output.
@@ -77,6 +83,31 @@ pub enum Tone {
 pub struct StyleExample {
     pub spoken: String,
     pub polished: String,
+    /// When `false`, the example stays saved in `config.toml` but is excluded from prompts.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+}
+
+/// High-level writing preset for Layer 2 polishing.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StylePreset {
+    /// Standard general dictation cleanup.
+    #[default]
+    Default,
+    /// AI coding/prompt input preset: keeps constraints like `先分析、暂时不要改`,
+    /// preserves English technical identifiers verbatim, and avoids turning
+    /// independent facts into speculative subordinate bullets.
+    AiPrompt,
+}
+
+fn is_default_preset(p: &StylePreset) -> bool {
+    *p == StylePreset::Default
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 /// Style preferences for Layer 2 polishing.
@@ -87,6 +118,44 @@ pub struct StyleConfig {
     pub tone: Tone,
     /// Allow natural semantic paragraphing and quotation marks for direct speech/errors.
     pub semantic_formatting: bool,
+    /// Optional writing preset (`default` or `ai_prompt`).
+    #[serde(default, skip_serializing_if = "is_default_preset")]
+    pub preset: StylePreset,
+    /// Internal runtime-only flag used by `DraftRepolishMode::FixOnly` so the built-in
+    /// typo-only instruction survives `sanitize_style_for_remote`. Never persisted to TOML.
+    #[serde(skip)]
+    pub fix_only_mode: bool,
+    /// Internal runtime-only flag used by `DraftRepolishMode::List` so the explicit
+    /// list-preservation instruction overrides preset reluctance and survives remote sanitization.
+    #[serde(skip)]
+    pub list_mode: bool,
+    /// Internal runtime-only adapted filler preferences layered locally from `learning.json`.
+    /// Tuple is `(word, is_strong)`. Never persisted to `config.toml` and never sent remotely.
+    /// Ephemeral adopted filler adaptations layered locally before Layer 1/2 (`0`=light, `1`=medium, `2`=strong).
+    #[serde(skip)]
+    pub adapted_fillers: Vec<(String, u8)>,
+    /// Internal runtime-only adapted layout preferences layered locally from `learning.json`.
+    /// Never persisted to `config.toml` and never sent remotely.
+    #[serde(skip)]
+    pub adapted_layouts: Vec<String>,
+    /// Allow trimming non-quoted pure hesitation fillers (`呃`/`嗯`/`额`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub clean_fillers: bool,
+    /// Allow collapsing immediate stutter repetitions (`我觉得，我觉得`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub dedupe_repetition: bool,
+    /// Allow minor clause/sentence reordering in higher conciseness tiers.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub allow_reorder: bool,
+    /// Allow merging explicit unambiguous spoken self-corrections (`15秒，不，50秒`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub merge_self_corrections: bool,
+    /// Allow formatting explicit enumerations as lists when `semantic_formatting = true`.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub auto_lists: bool,
+    /// Allow automatic paragraph breaks on topic shifts when `semantic_formatting = true`.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub auto_paragraphs: bool,
     /// Optional short personal style guidance appended to the local polish prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_prompt: Option<String>,
@@ -107,6 +176,17 @@ impl Default for StyleConfig {
             conciseness: Conciseness::Light,
             tone: Tone::Balanced,
             semantic_formatting: true,
+            preset: StylePreset::Default,
+            fix_only_mode: false,
+            list_mode: false,
+            adapted_fillers: Vec::new(),
+            adapted_layouts: Vec::new(),
+            clean_fillers: true,
+            dedupe_repetition: true,
+            allow_reorder: true,
+            merge_self_corrections: true,
+            auto_lists: true,
+            auto_paragraphs: true,
             custom_prompt: None,
             remove_fillers: Vec::new(),
             keep_words: Vec::new(),
@@ -230,13 +310,38 @@ fn default_polish_timeout_ms() -> u64 {
     DEFAULT_POLISH_TIMEOUT_MS
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_hotword_budget() -> usize {
+    DEFAULT_HOTWORD_BUDGET
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GlossaryConfig {
     /// Canonical spellings and casing (e.g., `SystemVerilog`, `Vivado`, `XDC`).
     pub terms: Vec<String>,
     /// Explicit homophone/typo replacements (`alias -> canonical`).
     pub aliases: BTreeMap<String, String>,
+    /// User-selected dictation scene (`general`, `ai_coding`, `linux`, `hardware`).
+    #[serde(default)]
+    pub scene: DictationScene,
+    /// Opt-in coarse app-category scene hint (never reads window titles or body text).
+    #[serde(default)]
+    pub auto_scene_enabled: bool,
+    /// Maximum number of hotwords forwarded to ASR on load/config change (`1..=256`).
+    #[serde(default = "default_hotword_budget")]
+    pub hotword_budget: usize,
+}
+
+impl Default for GlossaryConfig {
+    fn default() -> Self {
+        Self {
+            terms: Vec::new(),
+            aliases: BTreeMap::new(),
+            scene: DictationScene::default(),
+            auto_scene_enabled: false,
+            hotword_budget: DEFAULT_HOTWORD_BUDGET,
+        }
+    }
 }
 
 impl fmt::Debug for GlossaryConfig {
@@ -244,6 +349,9 @@ impl fmt::Debug for GlossaryConfig {
         f.debug_struct("GlossaryConfig")
             .field("terms_count", &self.terms.len())
             .field("aliases_count", &self.aliases.len())
+            .field("scene", &self.scene)
+            .field("auto_scene_enabled", &self.auto_scene_enabled)
+            .field("hotword_budget", &self.hotword_budget)
             .finish()
     }
 }
@@ -334,6 +442,12 @@ impl Config {
             return Err(ConfigError::Validation {
                 field: "glossary.aliases",
                 reason: "must not contain empty alias replacement values".to_owned(),
+            });
+        }
+        if !(1..=MAX_HOTWORD_BUDGET).contains(&self.glossary.hotword_budget) {
+            return Err(ConfigError::Validation {
+                field: "glossary.hotword_budget",
+                reason: format!("must be between 1 and {MAX_HOTWORD_BUDGET}"),
             });
         }
         Ok(())
@@ -535,6 +649,88 @@ pub fn upsert_glossary_in_toml_file(
     if let Some((from, to)) = alias_clean {
         content = upsert_glossary_alias_in_toml(&content, from, to);
     }
+
+    let updated_cfg = Config::from_toml_str(&content)?;
+    write_file_atomically(path, content.as_bytes())?;
+    Ok(updated_cfg.glossary)
+}
+
+/// Update `glossary.scene` inside a TOML config file while preserving comments,
+/// secrets (e.g. `polish.api_key`), and all unrelated sections.
+pub fn upsert_glossary_scene_in_toml_file(
+    path: &Path,
+    scene: DictationScene,
+) -> Result<GlossaryConfig, ConfigError> {
+    let existing = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(ConfigError::Io(err)),
+    };
+    if !existing.trim().is_empty() {
+        let _ = Config::from_toml_str(&existing)?;
+    }
+
+    let scene_line = format!("scene = \"{}\"", scene.as_str());
+    let content = if existing.trim().is_empty() {
+        format!("[glossary]\n{scene_line}\n")
+    } else {
+        let lines: Vec<&str> = existing.lines().collect();
+        let mut glossary_header_idx: Option<usize> = None;
+        let mut glossary_end_idx = lines.len();
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed == "[glossary]" {
+                glossary_header_idx = Some(idx);
+                continue;
+            }
+            if glossary_header_idx.is_some()
+                && idx > glossary_header_idx.unwrap()
+                && trimmed.starts_with('[')
+                && trimmed.ends_with(']')
+            {
+                glossary_end_idx = idx;
+                break;
+            }
+        }
+        match glossary_header_idx {
+            None => {
+                let mut out = existing;
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&format!("\n[glossary]\n{scene_line}\n"));
+                out
+            }
+            Some(start) => {
+                let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + 1);
+                let mut replaced = false;
+                for (idx, line) in lines.iter().enumerate() {
+                    if idx > start && idx < glossary_end_idx && !replaced {
+                        let trimmed = line.trim_start();
+                        if trimmed.starts_with("scene")
+                            && trimmed["scene".len()..].trim_start().starts_with('=')
+                        {
+                            out_lines.push(scene_line.clone());
+                            replaced = true;
+                            continue;
+                        }
+                    }
+                    out_lines.push((*line).to_owned());
+                    if idx == start && !replaced {
+                        // Defer insertion until end of section in case `scene = ...` appears later.
+                    }
+                }
+                if !replaced {
+                    out_lines.insert(start + 1, scene_line);
+                }
+                let mut joined = out_lines.join("\n");
+                if existing.ends_with('\n') {
+                    joined.push('\n');
+                }
+                joined
+            }
+        }
+    };
 
     let updated_cfg = Config::from_toml_str(&content)?;
     write_file_atomically(path, content.as_bytes())?;
@@ -1145,6 +1341,45 @@ terms = [
     }
 
     #[test]
+    fn upsert_glossary_scene_preserves_comments_and_secrets() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "miaotype-scene-upsert-{}-{nanos}.toml",
+            std::process::id()
+        ));
+        let original = "\
+# top comment
+[polish]
+endpoint = \"http://127.0.0.1:18080/v1\"
+model = \"local\"
+api_key = \"sk-secret-keep-me\"
+
+# glossary section
+[glossary]
+terms = [\"Vivado\"]
+";
+        fs::write(&path, original).unwrap();
+        let updated = upsert_glossary_scene_in_toml_file(&path, DictationScene::AiCoding).unwrap();
+        assert_eq!(updated.scene, DictationScene::AiCoding);
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("# top comment"));
+        assert!(raw.contains("# glossary section"));
+        assert!(raw.contains("api_key = \"sk-secret-keep-me\""));
+        assert!(raw.contains("scene = \"ai_coding\""));
+
+        // Overwrite existing `scene = ...` cleanly without duplication.
+        let updated2 = upsert_glossary_scene_in_toml_file(&path, DictationScene::Hardware).unwrap();
+        assert_eq!(updated2.scene, DictationScene::Hardware);
+        let raw2 = fs::read_to_string(&path).unwrap();
+        assert_eq!(raw2.matches("scene =").count(), 1);
+        assert!(raw2.contains("scene = \"hardware\""));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn upsert_glossary_creates_new_valid_file() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1214,7 +1449,9 @@ terms = [
                 examples: vec![StyleExample {
                     spoken: "呃，就是说这个接口先别改".to_owned(),
                     polished: "这个接口先别改。".to_owned(),
+                    enabled: true,
                 }],
+                ..StyleConfig::default()
             },
             features: FeaturesConfig {
                 selection_command_enabled: false,
@@ -1227,12 +1464,32 @@ terms = [
             glossary: GlossaryConfig {
                 terms: vec!["Vivado".to_owned()],
                 aliases: [("xdc".to_owned(), "XDC".to_owned())].into_iter().collect(),
+                scene: DictationScene::Hardware,
+                auto_scene_enabled: false,
+                hotword_budget: 32,
             },
         };
 
         save_config_to_toml_file(&path, &cfg).expect("save succeeds");
         let loaded = Config::from_toml_file(&path).expect("reload succeeds");
         assert_eq!(loaded, cfg);
+
+        // All 5 conciseness tiers deserialize cleanly and missing value keeps default `light`.
+        for (raw, expected) in [
+            ("verbatim", Conciseness::Verbatim),
+            ("light", Conciseness::Light),
+            ("natural", Conciseness::Natural),
+            ("concise", Conciseness::Concise),
+            ("structured", Conciseness::Structured),
+        ] {
+            let parsed =
+                Config::from_toml_str(&format!("[style]\nconciseness = \"{raw}\"\n")).unwrap();
+            assert_eq!(parsed.style.conciseness, expected);
+        }
+        assert_eq!(
+            Config::from_toml_str("").unwrap().style.conciseness,
+            Conciseness::Light
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

@@ -60,6 +60,13 @@ export function NavIcon({ id, size = 16 }: { id: SettingsPageId; size?: number }
           <path d="M9 7h6M9 11h4" />
         </svg>
       );
+    case "learning":
+      return (
+        <svg {...props}>
+          <path d="M12 2a7 7 0 0 0-4 12.7V17a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.3A7 7 0 0 0 12 2z" />
+          <path d="M9 21h6" />
+        </svg>
+      );
     case "models":
       return (
         <svg {...props}>

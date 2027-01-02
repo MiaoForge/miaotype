@@ -47,6 +47,30 @@ pub enum AsrError {
     NotImplemented,
 }
 
+/// Honest capability descriptor describing what the bound ASR backend actually exposes.
+/// Missing capabilities stay `false` — never fabricate confidence, timestamps, or N-best results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct AsrBackendCapabilities {
+    pub backend_name: &'static str,
+    pub provides_timestamps: bool,
+    pub provides_nbest_candidates: bool,
+    pub provides_confidence: bool,
+    pub hotword_reload_in_place: bool,
+    pub supports_hotwords_on_load: bool,
+}
+
+/// Exact capability boundary verified against `sherpa-onnx` v2.0.3 bindings in `ffi.rs`.
+pub const fn qwen3_asr_capabilities() -> AsrBackendCapabilities {
+    AsrBackendCapabilities {
+        backend_name: "sherpa-onnx-qwen3-asr",
+        provides_timestamps: false,
+        provides_nbest_candidates: false,
+        provides_confidence: false,
+        hotword_reload_in_place: false,
+        supports_hotwords_on_load: true,
+    }
+}
+
 /// Abstract local ASR engine accepting 16kHz mono `f32` PCM.
 pub trait AsrEngine: Send + Sync {
     fn transcribe(&self, pcm_16k: &[f32]) -> Result<String, AsrError>;
@@ -484,6 +508,11 @@ impl SherpaQwen3AsrEngine {
 
     pub fn runtime_version(&self) -> &str {
         &self.runtime_version
+    }
+
+    /// Honest capabilities of this loaded Qwen3-ASR engine.
+    pub const fn capabilities(&self) -> AsrBackendCapabilities {
+        qwen3_asr_capabilities()
     }
 
     /// Transcribe mono `f32` PCM at an arbitrary sample rate (`sherpa-onnx` resamples internally).

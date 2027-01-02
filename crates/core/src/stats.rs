@@ -24,14 +24,37 @@ pub struct DailyStat {
     pub audio_ms: u64,
 }
 
-/// Collection of privacy-safe daily usage counters.
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Collection of privacy-safe daily usage counters and polish outcome reason codes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageStats {
     #[serde(default)]
     pub days: BTreeMap<String, DailyStat>,
+    /// Aggregate counts keyed strictly by static polish reason code (`polished`, `timeout`, ...).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub polish_counts: BTreeMap<String, u64>,
+    /// Aggregate Layer 2 polishing wall-clock duration in milliseconds.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub polish_total_ms: u64,
 }
 
 impl UsageStats {
+    /// Record one Layer 2 polishing outcome by static reason code and elapsed milliseconds.
+    pub fn record_polish_outcome(&mut self, reason_code: &str, elapsed_ms: u64) {
+        if reason_code.is_empty() {
+            return;
+        }
+        let count = self
+            .polish_counts
+            .entry(reason_code.to_owned())
+            .or_insert(0);
+        *count = count.saturating_add(1);
+        self.polish_total_ms = self.polish_total_ms.saturating_add(elapsed_ms);
+    }
+
     /// Record one completed non-empty dictation draft.
     pub fn record_dictation(&mut self, date: &str, chars: u64, audio_ms: u64) {
         if chars == 0 {

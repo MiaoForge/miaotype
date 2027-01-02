@@ -41,6 +41,7 @@ pub enum IpcRequest {
     Discard,
     ReloadGlossary,
     ReloadConfig,
+    ReloadLearning,
     OpenSettings,
     Ping,
 }

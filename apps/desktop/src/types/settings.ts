@@ -6,6 +6,7 @@ export type SettingsPageId =
   | "style"
   | "shortcuts"
   | "glossary"
+  | "learning"
   | "models"
   | "general";
 

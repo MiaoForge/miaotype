@@ -46,7 +46,7 @@ asr_num_threads = 6
 
 # 整理风格（Layer 2 开启时生效）
 # [style]
-# conciseness = "light"       # verbatim | light | concise
+# conciseness = "light"       # verbatim | light | natural | concise | structured
 # tone = "balanced"           # casual | balanced | formal
 # semantic_formatting = true  # 按整段语义自然分段与直接引述加引号
 
@@ -61,6 +61,12 @@ asr_num_threads = 6
 
 # 个人词典：区分规范术语表（用于大小写与热词提示）与显式纠错别名（单次扫描防级联）
 [glossary]
+# 可选场景：general（默认）| ai_coding | linux | hardware
+# scene = "general"
+# 可选按窗口大类（仅终端等粗分类，不读窗口标题/正文）辅助切换场景，默认关闭
+# auto_scene_enabled = false
+# 传递给本地 ASR 引擎的热词预算上限（1..=256，默认 48）
+# hotword_budget = 48
 terms = [
     "SystemVerilog",
     "Vivado",

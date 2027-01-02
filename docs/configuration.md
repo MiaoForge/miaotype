@@ -42,9 +42,11 @@ MiaoType 的配置文件位于 `$XDG_CONFIG_HOME/miaotype/config.toml`（默认 
 
 | 字段 | 类型 | 默认值 | 可选值与说明 |
 | --- | --- | --- | --- |
-| `conciseness` | 枚举 | `"light"` | `"verbatim"`（原汁原味） \| `"light"`（轻度顺句） \| `"concise"`（干练精简） |
+| `conciseness` | 枚举 | `"light"` | `"verbatim"`（原声保留） \| `"light"`（轻度清理，旧默认） \| `"natural"`（自然顺句） \| `"concise"`（精简表达） \| `"structured"`（深度整理） |
 | `tone` | 枚举 | `"balanced"` | `"casual"`（活泼口语） \| `"balanced"`（平和适中） \| `"formal"`（正式严谨） |
-| `semantic_formatting` | 布尔 | `true` | 是否允许按整段语义自然分段、显式列举排列表及直接引述加中文引号 |
+| `semantic_formatting` | 布尔 | `true` | 是否允许按整段语义自然分段、显式列举排列表及为未加引号的直接引述加中文引号（已有引号内文字始终逐字保留） |
+| `preset` | 枚举 | `"default"` | `"default"`（常规听写） \| `"ai_prompt"`（AI 输入预设：重点保留`先分析、暂时不要改`等临时限制与中英文技术词） |
+| `clean_fillers` / `dedupe_repetition` / `allow_reorder` / `merge_self_corrections` / `auto_lists` / `auto_paragraphs` | 布尔 | `true` | 表达风格高级控制开关，默认全开兼容旧配置 |
 
 ### `[features]` — 扩展功能开关
 
@@ -61,7 +63,10 @@ MiaoType 的配置文件位于 `$XDG_CONFIG_HOME/miaotype/config.toml`（默认 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `terms` | 字符串数组 | `[]` | 规范术语表（用于大小写规范与热词提示，如 `["SystemVerilog", "Vivado"]`） |
-| `aliases` | 映射表 | `{}` | 显式错词替换规则（`听错词 = "正确词"`），最长匹配优先、单次扫描防级联，且自动保护 URL、路径、代码标识符与版本号 |
+| `aliases` | 映射表 | `{}` | 显式错词替换规则（`听错词 = "正确词"`），最长匹配优先、单次扫描防级联，且自动保护 URL、路径、代码标识符、版本号与内置多词规范术语（如 `T3 Code`） |
+| `scene` | 字符串 | `"general"` | 听写场景：`general` / `ai_coding` / `linux` / `hardware`。非通用场景最多向本地 ASR 自动补入 3 个保守内置热词，避免小模型回显长热词表 |
+| `auto_scene_enabled` | 布尔 | `false` | 可选按粗窗口类别（仅终端等分类，不读窗口标题或正文）辅助切换场景；仅在 `scene = "general"` 时生效 |
+| `hotword_budget` | 整数 | `48` | 传递给本地 ASR 的热词预算上限（`1..=256`），优先保留场景与通用词，避免高频词挤占其他合法词 |
 
 ---
 

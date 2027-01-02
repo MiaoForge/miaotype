@@ -1164,6 +1164,7 @@ dependencies = [
  "miaotype-delivery",
  "miaotype-ipc",
  "serde",
+ "serde_json",
  "ts-rs",
 ]
 

@@ -568,7 +568,7 @@ pub(super) fn build_overview_page(
     let jumps = GtkBox::new(Orientation::Horizontal, 12);
     jumps.set_homogeneous(true);
 
-    let (style_jump, style_jump_val) = quick_jump_card("当前风格", "轻度顺句 · 平和适中");
+    let (style_jump, style_jump_val) = quick_jump_card("当前风格", "轻度清理 · 平和适中");
     {
         let sw = Rc::clone(&switch_page);
         style_jump.connect_clicked(move |_| sw("style"));

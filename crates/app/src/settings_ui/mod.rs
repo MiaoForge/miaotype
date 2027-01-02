@@ -8,6 +8,7 @@ mod css;
 mod doctor;
 mod general;
 mod glossary;
+mod learning;
 mod models;
 mod overview;
 mod shortcuts;
@@ -16,6 +17,7 @@ mod widgets;
 
 pub use doctor::run_inline_diagnostics;
 pub use glossary::{GlossaryFilter, GlossaryRow, build_glossary_rows};
+pub use learning::{LearningBackend, LearningFilter};
 pub use overview::{
     OverviewReadinessSummary, format_chart_scale_ticks, format_saved_duration, is_fully_offline,
     normalize_bar_heights, short_date_label, summarize_overview_readiness,
@@ -27,6 +29,7 @@ pub use style::{
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gtk4::prelude::*;
 use gtk4::{
@@ -41,10 +44,11 @@ use crate::runtime::AsrEngineStatus;
 use css::{load_settings_css, load_symbolic_icon};
 use general::build_general_page;
 use glossary::build_glossary_page;
+use learning::build_learning_page;
 use models::build_models_page;
 use overview::build_overview_page;
 use shortcuts::build_shortcuts_page;
-use style::build_style_page;
+use style::build_style_page_with_try_dictate;
 use widgets::wrap_page_scroll;
 
 /// Backend callbacks backing the settings window (live daemon or read-only demo).
@@ -54,6 +58,8 @@ pub struct SettingsBackend {
     pub load_stats: Rc<dyn Fn() -> UsageStats>,
     pub asr_status: Rc<dyn Fn() -> AsrEngineStatus>,
     pub portal_status: Rc<dyn Fn() -> PortalShortcutsStatus>,
+    pub learning: LearningBackend,
+    pub lock_check: Option<miaotype_runtime::TryLockCheckFn>,
     pub is_demo: bool,
 }
 
@@ -153,6 +159,7 @@ impl SettingsWindow {
             ("style", "✦", "表达风格"),
             ("shortcuts", "⌘", "快捷键与指令"),
             ("glossary", "◫", "个人词表"),
+            ("learning", "✧", "学习中心"),
             ("models", "◎", "本地模型"),
             ("general", "⚙", "通用"),
         ];
@@ -192,10 +199,50 @@ impl SettingsWindow {
         root.append(&sidebar);
         root.append(&stack);
 
+        let try_dictate_ctrl = Arc::new(match backend.lock_check {
+            Some(check) => {
+                miaotype_runtime::TryDictateController::system_default().with_lock_check(check)
+            }
+            None => miaotype_runtime::TryDictateController::system_default(),
+        });
+        let clear_try_cell: Rc<RefCell<Option<RefreshFn>>> = Rc::new(RefCell::new(None));
+        {
+            let clear_hide = Rc::clone(&clear_try_cell);
+            let ctrl_hide = Arc::clone(&try_dictate_ctrl);
+            window.connect_hide(move |_| {
+                if let Some(cb) = clear_hide.borrow().as_ref() {
+                    cb();
+                } else {
+                    ctrl_hide.clear();
+                }
+            });
+            let clear_close = Rc::clone(&clear_try_cell);
+            let ctrl_close = Arc::clone(&try_dictate_ctrl);
+            window.connect_close_request(move |_| {
+                if let Some(cb) = clear_close.borrow().as_ref() {
+                    cb();
+                } else {
+                    ctrl_close.clear();
+                }
+                gtk4::glib::Propagation::Proceed
+            });
+        }
+        let refresh_learning_cell: Rc<RefCell<Option<ConfigRefresh>>> = Rc::new(RefCell::new(None));
         let switch_page: Rc<dyn Fn(&str)> = {
             let stack = stack.clone();
             let nav_buttons = Rc::clone(&nav_buttons);
+            let current_cfg = Rc::clone(&current_cfg);
+            let refresh_learning_cell = Rc::clone(&refresh_learning_cell);
+            let clear_sw = Rc::clone(&clear_try_cell);
+            let ctrl_sw = Arc::clone(&try_dictate_ctrl);
             Rc::new(move |page: &str| {
+                if page != "style" {
+                    if let Some(cb) = clear_sw.borrow().as_ref() {
+                        cb();
+                    } else {
+                        ctrl_sw.cancel_if_active();
+                    }
+                }
                 stack.set_visible_child_name(page);
                 for (name, btn) in nav_buttons.iter() {
                     if *name == page {
@@ -203,6 +250,11 @@ impl SettingsWindow {
                     } else {
                         btn.remove_css_class("miao-nav-active");
                     }
+                }
+                if page == "learning"
+                    && let Some(rf) = refresh_learning_cell.borrow().as_ref()
+                {
+                    rf(&current_cfg.borrow());
                 }
             })
         };
@@ -275,11 +327,13 @@ impl SettingsWindow {
         stack.add_named(&wrap_page_scroll(&overview_page), Some("overview"));
 
         // --- Page 2: 表达风格 ---
-        let (style_page, refresh_style) = build_style_page(
+        let (style_page, refresh_style, clear_style_try) = build_style_page_with_try_dictate(
             Rc::clone(&current_cfg),
             Rc::clone(&syncing),
             Rc::clone(&commit_config),
+            Arc::clone(&try_dictate_ctrl),
         );
+        *clear_try_cell.borrow_mut() = Some(clear_style_try);
         stack.add_named(&wrap_page_scroll(&style_page), Some("style"));
 
         // --- Page 3: 快捷键与指令 ---
@@ -298,6 +352,15 @@ impl SettingsWindow {
             glossary_error_label,
         );
         stack.add_named(&glossary_page, Some("glossary"));
+
+        // --- Page 4.5: 学习中心 ---
+        let (learning_page, refresh_learning) = build_learning_page(
+            Rc::clone(&current_cfg),
+            Rc::clone(&commit_config),
+            backend.learning,
+        );
+        *refresh_learning_cell.borrow_mut() = Some(Rc::clone(&refresh_learning));
+        stack.add_named(&wrap_page_scroll(&learning_page), Some("learning"));
 
         // --- Page 5: 本地模型 ---
         let (models_page, refresh_models) = build_models_page(
@@ -358,6 +421,7 @@ impl SettingsWindow {
                 refresh_style(&cfg);
                 refresh_shortcuts(&cfg);
                 refresh_glossary(&cfg);
+                refresh_learning(&cfg);
                 refresh_models(&cfg);
                 refresh_general(&cfg);
                 syncing.set(false);
@@ -399,13 +463,17 @@ mod tests {
         for c in [
             Conciseness::Verbatim,
             Conciseness::Light,
+            Conciseness::Natural,
             Conciseness::Concise,
+            Conciseness::Structured,
         ] {
             assert_eq!(scale_to_conciseness(conciseness_to_scale(c)), c);
         }
         assert_eq!(scale_to_conciseness(-1.0), Conciseness::Verbatim);
         assert_eq!(scale_to_conciseness(1.4), Conciseness::Light);
-        assert_eq!(scale_to_conciseness(9.0), Conciseness::Concise);
+        assert_eq!(scale_to_conciseness(2.2), Conciseness::Natural);
+        assert_eq!(scale_to_conciseness(3.1), Conciseness::Concise);
+        assert_eq!(scale_to_conciseness(9.0), Conciseness::Structured);
 
         for t in [Tone::Casual, Tone::Balanced, Tone::Formal] {
             assert_eq!(scale_to_tone(tone_to_scale(t)), t);
@@ -577,5 +645,92 @@ mod tests {
         );
         assert!(!portal_err.shortcut_ok);
         assert!(portal_err.shortcut_detail.contains("denied"));
+    }
+
+    fn widget_contains_label(root: &gtk4::Widget, needle: &str) -> bool {
+        if let Ok(lbl) = root.clone().downcast::<Label>()
+            && lbl.text().as_str().contains(needle)
+        {
+            return true;
+        }
+        let mut child = root.first_child();
+        while let Some(c) = child {
+            if widget_contains_label(&c, needle) {
+                return true;
+            }
+            child = c.next_sibling();
+        }
+        false
+    }
+
+    #[test]
+    #[ignore = "requires GTK display (e.g. isolated gtk4-broadwayd)"]
+    fn learning_center_refreshes_on_switch_page_back_to_learning() {
+        use miaotype_core::{LearningSource, LearningStore};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "miaotype-gtk-switch-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let learn_path = dir.join("learning.json");
+        let cfg_path = dir.join("config.toml");
+
+        let cfg = Config::default();
+        miaotype_core::save_config_to_toml_file(&cfg_path, &cfg).unwrap();
+        LearningStore::default().save_atomic(&learn_path).unwrap();
+
+        let app = Application::builder()
+            .application_id("dev.miaotype.test.switch")
+            .build();
+        app.register(None::<&gtk4::gio::Cancellable>).unwrap();
+        let backend = SettingsBackend {
+            load_config: Rc::new(move || cfg.clone()),
+            save_config: Rc::new(|_| Ok(())),
+            load_stats: Rc::new(UsageStats::default),
+            asr_status: Rc::new(|| AsrEngineStatus::Unconfigured),
+            portal_status: Rc::new(|| PortalShortcutsStatus::Disabled),
+            learning: LearningBackend {
+                learning_path: Some(learn_path.clone()),
+                config_path: Some(cfg_path),
+                reload_learning: Rc::new(|| Ok(())),
+                reload_config: Rc::new(|| Ok(())),
+                is_demo: false,
+            },
+            lock_check: None,
+            is_demo: true,
+        };
+        let win = SettingsWindow::build(&app, backend);
+        let root: gtk4::Widget = win.window.clone().upcast();
+
+        // Write a new rule externally on disk while user is on overview.
+        let mut updated = LearningStore::default();
+        updated.record_auto_correction_with_meta(
+            &Config::default().glossary,
+            "海普兰",
+            "Hyprland",
+            LearningSource::DraftEdit,
+            1,
+            1_700_000_000_001,
+            2,
+        );
+        updated.save_atomic(&learn_path).unwrap();
+
+        (win.switch_page)("learning");
+        assert!(widget_contains_label(&root, "海普兰 → Hyprland"));
+
+        // Switch away, update disk again, switch back -> must reflect new disk state!
+        (win.switch_page)("overview");
+        updated.paused = true;
+        updated.save_atomic(&learn_path).unwrap();
+        (win.switch_page)("learning");
+        assert!(widget_contains_label(&root, "自动学习已暂停"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

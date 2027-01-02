@@ -9,7 +9,8 @@ use crate::platform::PausedPlayer;
 use miaotype_asr::AsrEngine;
 use miaotype_audio::{AudioCapture, CaptureHandle};
 use miaotype_core::{
-    Config, Draft, LearningStore, PolishProvider, SessionId, SessionStateMachine, UsageStats,
+    Config, Draft, LearningStore, PolishProvider, PolishStatus, SessionId, SessionStateMachine,
+    UsageStats,
 };
 use miaotype_delivery::{DeliveryBackend, WindowRef};
 
@@ -72,12 +73,24 @@ pub enum UiSnapshot {
         risk_flagged: bool,
     },
     ExpandedDraftBar {
+        #[serde(default)]
+        draft_revision: u64,
         text: String,
         original_text: String,
         showing_original: bool,
         risk_summaries: Vec<String>,
         pending_hint: Option<String>,
+        #[serde(default)]
+        polish_status: Option<PolishStatus>,
         suggested_alias: Option<(String, String)>,
+        #[serde(default)]
+        disambiguations: Vec<miaotype_core::DisambiguationOption>,
+        #[serde(default)]
+        repolish_busy: bool,
+        #[serde(default)]
+        can_undo_repolish: bool,
+        #[serde(default)]
+        repolish_remote_warning: bool,
         remaining_ttl_secs: u64,
         editing: bool,
         delivery_attempts: u8,
@@ -121,24 +134,36 @@ impl fmt::Debug for UiSnapshot {
                 .field("risk_flagged", risk_flagged)
                 .finish(),
             Self::ExpandedDraftBar {
+                draft_revision,
                 text,
                 original_text,
                 showing_original,
                 risk_summaries,
                 pending_hint,
+                polish_status,
                 suggested_alias,
+                disambiguations,
+                repolish_busy,
+                can_undo_repolish,
+                repolish_remote_warning,
                 remaining_ttl_secs,
                 editing,
                 delivery_attempts,
                 capabilities,
             } => f
                 .debug_struct("ExpandedDraftBar")
+                .field("draft_revision", draft_revision)
                 .field("text_chars", &text.chars().count())
                 .field("original_chars", &original_text.chars().count())
                 .field("showing_original", showing_original)
                 .field("risk_count", &risk_summaries.len())
                 .field("has_pending_hint", &pending_hint.is_some())
+                .field("polish_status", polish_status)
                 .field("has_suggested_alias", &suggested_alias.is_some())
+                .field("disambiguations_count", &disambiguations.len())
+                .field("repolish_busy", repolish_busy)
+                .field("can_undo_repolish", can_undo_repolish)
+                .field("repolish_remote_warning", repolish_remote_warning)
                 .field("remaining_ttl_secs", remaining_ttl_secs)
                 .field("editing", editing)
                 .field("delivery_attempts", delivery_attempts)
@@ -198,6 +223,30 @@ pub enum UiCommand {
         from: String,
         to: String,
     },
+    /// Apply a single-occurrence contextual disambiguation option (never creates a global alias).
+    /// Carries the exact draft revision and byte span so edits, draft switches, or double-clicks
+    /// can never apply to the wrong occurrence.
+    ApplyDisambiguation {
+        draft_revision: u64,
+        byte_start: usize,
+        byte_end: usize,
+        original: String,
+        replacement: String,
+    },
+    /// Re-polish the current draft text using `mode` without modifying `original_text`,
+    /// writing learning records, or re-attempting automatic paste.
+    RepolishDraft {
+        draft_revision: u64,
+        mode: miaotype_core::DraftRepolishMode,
+    },
+    /// Cancel an active draft repolish request and keep the current draft unchanged.
+    CancelRepolish {
+        draft_revision: u64,
+    },
+    /// Undo the most recent draft repolish or restore-original action.
+    UndoRepolish {
+        draft_revision: u64,
+    },
     DismissLearnSuggestion,
     ToggleDraftVoiceEdit,
     UndoDraftVoiceEdit,
@@ -214,6 +263,7 @@ pub(crate) struct SavedBaseDraft {
 }
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum CommandContext {
     Selection { selected_text: String },
     QuickAsk,
@@ -270,7 +320,8 @@ impl AsrEngineStatus {
 }
 
 /// Factory function invoked when ASR-related config changes (e.g. after first model download).
-pub type AsrLoaderFn = Arc<dyn Fn(&Config) -> (Arc<dyn AsrEngine>, AsrEngineStatus) + Send + Sync>;
+pub type AsrLoaderFn =
+    Arc<dyn Fn(&Config, &[String]) -> (Arc<dyn AsrEngine>, AsrEngineStatus) + Send + Sync>;
 
 pub(crate) struct PostPasteWatch {
     pub(crate) watch_id: u64,
@@ -305,6 +356,18 @@ pub struct RuntimeDeps {
     pub clock: ClockFn,
 }
 
+#[derive(Clone)]
+pub(crate) struct PendingDisambigClick {
+    pub(crate) session_id: SessionId,
+    pub(crate) from: String,
+    pub(crate) chosen_to: String,
+    pub(crate) all_candidates: Vec<String>,
+    pub(crate) scene: miaotype_core::DictationScene,
+    pub(crate) byte_start: usize,
+    pub(crate) byte_end: usize,
+    pub(crate) pre_click_text: String,
+}
+
 pub(crate) struct RuntimeInner {
     pub(crate) config: Config,
     pub(crate) config_path: Option<PathBuf>,
@@ -312,6 +375,20 @@ pub(crate) struct RuntimeInner {
     pub(crate) stats: UsageStats,
     pub(crate) learning_path: Option<PathBuf>,
     pub(crate) learning: LearningStore,
+    /// Ephemeral process-local salted-hash contextual clues for multi-target personal
+    /// disambiguation ranking (NEVER persisted, NEVER sent to remote endpoints).
+    pub(crate) context_prefs: miaotype_core::ContextPreferenceCache,
+    pub(crate) learning_gen: u64,
+    /// Raw bytes of `learning.json` from the last load or save by this daemon
+    /// (`None` if the file did not exist). Used under the cross-process lock to
+    /// detect external updates and avoid overwriting them with a stale snapshot.
+    pub(crate) learning_disk_raw: Option<Vec<u8>>,
+    /// When `learning.json` failed to parse on startup, keep automatic observation
+    /// paused and refuse all writes to `learning.json` until reloaded after repair.
+    pub(crate) learning_load_failed: bool,
+    /// Last hotword list passed to (or initialized for) the ASR engine, used to
+    /// skip redundant ASR reloads when unrelated config fields change or per utterance.
+    pub(crate) last_asr_hotwords: Vec<String>,
     pub(crate) polish: Option<Arc<dyn PolishProvider>>,
     pub(crate) state_machine: SessionStateMachine,
     pub(crate) active_capture: Option<(SessionId, CaptureHandle)>,
@@ -327,10 +404,24 @@ pub(crate) struct RuntimeInner {
     pub(crate) draft_initial_candidate: Option<String>,
     pub(crate) draft_custom_hint: Option<String>,
     pub(crate) draft_is_quick_ask: bool,
+    /// Pairs explicitly clicked via `ApplyDisambiguation` in the active draft so a
+    /// subsequent `CopyFull` does not double-count them in `context_prefs`.
+    pub(crate) clicked_disambig_pairs: std::collections::BTreeSet<(String, String)>,
+    /// Deferred click feedback evaluated ONLY on final draft confirmation (`CopyFull` /
+    /// paste) so explicit user overrides (reverting A -> orig or editing A -> B) weaken
+    /// the overridden scene preference and count only the final choice.
+    pub(crate) pending_disambig_clicks: Vec<PendingDisambigClick>,
     /// Most recent pre-edit draft snapshot allowing one-click undo of a follow-up voice edit.
     pub(crate) last_draft_edit_undo: Option<SavedBaseDraft>,
+    /// Active background draft repolish: `(session_id, request_gen, target_draft_revision, cancel_flag)`.
+    pub(crate) active_repolish: Option<(SessionId, u64, u64, Arc<std::sync::atomic::AtomicBool>)>,
+    pub(crate) next_repolish_gen: u64,
     pub(crate) next_snapshot_seq: u64,
     pub(crate) next_watch_id: u64,
+    /// In-memory-only bounded dedup ring for learning observation IDs within this
+    /// runtime instance (never persisted to `learning.json`, so restarts resetting
+    /// `session_id` / `watch_id` never swallow new edits).
+    pub(crate) seen_learning_events: Vec<String>,
     pub(crate) post_paste_watch: Option<PostPasteWatch>,
     pub(crate) learn_suggestion: Option<(String, String, u64)>,
     pub(crate) transient_notice: Option<(String, u64)>,
@@ -339,6 +430,20 @@ pub(crate) struct RuntimeInner {
 }
 
 impl RuntimeInner {
+    pub(crate) fn mark_learning_event_seen(&mut self, key: &str) -> bool {
+        if key.is_empty() {
+            return true;
+        }
+        if self.seen_learning_events.iter().any(|k| k == key) {
+            return false;
+        }
+        if self.seen_learning_events.len() >= 256 {
+            self.seen_learning_events.remove(0);
+        }
+        self.seen_learning_events.push(key.to_owned());
+        true
+    }
+
     /// Centralized reset of active session capture/command/window metadata.
     pub(crate) fn clear_session_context(&mut self) -> Option<CaptureHandle> {
         let handle = self.active_capture.take().map(|(_, h)| h);
@@ -355,8 +460,13 @@ impl RuntimeInner {
         self.draft_initial_candidate = None;
         self.draft_custom_hint = None;
         self.draft_is_quick_ask = false;
+        self.clicked_disambig_pairs.clear();
+        self.pending_disambig_clicks.clear();
         self.last_draft_edit_undo = None;
         self.dispatched_capsule_until_ms = None;
+        if let Some((_, _, _, flag)) = self.active_repolish.take() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// Centralized reset invoked on lock-screen / shutdown / hard memory clear.

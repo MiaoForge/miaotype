@@ -56,6 +56,14 @@ pub struct CaseOutcome {
     pub expect_risk_flagged: Option<bool>,
     pub risk_findings_count: usize,
     pub degraded: bool,
+    #[serde(default)]
+    pub expected_term_hits: usize,
+    #[serde(default)]
+    pub expected_term_total: usize,
+    #[serde(default)]
+    pub forbidden_term_hits: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_stage: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asr_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -81,6 +89,13 @@ pub struct EvalSummary {
     pub risk_fp: usize,
     pub risk_fn: usize,
     pub degraded_count: usize,
+    pub expected_term_hits: usize,
+    pub expected_term_total: usize,
+    /// `None` when denominator is zero ("无样本").
+    pub term_accuracy: Option<f64>,
+    pub forbidden_term_hits: usize,
+    pub layer1_error_count: usize,
+    pub layer2_error_count: usize,
     pub avg_asr_ms: Option<f64>,
     pub avg_polish_ms: Option<f64>,
     pub p50_total_ms: Option<u64>,
@@ -96,6 +111,22 @@ impl EvalSummary {
         let output_sum: usize = cases.iter().map(|c| c.output_edit_distance).sum();
         let risk_flagged_count = cases.iter().filter(|c| c.risk_flagged).count();
         let degraded_count = cases.iter().filter(|c| c.degraded).count();
+        let expected_term_hits: usize = cases.iter().map(|c| c.expected_term_hits).sum();
+        let expected_term_total: usize = cases.iter().map(|c| c.expected_term_total).sum();
+        let term_accuracy = if expected_term_total == 0 {
+            None
+        } else {
+            Some(expected_term_hits as f64 / expected_term_total as f64)
+        };
+        let forbidden_term_hits: usize = cases.iter().map(|c| c.forbidden_term_hits).sum();
+        let layer1_error_count = cases
+            .iter()
+            .filter(|c| c.error_stage.as_deref() == Some("layer1"))
+            .count();
+        let layer2_error_count = cases
+            .iter()
+            .filter(|c| c.error_stage.as_deref() == Some("layer2"))
+            .count();
 
         let (mut labeled, mut tp, mut tn, mut fp, mut fn_cnt) = (0usize, 0, 0, 0, 0);
         for c in &cases {
@@ -143,6 +174,12 @@ impl EvalSummary {
             risk_fp: fp,
             risk_fn: fn_cnt,
             degraded_count,
+            expected_term_hits,
+            expected_term_total,
+            term_accuracy,
+            forbidden_term_hits,
+            layer1_error_count,
+            layer2_error_count,
             avg_asr_ms,
             avg_polish_ms,
             p50_total_ms,
@@ -192,6 +229,10 @@ mod tests {
                 expect_risk_flagged: Some(false),
                 risk_findings_count: 0,
                 degraded: false,
+                expected_term_hits: 2,
+                expected_term_total: 2,
+                forbidden_term_hits: 0,
+                error_stage: None,
                 asr_ms: Some(400),
                 polish_ms: Some(100),
                 total_ms: Some(500),
@@ -206,6 +247,10 @@ mod tests {
                 expect_risk_flagged: Some(true),
                 risk_findings_count: 1,
                 degraded: false,
+                expected_term_hits: 0,
+                expected_term_total: 1,
+                forbidden_term_hits: 0,
+                error_stage: Some("layer2".to_owned()),
                 asr_ms: Some(600),
                 polish_ms: Some(200),
                 total_ms: Some(800),
@@ -224,5 +269,9 @@ mod tests {
         assert!((s.avg_polish_ms.unwrap() - 150.0).abs() < 1e-9);
         assert_eq!(s.p50_total_ms, Some(500));
         assert_eq!(s.p95_total_ms, Some(800));
+        assert_eq!(s.expected_term_hits, 2);
+        assert_eq!(s.expected_term_total, 3);
+        assert_eq!(s.layer2_error_count, 1);
+        assert_eq!(s.layer1_error_count, 0);
     }
 }

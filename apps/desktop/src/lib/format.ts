@@ -9,11 +9,15 @@ import type {
 export function concisenessLabel(c: Conciseness): string {
   switch (c) {
     case "verbatim":
-      return "原汁原味";
+      return "原声保留";
     case "light":
-      return "轻度顺句";
+      return "轻度清理";
+    case "natural":
+      return "自然顺句";
     case "concise":
-      return "干练精简";
+      return "精简表达";
+    case "structured":
+      return "深度整理";
   }
 }
 

@@ -18,6 +18,7 @@ const NAV_ITEMS: { id: SettingsPageId; label: string }[] = [
   { id: "style", label: "表达风格" },
   { id: "shortcuts", label: "快捷键与指令" },
   { id: "glossary", label: "个人词表" },
+  { id: "learning", label: "学习中心" },
   { id: "models", label: "本地模型" },
   { id: "general", label: "通用" },
 ];

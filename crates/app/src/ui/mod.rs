@@ -96,6 +96,7 @@ pub fn demo_snapshot(mode: &str) -> Option<UiSnapshot> {
             risk_flagged: false,
         }),
         "draft-normal" => Some(UiSnapshot::ExpandedDraftBar {
+            draft_revision: 1,
             text: "检查 Vivado 的 timing report。"
                 .to_owned(),
             original_text:
@@ -104,37 +105,55 @@ pub fn demo_snapshot(mode: &str) -> Option<UiSnapshot> {
             showing_original: false,
             risk_summaries: Vec::new(),
             pending_hint: None,
+            polish_status: Some(miaotype_core::PolishStatus::Polished),
             suggested_alias: None,
+            disambiguations: Vec::new(),
+            repolish_busy: false,
+            can_undo_repolish: false,
+            repolish_remote_warning: false,
             remaining_ttl_secs: 54,
             editing: false,
             delivery_attempts: 0,
             capabilities: DraftCapabilities::default(),
         }),
         "draft-multiline" => Some(UiSnapshot::ExpandedDraftBar {
+            draft_revision: 1,
             text: "请帮我重构 crates/core/src/risk.rs 中的小数与单位识别逻辑：\n1. 对无 v 前缀的单小数点数字优先检查单位绑定（如 3.5 秒 / 3.5ms）；\n2. 保持 v2.5.0 等多段版本号为 Version 类型；\n3. 补充对应的千倍单位错改回归测试并确保 clippy 零警告；\n4. 暂不修改公共 Config 结构。\n5. 完成后不要自行 commit。".to_owned(),
             original_text: "原始长文口述示例".to_owned(),
             showing_original: false,
             risk_summaries: Vec::new(),
             pending_hint: None,
+            polish_status: Some(miaotype_core::PolishStatus::Polished),
             suggested_alias: None,
+            disambiguations: Vec::new(),
+            repolish_busy: false,
+            can_undo_repolish: false,
+            repolish_remote_warning: false,
             remaining_ttl_secs: 52,
             editing: false,
             delivery_attempts: 0,
             capabilities: DraftCapabilities::default(),
         }),
         "draft-risk" => Some(UiSnapshot::ExpandedDraftBar {
+            draft_revision: 1,
             text: "仅将 staging 的超时改为 50 秒，不要修改 prod。".to_owned(),
             original_text: "先把超时改成十五秒，呃不，五十秒，只改 staging，别碰 prod".to_owned(),
             showing_original: false,
             risk_summaries: vec!["疑似删除数值与单位：「十五秒」".to_owned()],
             pending_hint: None,
+            polish_status: Some(miaotype_core::PolishStatus::Polished),
             suggested_alias: None,
+            disambiguations: Vec::new(),
+            repolish_busy: false,
+            can_undo_repolish: false,
+            repolish_remote_warning: false,
             remaining_ttl_secs: 58,
             editing: false,
             delivery_attempts: 0,
             capabilities: DraftCapabilities::default(),
         }),
         "draft-risk-long" => Some(UiSnapshot::ExpandedDraftBar {
+            draft_revision: 1,
             text: "这次发布前先确认三个地方：\n1. 把 staging 环境的 API 超时调到 50 秒，不要改 prod 的 15 秒配置；\n2. 在 crates/core/src/risk.rs 里保留小数单位检查，例如 3.5 秒 和 3.5 毫秒 必须分开识别，版本号 v2.5.0 继续按 Version 处理；\n3. 更新 README.md 和 docs/configuration.md 里的 Hyprland 0.57 Lua 示例，确保没有遗留旧路径。\n\n另外，明天灰度窗口到底是 15 分钟还是 50 分钟，先不定，等和后端对齐后再决定。".to_owned(),
             original_text: "呃这次发布前先确认三个地方：\n第一，把 staging 环境的 API 超时调到五十秒，别改 prod 的十五秒配置；\n第二，在 crates/core/src/risk.rs 里保留小数单位检查，比如三点五秒和三点五毫秒必须分开识别，版本号 v2.5.0 继续按 Version 处理；\n第三，更新 README.md 和 docs/configuration.md 里的 Hyprland 0.57 Lua 示例，确保没有遗留旧路径。\n另外，明天灰度窗口到底是十五分钟还是五十分钟，先不定，等和后端对齐后再决定。".to_owned(),
             showing_original: false,
@@ -144,7 +163,12 @@ pub fn demo_snapshot(mode: &str) -> Option<UiSnapshot> {
                 "检测到实体与数值配对需复核：「staging / prod」".to_owned(),
             ],
             pending_hint: None,
+            polish_status: Some(miaotype_core::PolishStatus::Polished),
             suggested_alias: None,
+            disambiguations: Vec::new(),
+            repolish_busy: false,
+            can_undo_repolish: false,
+            repolish_remote_warning: false,
             remaining_ttl_secs: 56,
             editing: false,
             delivery_attempts: 0,
@@ -156,12 +180,18 @@ pub fn demo_snapshot(mode: &str) -> Option<UiSnapshot> {
             mode_label: Some("追说修改".to_owned()),
         }),
         "draft-pending-hint" => Some(UiSnapshot::ExpandedDraftBar {
+            draft_revision: 1,
             text: "好的，明天下午三点同步。".to_owned(),
             original_text: "嗯好的明天下午三点同步".to_owned(),
             showing_original: false,
             risk_summaries: Vec::new(),
             pending_hint: Some("锁屏监听不可用 · 请手动复制".to_owned()),
+            polish_status: Some(miaotype_core::PolishStatus::Disabled),
             suggested_alias: None,
+            disambiguations: Vec::new(),
+            repolish_busy: false,
+            can_undo_repolish: false,
+            repolish_remote_warning: false,
             remaining_ttl_secs: 55,
             editing: false,
             delivery_attempts: 0,
@@ -290,6 +320,7 @@ pub fn run_gtk_loop<F, T>(
         let active_can_paste = Rc::new(Cell::new(false));
         let active_suggested_alias: Rc<RefCell<Option<(String, String)>>> =
             Rc::new(RefCell::new(None));
+        let active_draft_revision = Rc::new(Cell::new(0u64));
 
         // Window-level Capture key controller so shortcuts work whether focus is in the
         // TextView or on any button inside `MiaoType Draft`.
@@ -372,6 +403,7 @@ pub fn run_gtk_loop<F, T>(
             let active_buffer = Rc::clone(&active_buffer);
             let active_can_paste = Rc::clone(&active_can_paste);
             let active_suggested_alias = Rc::clone(&active_suggested_alias);
+            let active_draft_revision = Rc::clone(&active_draft_revision);
             let on_cmd = Rc::clone(&on_cmd);
             let updating_buffer = Rc::clone(&updating_buffer);
             let last_kind = Rc::clone(&last_kind);
@@ -392,6 +424,7 @@ pub fn run_gtk_loop<F, T>(
                     &active_buffer,
                     &active_can_paste,
                     &active_suggested_alias,
+                    &active_draft_revision,
                     &rec_widgets,
                     &wave_state,
                     &composing,
@@ -526,7 +559,18 @@ fn clear_box(container: &GtkBox) {
     }
 }
 
-type DraftLayoutMeta = Rc<RefCell<Option<(bool, Vec<String>)>>>;
+type DraftLayoutMeta = Rc<
+    RefCell<
+        Option<(
+            bool,
+            Vec<String>,
+            Vec<miaotype_core::DisambiguationOption>,
+            bool,
+            bool,
+            bool,
+        )>,
+    >,
+>;
 
 #[allow(clippy::too_many_arguments)]
 fn render_snapshot(
@@ -542,6 +586,7 @@ fn render_snapshot(
     active_buffer: &Rc<RefCell<Option<TextBuffer>>>,
     active_can_paste: &Rc<Cell<bool>>,
     active_suggested_alias: &Rc<RefCell<Option<(String, String)>>>,
+    active_draft_revision: &Rc<Cell<u64>>,
     rec_widgets: &Rc<RefCell<Option<RecordingWidgets>>>,
     wave_state: &Rc<RefCell<WaveAnimState>>,
     composing: &Rc<Cell<bool>>,
@@ -676,12 +721,18 @@ fn render_snapshot(
             capsule_window.present();
         }
         UiSnapshot::ExpandedDraftBar {
+            draft_revision,
             text,
             original_text: _,
             showing_original,
             risk_summaries,
             pending_hint,
+            polish_status,
             suggested_alias,
+            disambiguations,
+            repolish_busy,
+            can_undo_repolish,
+            repolish_remote_warning,
             remaining_ttl_secs,
             editing: _,
             delivery_attempts: _,
@@ -690,8 +741,10 @@ fn render_snapshot(
             *rec_widgets.borrow_mut() = None;
             active_can_paste.set(capabilities.can_paste);
             *active_suggested_alias.borrow_mut() = suggested_alias.clone();
-            let next_stacked =
-                pending_hint.is_some() || is_stacked_draft_layout(&text, &risk_summaries);
+            active_draft_revision.set(draft_revision);
+            let next_stacked = pending_hint.is_some()
+                || !disambiguations.is_empty()
+                || is_stacked_draft_layout(&text, &risk_summaries);
             let already_expanded = last_kind.borrow().as_str() == "expanded";
             // A refresh during preedit would detach the IM context from its TextView.
             // Hidden and other non-editor states always bypass this guard.
@@ -699,12 +752,16 @@ fn render_snapshot(
                 return;
             }
             let needs_structural_rebuild = !already_expanded
-                || draft_layout_meta
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|(prev_stacked, prev_risks)| {
-                        *prev_stacked != next_stacked || *prev_risks != risk_summaries
-                    });
+                || draft_layout_meta.borrow().as_ref().is_none_or(
+                    |(prev_stacked, prev_risks, prev_disambig, prev_busy, prev_undo, prev_rem)| {
+                        *prev_stacked != next_stacked
+                            || *prev_risks != risk_summaries
+                            || *prev_disambig != disambiguations
+                            || *prev_busy != repolish_busy
+                            || *prev_undo != can_undo_repolish
+                            || *prev_rem != repolish_remote_warning
+                    },
+                );
             if needs_structural_rebuild {
                 // Preserve exact cursor & selection offsets across layout/risk rebuilds!
                 let saved_cursor = if already_expanded {
@@ -717,7 +774,14 @@ fn render_snapshot(
                     None
                 };
                 *last_kind.borrow_mut() = "expanded".to_owned();
-                *draft_layout_meta.borrow_mut() = Some((next_stacked, risk_summaries.clone()));
+                *draft_layout_meta.borrow_mut() = Some((
+                    next_stacked,
+                    risk_summaries.clone(),
+                    disambiguations.clone(),
+                    repolish_busy,
+                    can_undo_repolish,
+                    repolish_remote_warning,
+                ));
                 capsule_window.set_visible(false);
                 clear_box(capsule_root);
                 clear_box(draft_root);
@@ -726,12 +790,18 @@ fn render_snapshot(
                     showing_original,
                     &risk_summaries,
                     pending_hint.as_deref(),
+                    polish_status,
                     suggested_alias.as_ref(),
+                    &disambiguations,
+                    repolish_busy,
+                    can_undo_repolish,
+                    repolish_remote_warning,
                     remaining_ttl_secs,
                     &capabilities,
                     on_cmd,
                     updating_buffer,
                     active_suggested_alias,
+                    active_draft_revision,
                 );
                 let preedit = Rc::clone(composing);
                 text_view.connect_preedit_changed(move |_, text| preedit.set(!text.is_empty()));
@@ -764,6 +834,7 @@ fn render_snapshot(
                     &text,
                     showing_original,
                     pending_hint.as_deref(),
+                    polish_status,
                     suggested_alias.as_ref(),
                     remaining_ttl_secs,
                     &capabilities,
@@ -787,11 +858,14 @@ mod tests {
         let capsule_root = GtkBox::new(Orientation::Vertical, 0);
         let root = GtkBox::new(Orientation::Vertical, 0);
         draft.set_child(Some(&root));
-        let cmd: UiCommandHandler = Rc::new(|_| {});
+        let cmd_log: Rc<RefCell<Vec<UiCommand>>> = Rc::new(RefCell::new(Vec::new()));
+        let cmd_capture = Rc::clone(&cmd_log);
+        let cmd: UiCommandHandler = Rc::new(move |c| cmd_capture.borrow_mut().push(c));
         let guard = Rc::new(Cell::new(false));
         let kind = Rc::new(RefCell::new(String::new()));
         let layout = Rc::new(RefCell::new(None));
         let buffer = Rc::new(RefCell::new(None));
+        let active_rev = Rc::new(Cell::new(0u64));
         let composing = Rc::new(Cell::new(false));
         let render = |snapshot| {
             render_snapshot(
@@ -807,12 +881,64 @@ mod tests {
                 &buffer,
                 &Default::default(),
                 &Default::default(),
+                &active_rev,
                 &Default::default(),
                 &Default::default(),
                 &composing,
             )
         };
         render(demo_snapshot("draft-normal").unwrap());
+        // Short draft stays compact (not stacked) even with repolish menu available.
+        assert!(!layout.borrow().as_ref().unwrap().0);
+        // Simulate non-rebuilding manual edit advancing `draft_revision` from 1 -> 7.
+        let mut edited_snap = demo_snapshot("draft-normal").unwrap();
+        if let UiSnapshot::ExpandedDraftBar {
+            draft_revision,
+            text,
+            ..
+        } = &mut edited_snap
+        {
+            *draft_revision = 7;
+            *text = "检查 Vivado。".to_owned();
+        }
+        render(edited_snap);
+        assert_eq!(active_rev.get(), 7);
+        assert!(!layout.borrow().as_ref().unwrap().0);
+        // Clicking a repolish button inside the popover MUST emit the live revision `7`, not stale `1`!
+        fn find_by_name(w: &gtk4::Widget, target: &str) -> Option<gtk4::Widget> {
+            if w.widget_name() == target {
+                return Some(w.clone());
+            }
+            let mut c = w.first_child();
+            while let Some(child) = c {
+                if let Some(found) = find_by_name(&child, target) {
+                    return Some(found);
+                }
+                c = child.next_sibling();
+            }
+            None
+        }
+        let menu_btn = find_by_name(root.upcast_ref(), "miao-repolish-menu-btn")
+            .unwrap()
+            .downcast::<gtk4::MenuButton>()
+            .unwrap();
+        let pop = menu_btn.popover().unwrap();
+        let tighter_btn = find_by_name(
+            pop.child().unwrap().upcast_ref(),
+            "miao-repolish-btn-tighter",
+        )
+        .unwrap()
+        .downcast::<gtk4::Button>()
+        .unwrap();
+        tighter_btn.emit_clicked();
+        assert!(matches!(
+            cmd_log.borrow().last(),
+            Some(UiCommand::RepolishDraft {
+                draft_revision: 7,
+                mode: miaotype_core::DraftRepolishMode::Tighter
+            })
+        ));
+
         let first = buffer.borrow().clone().unwrap();
         first.insert_at_cursor("0123456789012345678901234567890123456789");
         let mut next = demo_snapshot("draft-normal").unwrap();

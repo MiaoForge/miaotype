@@ -10,8 +10,10 @@ use std::process::ExitCode;
 use miaotype_asr::{inspect_qwen3_asr_model_dir, probe_sherpa_runtime};
 use miaotype_audio::{AudioProbeStatus, probe_audio_capability};
 use miaotype_core::{
-    Config, builtin_model_catalog, default_models_dir, download_model, find_model_spec,
-    format_bytes_human, is_model_installed, upsert_glossary_in_toml_file,
+    Config, DictationScene, LearningRuleState, LearningSource, LearningStore,
+    builtin_model_catalog, default_learning_path, default_models_dir, download_model,
+    find_model_spec, format_bytes_human, format_unix_ms_utc, is_model_installed, unix_now_ms,
+    upsert_glossary_in_toml_file, upsert_glossary_scene_in_toml_file,
 };
 use miaotype_delivery::{DeliveryBackend, WaylandDeliveryBackend};
 use miaotype_ipc::{
@@ -517,7 +519,7 @@ fn exit_code_from_i32(code: i32) -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: miaotype <start|stop|toggle|command [--socket <path>]|cancel|status [--json|--waybar] [--watch] [--socket <path>]|show|paste|discard|settings [--socket <path>]|doctor [--config <path>] [--json]|capabilities [--config <path>] [--json]|glossary <add <term>|alias <from> <to>|list> [--config <path>] [--socket <path>]|models <list|download <id> [--mirror]> [--models-dir <dir>]>"
+        "usage: miaotype <start|stop|toggle|command [--socket <path>]|cancel|status [--json|--waybar] [--watch] [--socket <path>]|show|paste|discard|settings [--socket <path>]|doctor [--config <path>] [--json]|capabilities [--config <path>] [--json]|glossary <add <term>|alias <from> <to>|scene <general|ai_coding|linux|hardware>|list> [--config <path>] [--socket <path>]|learning <list [--json]|pause|resume|revoke <from> [to]|ignore <from> <to>|clear> [--learning <path>] [--config <path>] [--socket <path>]|models <list|download <id> [--mirror]> [--models-dir <dir>]>"
     );
 }
 
@@ -867,6 +869,11 @@ enum GlossarySubcmd {
         config: Option<PathBuf>,
         socket: Option<PathBuf>,
     },
+    Scene {
+        scene: DictationScene,
+        config: Option<PathBuf>,
+        socket: Option<PathBuf>,
+    },
     List {
         config: Option<PathBuf>,
     },
@@ -874,7 +881,7 @@ enum GlossarySubcmd {
 
 fn parse_glossary_args(args: &[String]) -> Result<GlossarySubcmd, String> {
     let Some(sub) = args.first().map(String::as_str) else {
-        return Err("glossary requires a subcommand: add | alias | list".to_owned());
+        return Err("glossary requires a subcommand: add | alias | scene | list".to_owned());
     };
     let rest = &args[1..];
     let mut positionals: Vec<String> = Vec::new();
@@ -942,6 +949,25 @@ fn parse_glossary_args(args: &[String]) -> Result<GlossarySubcmd, String> {
                 socket,
             })
         }
+        "scene" => {
+            if positionals.len() != 1 {
+                return Err(
+                    "usage: miaotype glossary scene <general|ai_coding|linux|hardware> [--config <path>] [--socket <path>]"
+                        .to_owned(),
+                );
+            }
+            let Some(scene) = DictationScene::parse(&positionals[0]) else {
+                return Err(format!(
+                    "unknown scene `{}`; expected general | ai_coding | linux | hardware",
+                    positionals[0]
+                ));
+            };
+            Ok(GlossarySubcmd::Scene {
+                scene,
+                config,
+                socket,
+            })
+        }
         "list" => {
             if !positionals.is_empty() || socket.is_some() {
                 return Err("usage: miaotype glossary list [--config <path>]".to_owned());
@@ -969,6 +995,408 @@ fn notify_daemon_reload_glossary(socket_override: Option<PathBuf>) {
             eprintln!("warning: config updated, but failed to reach daemon: {err}");
         }
     }
+}
+
+fn notify_daemon_reload_learning(socket_override: Option<PathBuf>) {
+    let sock = socket_override.unwrap_or_else(default_socket_path);
+    match send_request(&sock, IpcRequest::ReloadLearning) {
+        Ok(resp) if resp.ok => println!("daemon reloaded learning store"),
+        Ok(resp) => {
+            eprintln!(
+                "warning: learning store updated, but daemon reload failed: {}",
+                resp.message.unwrap_or_else(|| "unknown error".to_owned())
+            );
+        }
+        Err(IpcError::Offline) => {
+            println!("learning store updated (miaotyped offline; will load on next start)");
+        }
+        Err(err) => {
+            eprintln!("warning: learning store updated, but failed to reach daemon: {err}");
+        }
+    }
+}
+
+enum LearningSubcmd {
+    List {
+        learning: Option<PathBuf>,
+        config: Option<PathBuf>,
+        json: bool,
+    },
+    Pause {
+        learning: Option<PathBuf>,
+        socket: Option<PathBuf>,
+    },
+    Resume {
+        learning: Option<PathBuf>,
+        socket: Option<PathBuf>,
+    },
+    Revoke {
+        from: String,
+        to: Option<String>,
+        learning: Option<PathBuf>,
+        socket: Option<PathBuf>,
+    },
+    Ignore {
+        from: String,
+        to: String,
+        learning: Option<PathBuf>,
+        socket: Option<PathBuf>,
+    },
+    Clear {
+        learning: Option<PathBuf>,
+        socket: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct LearningRuleJson {
+    from: String,
+    to: String,
+    source: LearningSource,
+    state: LearningRuleState,
+    count: u32,
+    last_seen_unix_ms: Option<u64>,
+    last_seen: String,
+    reason: String,
+    scope: String,
+    auto_promotable: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct LearningListJson {
+    paused: bool,
+    rules: Vec<LearningRuleJson>,
+    filler_observations: std::collections::BTreeMap<String, u32>,
+    layout_preferences: std::collections::BTreeMap<String, u32>,
+    manual_terms_count: usize,
+    manual_aliases_count: usize,
+}
+
+fn parse_learning_args(args: &[String]) -> Result<LearningSubcmd, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(
+            "learning requires a subcommand: list | pause | resume | revoke | ignore | clear"
+                .to_owned(),
+        );
+    };
+    let rest = &args[1..];
+    let mut positionals: Vec<String> = Vec::new();
+    let mut learning: Option<PathBuf> = None;
+    let mut config: Option<PathBuf> = None;
+    let mut socket: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0usize;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--learning" => {
+                let next = rest.get(i + 1).ok_or("--learning requires a file path")?;
+                if next.trim().is_empty() {
+                    return Err("--learning requires a non-empty file path".to_owned());
+                }
+                learning = Some(PathBuf::from(next));
+                i += 2;
+            }
+            "--config" => {
+                let next = rest.get(i + 1).ok_or("--config requires a file path")?;
+                if next.trim().is_empty() {
+                    return Err("--config requires a non-empty file path".to_owned());
+                }
+                config = Some(PathBuf::from(next));
+                i += 2;
+            }
+            "--socket" => {
+                let next = rest.get(i + 1).ok_or("--socket requires a path")?;
+                if next.trim().is_empty() {
+                    return Err("--socket requires a non-empty path".to_owned());
+                }
+                socket = Some(PathBuf::from(next));
+                i += 2;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown learning flag: {other}"));
+            }
+            val => {
+                positionals.push(val.to_owned());
+                i += 1;
+            }
+        }
+    }
+
+    match sub {
+        "list" => {
+            if !positionals.is_empty() || socket.is_some() {
+                return Err(
+                    "usage: miaotype learning list [--learning <path>] [--config <path>] [--json]"
+                        .to_owned(),
+                );
+            }
+            Ok(LearningSubcmd::List {
+                learning,
+                config,
+                json,
+            })
+        }
+        "pause" => {
+            if !positionals.is_empty() || json || config.is_some() {
+                return Err(
+                    "usage: miaotype learning pause [--learning <path>] [--socket <path>]"
+                        .to_owned(),
+                );
+            }
+            Ok(LearningSubcmd::Pause { learning, socket })
+        }
+        "resume" => {
+            if !positionals.is_empty() || json || config.is_some() {
+                return Err(
+                    "usage: miaotype learning resume [--learning <path>] [--socket <path>]"
+                        .to_owned(),
+                );
+            }
+            Ok(LearningSubcmd::Resume { learning, socket })
+        }
+        "revoke" => {
+            if !(1..=2).contains(&positionals.len())
+                || positionals[0].trim().is_empty()
+                || json
+                || config.is_some()
+            {
+                return Err(
+                    "usage: miaotype learning revoke <from> [to] [--learning <path>] [--socket <path>]"
+                        .to_owned(),
+                );
+            }
+            let from = positionals.remove(0);
+            let to = positionals.pop().filter(|s| !s.trim().is_empty());
+            Ok(LearningSubcmd::Revoke {
+                from,
+                to,
+                learning,
+                socket,
+            })
+        }
+        "ignore" => {
+            if positionals.len() != 2
+                || positionals[0].trim().is_empty()
+                || positionals[1].trim().is_empty()
+                || json
+                || config.is_some()
+            {
+                return Err(
+                    "usage: miaotype learning ignore <from> <to> [--learning <path>] [--socket <path>]"
+                        .to_owned(),
+                );
+            }
+            let to = positionals.pop().unwrap();
+            let from = positionals.pop().unwrap();
+            Ok(LearningSubcmd::Ignore {
+                from,
+                to,
+                learning,
+                socket,
+            })
+        }
+        "clear" => {
+            if !positionals.is_empty() || json || config.is_some() {
+                return Err(
+                    "usage: miaotype learning clear [--learning <path>] [--socket <path>]"
+                        .to_owned(),
+                );
+            }
+            Ok(LearningSubcmd::Clear { learning, socket })
+        }
+        other => Err(format!("unknown learning subcommand: {other}")),
+    }
+}
+
+fn run_learning(subcmd: LearningSubcmd) -> ExitCode {
+    match subcmd {
+        LearningSubcmd::List {
+            learning,
+            config,
+            json,
+        } => {
+            let Some(learn_path) = learning.or_else(default_learning_path) else {
+                eprintln!("could not resolve learning store path; pass --learning <path>");
+                return exit_code_from_i32(EXIT_ERROR);
+            };
+            let mut store = match LearningStore::load_or_error(&learn_path) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("learning store error: {err}");
+                    return exit_code_from_i32(EXIT_ERROR);
+                }
+            };
+            let explicit_cfg = config.is_some();
+            let cfg_path = config.or_else(default_config_path);
+            let manual_cfg = match cfg_path.as_deref() {
+                Some(p) if p.is_file() => match Config::from_toml_file(p) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        eprintln!("config error: {err}");
+                        return exit_code_from_i32(EXIT_ERROR);
+                    }
+                },
+                Some(p) if explicit_cfg => {
+                    eprintln!("config file not found: {}", p.display());
+                    return exit_code_from_i32(EXIT_ERROR);
+                }
+                _ => Config::default(),
+            };
+            // Reconcile strictly in memory so `list` always reflects live manual-config precedence
+            // (conflicts shown as `conflict`, exact duplicates suppressed) without mutating disk.
+            let _ = store.reconcile_with_manual(&manual_cfg.glossary, None);
+            let rules: Vec<LearningRuleJson> = store
+                .rules
+                .values()
+                .map(|r| LearningRuleJson {
+                    from: r.from.clone(),
+                    to: r.to.clone(),
+                    source: r.source,
+                    state: r.state,
+                    count: r.count,
+                    last_seen_unix_ms: r.last_seen_unix_ms,
+                    last_seen: format_unix_ms_utc(r.last_seen_unix_ms),
+                    reason: r.effective_reason().to_owned(),
+                    scope: r.effective_scope().to_owned(),
+                    auto_promotable: r.auto_promotable,
+                })
+                .collect();
+            if json {
+                let payload = LearningListJson {
+                    paused: store.paused,
+                    rules,
+                    filler_observations: store.filler_removals,
+                    layout_preferences: store.layout_preferences,
+                    manual_terms_count: manual_cfg.glossary.terms.len(),
+                    manual_aliases_count: manual_cfg.glossary.aliases.len(),
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).expect("serialize learning report")
+                );
+            } else {
+                println!(
+                    "auto-learning: {} (file: {})",
+                    if store.paused { "paused" } else { "active" },
+                    learn_path.display()
+                );
+                println!(
+                    "manual config (protected, separate): {} terms, {} aliases",
+                    manual_cfg.glossary.terms.len(),
+                    manual_cfg.glossary.aliases.len()
+                );
+                println!("auto rules ({}):", rules.len());
+                for r in &rules {
+                    println!(
+                        "  - {} -> {} | state={} | source={} | count={} | last_seen={} | scope={} | reason={}",
+                        r.from,
+                        r.to,
+                        r.state.label(),
+                        r.source.label(),
+                        r.count,
+                        r.last_seen,
+                        r.scope,
+                        r.reason
+                    );
+                }
+                println!("filler observations ({}):", store.filler_removals.len());
+                for (word, count) in &store.filler_removals {
+                    println!("  - {word}: {count}");
+                }
+                println!("layout preferences ({}):", store.layout_preferences.len());
+                for (pref, count) in &store.layout_preferences {
+                    println!(
+                        "  - {} ({pref}): {count}",
+                        miaotype_core::layout_preference_label(pref)
+                    );
+                }
+            }
+            exit_code_from_i32(EXIT_OK)
+        }
+        LearningSubcmd::Pause { learning, socket } => {
+            update_learning_cli(learning, socket, "paused automatic learning", |s| {
+                s.paused = true;
+                true
+            })
+        }
+        LearningSubcmd::Resume { learning, socket } => {
+            update_learning_cli(learning, socket, "resumed automatic learning", |s| {
+                s.paused = false;
+                true
+            })
+        }
+        LearningSubcmd::Revoke {
+            from,
+            to,
+            learning,
+            socket,
+        } => {
+            let msg = format!("revoked automatic rule for `{}`", from.trim());
+            update_learning_cli(learning, socket, &msg, |s| {
+                s.revoke_rule(&from, to.as_deref())
+            })
+        }
+        LearningSubcmd::Ignore {
+            from,
+            to,
+            learning,
+            socket,
+        } => {
+            let msg = format!("ignored `{} -> {}`", from.trim(), to.trim());
+            update_learning_cli(learning, socket, &msg, |s| {
+                s.ignore_rule(&from, &to, Some(unix_now_ms()))
+            })
+        }
+        LearningSubcmd::Clear { learning, socket } => update_learning_cli(
+            learning,
+            socket,
+            "cleared automatic learning data (manual config preserved)",
+            |s| {
+                s.clear_auto_data();
+                true
+            },
+        ),
+    }
+}
+
+fn update_learning_cli<F>(
+    learning: Option<PathBuf>,
+    socket: Option<PathBuf>,
+    success_msg: &str,
+    mutate: F,
+) -> ExitCode
+where
+    F: FnOnce(&mut LearningStore) -> bool,
+{
+    let Some(path) = learning.or_else(default_learning_path) else {
+        eprintln!("could not resolve learning store path; pass --learning <path>");
+        return exit_code_from_i32(EXIT_ERROR);
+    };
+    let changed = match LearningStore::with_file_lock(&path, || {
+        let mut store = LearningStore::load_or_error(&path)?;
+        if !mutate(&mut store) {
+            return Ok(false);
+        }
+        store.save_atomic(&path)?;
+        Ok(true)
+    }) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("learning update failed: {err}");
+            return exit_code_from_i32(EXIT_ERROR);
+        }
+    };
+    if !changed {
+        println!("no matching automatic learning entry changed");
+        return exit_code_from_i32(EXIT_OK);
+    }
+    println!("{success_msg} ({})", path.display());
+    notify_daemon_reload_learning(socket);
+    exit_code_from_i32(EXIT_OK)
 }
 
 fn run_glossary(subcmd: GlossarySubcmd) -> ExitCode {
@@ -1021,6 +1449,32 @@ fn run_glossary(subcmd: GlossarySubcmd) -> ExitCode {
                 }
             }
         }
+        GlossarySubcmd::Scene {
+            scene,
+            config,
+            socket,
+        } => {
+            let Some(cfg_path) = config.or_else(default_config_path) else {
+                eprintln!("could not resolve config path; pass --config <path>");
+                return exit_code_from_i32(EXIT_ERROR);
+            };
+            match upsert_glossary_scene_in_toml_file(&cfg_path, scene) {
+                Ok(_) => {
+                    println!(
+                        "set dictation scene to `{}` ({}) in {}",
+                        scene.as_str(),
+                        scene.label(),
+                        cfg_path.display()
+                    );
+                    notify_daemon_reload_glossary(socket);
+                    exit_code_from_i32(EXIT_OK)
+                }
+                Err(err) => {
+                    eprintln!("glossary update failed: {err}");
+                    exit_code_from_i32(EXIT_ERROR)
+                }
+            }
+        }
         GlossarySubcmd::List { config } => {
             let explicit = config.is_some();
             let cfg_path = config.or_else(default_config_path);
@@ -1038,6 +1492,13 @@ fn run_glossary(subcmd: GlossarySubcmd) -> ExitCode {
                 }
                 _ => Config::default(),
             };
+            println!(
+                "scene: {} ({})  auto_scene={}  hotword_budget={}",
+                cfg.glossary.scene.as_str(),
+                cfg.glossary.scene.label(),
+                cfg.glossary.auto_scene_enabled,
+                cfg.glossary.hotword_budget
+            );
             println!("terms ({}):", cfg.glossary.terms.len());
             for term in &cfg.glossary.terms {
                 println!("  - {term}");
@@ -1161,6 +1622,14 @@ fn main() -> ExitCode {
         },
         "glossary" => match parse_glossary_args(rest) {
             Ok(subcmd) => run_glossary(subcmd),
+            Err(msg) => {
+                eprintln!("{msg}");
+                print_usage();
+                exit_code_from_i32(EXIT_USAGE)
+            }
+        },
+        "learning" => match parse_learning_args(rest) {
+            Ok(subcmd) => run_learning(subcmd),
             Err(msg) => {
                 eprintln!("{msg}");
                 print_usage();

@@ -664,6 +664,31 @@ interface DraftBarViewProps {
   sendCommand: (command: OverlayCommand) => void;
 }
 
+function formatPolishModeBadge(
+  showingOriginal: boolean,
+  polishStatus: Extract<OverlaySnapshot, { kind: "ExpandedDraftBar" }>["polish_status"],
+): string {
+  if (showingOriginal) return "原文";
+  switch (polishStatus) {
+    case "polished":
+      return "已整理";
+    case "unchanged":
+      return "整理未变";
+    case "disabled":
+      return "基础词表";
+    case "timeout":
+      return "整理超时";
+    case "unavailable":
+      return "整理不可用";
+    case "invalid_output":
+      return "输出无效";
+    case "rejected_drift":
+      return "偏离原意";
+    default:
+      return "整理";
+  }
+}
+
 function DraftBarView({
   snapshot,
   localText,
@@ -736,6 +761,102 @@ function DraftBarView({
         </div>
       ) : null}
 
+      {!snapshot.showing_original && (snapshot.disambiguations?.length ?? 0) > 0 ? (
+        <div className="ov-draft-controls" style={{ justifyContent: "flex-start", flexWrap: "wrap", gap: 6, padding: "4px 10px 0" }}>
+          {snapshot.disambiguations.map((opt, idx) => (
+            <span
+              key={`${snapshot.draft_revision}-${opt.byte_start}-${opt.byte_end}`}
+              style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}
+            >
+              {opt.candidates.map((cand) => (
+                <button
+                  key={`${cand}`}
+                  type="button"
+                  className="ov-btn-learn"
+                  title={`${opt.context} · ${opt.reason}`}
+                  onClick={() =>
+                    sendCommand({
+                      ApplyDisambiguation: {
+                        draft_revision: snapshot.draft_revision,
+                        byte_start: opt.byte_start,
+                        byte_end: opt.byte_end,
+                        original: opt.original,
+                        replacement: cand,
+                      },
+                    })
+                  }
+                >
+                  #{idx + 1} · {opt.original} → {cand}
+                </button>
+              ))}
+              <span
+                style={{ fontSize: 11, opacity: 0.72 }}
+                title={opt.context}
+              >
+                {opt.reason}
+              </span>
+            </span>
+          ))}
+        </div>
+      ) : null}
+
+      <div className="ov-draft-controls" style={{ justifyContent: "flex-start", flexWrap: "wrap", gap: 6, padding: "4px 10px 0" }}>
+        {([
+          ["tighter", "再精简"],
+          ["natural", "自然些"],
+          ["verbatim", "保留原话"],
+          ["list", "列清单"],
+          ["fix_only", "只纠错"],
+          ["restore_original", "恢复原文"],
+        ] as const).map(([mode, label]) => (
+          <button
+            key={mode}
+            type="button"
+            className="ov-btn-ghost"
+            disabled={snapshot.repolish_busy && mode !== "restore_original"}
+            title={
+              snapshot.repolish_remote_warning && mode !== "restore_original"
+                ? "将发往已授权远端整理（不含个人记录与未命中词表）"
+                : label
+            }
+            onClick={() =>
+              sendCommand({
+                RepolishDraft: { draft_revision: snapshot.draft_revision, mode },
+              })
+            }
+          >
+            {label}
+          </button>
+        ))}
+        {snapshot.can_undo_repolish ? (
+          <button
+            type="button"
+            className="ov-btn-ghost"
+            onClick={() =>
+              sendCommand({ UndoRepolish: { draft_revision: snapshot.draft_revision } })
+            }
+          >
+            撤销整理
+          </button>
+        ) : null}
+        {snapshot.repolish_busy ? (
+          <button
+            type="button"
+            className="ov-btn-ghost"
+            onClick={() =>
+              sendCommand({ CancelRepolish: { draft_revision: snapshot.draft_revision } })
+            }
+          >
+            取消整理
+          </button>
+        ) : null}
+        {snapshot.repolish_remote_warning ? (
+          <span className="ov-hint-muted" style={{ fontSize: 11 }}>
+            远端整理（不含个人记录）
+          </span>
+        ) : null}
+      </div>
+
       <div className="ov-draft-main">
         <div className="ov-draft-editor-wrap">
           <textarea
@@ -756,7 +877,7 @@ function DraftBarView({
           {stacked ? (
             <div className="ov-controls-left">
               <span className="ov-mode-badge">
-                {snapshot.showing_original ? "原文" : "整理"}
+                {formatPolishModeBadge(snapshot.showing_original, snapshot.polish_status)}
               </span>
               {effectiveHint ? (
                 <span className="ov-hint" title={effectiveHint}>
@@ -765,7 +886,13 @@ function DraftBarView({
               ) : null}
               {showTtl ? <span className="ov-ttl">{snapshot.remaining_ttl_secs}s</span> : null}
             </div>
-          ) : null}
+          ) : (
+            <div className="ov-controls-left">
+              <span className="ov-mode-badge">
+                {formatPolishModeBadge(snapshot.showing_original, snapshot.polish_status)}
+              </span>
+            </div>
+          )}
 
           <div className="ov-controls-right">
             {!stacked && showTtl ? (

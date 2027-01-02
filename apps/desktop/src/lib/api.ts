@@ -3,6 +3,9 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AudioDevicesResultDto,
   AutostartStatusDto,
+  FillerAdaptLevel,
+  LearningActionResultDto,
+  LearningCenterDto,
   LocalLlmServiceDto,
   MicTestLevelPayload,
   MicTestResultDto,
@@ -13,6 +16,9 @@ import type {
   SettingsDto,
   SettingsOverviewDto,
   SettingsPatchDto,
+  StyleDto,
+  StylePreviewResponse,
+  TryDictateSnapshot,
   UpdateCheckDto,
   UpdateInstallResultDto,
   UpdateProgressPayload,
@@ -41,6 +47,13 @@ function makeMockSettings(): SettingsDto {
       conciseness: "light",
       tone: "balanced",
       semantic_formatting: true,
+      preset: "default",
+      clean_fillers: true,
+      dedupe_repetition: true,
+      allow_reorder: true,
+      merge_self_corrections: true,
+      auto_lists: true,
+      auto_paragraphs: true,
       custom_prompt: null,
       remove_fillers: [],
       keep_words: [],
@@ -379,6 +392,284 @@ export const settingsApi = {
     return listen<ModelDownloadProgressPayload>("model-download-progress", (ev) => {
       cb(ev.payload);
     });
+  },
+
+  async previewStyleTiers(
+    inputText: string,
+    style: StyleDto,
+    uiIsRemote: boolean,
+  ): Promise<StylePreviewResponse> {
+    if (!isTauriRuntime()) {
+      return {
+        input_text: inputText,
+        is_remote: false,
+        remote_notice: null,
+        items: [
+          {
+            conciseness: style.conciseness,
+            is_current: true,
+            text: inputText,
+            diff_summary: "浏览器预览模式未连接整理模型",
+            elapsed_ms: 0,
+            polish_status: "disabled",
+            degrade_reason: null,
+            risk_flagged: false,
+          },
+        ],
+      };
+    }
+    return invoke<StylePreviewResponse>("preview_style_tiers", {
+      inputText,
+      style,
+      uiIsRemote,
+    });
+  },
+
+  async getLearningCenter(): Promise<LearningCenterDto> {
+    if (!isTauriRuntime()) {
+      return {
+        paused: false,
+        corrupted: false,
+        error: null,
+        learning_path: "<preview>/learning.json",
+        rules: [],
+        filler_observations: [],
+        layout_preferences: [],
+        style_suggestions: [],
+        adapted_filler_count: 0,
+        adapted_layout_count: 0,
+      };
+    }
+    return invoke<LearningCenterDto>("get_learning_center");
+  },
+
+  async learningSetPaused(paused: boolean): Promise<LearningActionResultDto> {
+    if (!isTauriRuntime()) {
+      return {
+        center: {
+          paused,
+          corrupted: false,
+          error: null,
+          learning_path: "<preview>/learning.json",
+          rules: [],
+          filler_observations: [],
+          layout_preferences: [],
+          style_suggestions: [],
+          adapted_filler_count: 0,
+          adapted_layout_count: 0,
+        },
+        settings: null,
+        reload_status: "daemon_offline",
+        message: paused ? "已暂停自动学习（预览模式）" : "已恢复自动学习（预览模式）",
+      };
+    }
+    return invoke<LearningActionResultDto>("learning_set_paused", { paused });
+  },
+
+  async learningRevokeRule(from: string, to?: string): Promise<LearningActionResultDto> {
+    if (!isTauriRuntime()) {
+      return {
+        center: await settingsApi.getLearningCenter(),
+        settings: null,
+        reload_status: "daemon_offline",
+        message: "预览模式未连接后端",
+      };
+    }
+    return invoke<LearningActionResultDto>("learning_revoke_rule", {
+      from,
+      to: to ?? null,
+    });
+  },
+
+  async learningIgnoreRule(from: string, to: string): Promise<LearningActionResultDto> {
+    if (!isTauriRuntime()) {
+      return {
+        center: await settingsApi.getLearningCenter(),
+        settings: null,
+        reload_status: "daemon_offline",
+        message: "预览模式未连接后端",
+      };
+    }
+    return invoke<LearningActionResultDto>("learning_ignore_rule", { from, to });
+  },
+
+  async learningUnignoreRule(from: string, to: string): Promise<LearningActionResultDto> {
+    if (!isTauriRuntime()) {
+      return {
+        center: await settingsApi.getLearningCenter(),
+        settings: null,
+        reload_status: "daemon_offline",
+        message: "预览模式未连接后端",
+      };
+    }
+    return invoke<LearningActionResultDto>("learning_unignore_rule", { from, to });
+  },
+
+  async learningClearAuto(): Promise<LearningActionResultDto> {
+    if (!isTauriRuntime()) {
+      return {
+        center: await settingsApi.getLearningCenter(),
+        settings: null,
+        reload_status: "daemon_offline",
+        message: "预览模式未连接后端",
+      };
+    }
+    return invoke<LearningActionResultDto>("learning_clear_auto");
+  },
+
+  async learningAsTerm(from: string, to: string): Promise<LearningActionResultDto> {
+    if (!isTauriRuntime()) {
+      return {
+        center: await settingsApi.getLearningCenter(),
+        settings: null,
+        reload_status: "daemon_offline",
+        message: "预览模式未连接后端",
+      };
+    }
+    return invoke<LearningActionResultDto>("learning_as_term", { from, to });
+  },
+
+  async learningAlwaysReplace(from: string, to: string): Promise<LearningActionResultDto> {
+    if (!isTauriRuntime()) {
+      return {
+        center: await settingsApi.getLearningCenter(),
+        settings: null,
+        reload_status: "daemon_offline",
+        message: "预览模式未连接后端",
+      };
+    }
+    return invoke<LearningActionResultDto>("learning_always_replace", { from, to });
+  },
+
+  async learningAdoptFiller(
+    word: string,
+    level: FillerAdaptLevel,
+  ): Promise<LearningActionResultDto> {
+    if (!isTauriRuntime()) {
+      return {
+        center: await settingsApi.getLearningCenter(),
+        settings: null,
+        reload_status: "daemon_offline",
+        message: "预览模式未连接后端",
+      };
+    }
+    return invoke<LearningActionResultDto>("learning_adopt_filler", { word, level });
+  },
+
+  async learningRevokeFiller(word: string): Promise<LearningActionResultDto> {
+    if (!isTauriRuntime()) {
+      return {
+        center: await settingsApi.getLearningCenter(),
+        settings: null,
+        reload_status: "daemon_offline",
+        message: "预览模式未连接后端",
+      };
+    }
+    return invoke<LearningActionResultDto>("learning_revoke_filler", { word });
+  },
+
+  async learningAdoptLayout(key: string): Promise<LearningActionResultDto> {
+    if (!isTauriRuntime()) {
+      return {
+        center: await settingsApi.getLearningCenter(),
+        settings: null,
+        reload_status: "daemon_offline",
+        message: "预览模式未连接后端",
+      };
+    }
+    return invoke<LearningActionResultDto>("learning_adopt_layout", { key });
+  },
+
+  async learningRevokeLayout(key: string): Promise<LearningActionResultDto> {
+    if (!isTauriRuntime()) {
+      return {
+        center: await settingsApi.getLearningCenter(),
+        settings: null,
+        reload_status: "daemon_offline",
+        message: "预览模式未连接后端",
+      };
+    }
+    return invoke<LearningActionResultDto>("learning_revoke_layout", { key });
+  },
+
+  async learningResetAdaptations(): Promise<LearningActionResultDto> {
+    if (!isTauriRuntime()) {
+      return {
+        center: await settingsApi.getLearningCenter(),
+        settings: null,
+        reload_status: "daemon_offline",
+        message: "预览模式未连接后端",
+      };
+    }
+    return invoke<LearningActionResultDto>("learning_reset_adaptations");
+  },
+
+  async cancelStylePreview(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>("cancel_style_preview");
+  },
+
+  async startTryDictate(): Promise<TryDictateSnapshot> {
+    if (!isTauriRuntime()) {
+      throw new Error("浏览器预览模式不支持本地麦克风试说");
+    }
+    return invoke<TryDictateSnapshot>("start_try_dictate");
+  },
+
+  async stopTryDictate(): Promise<TryDictateSnapshot> {
+    if (!isTauriRuntime()) {
+      throw new Error("浏览器预览模式不支持本地麦克风试说");
+    }
+    return invoke<TryDictateSnapshot>("stop_try_dictate");
+  },
+
+  async cancelTryDictate(expectedGeneration?: number): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>("cancel_try_dictate", {
+      expectedGeneration: expectedGeneration ?? null,
+    });
+  },
+
+  async clearTryDictate(): Promise<TryDictateSnapshot> {
+    if (!isTauriRuntime()) {
+      return {
+        phase: "idle",
+        generation: 0,
+        elapsed_ms: 0,
+        max_duration_ms: 15000,
+        level_rms: 0,
+        asr_elapsed_ms: null,
+        original_text: null,
+        layer1_text: null,
+        hotword_echo_warning: false,
+        scene: "general",
+        hotword_count: 0,
+        fell_back_to_default_mic: false,
+        error_message: null,
+      };
+    }
+    return invoke<TryDictateSnapshot>("clear_try_dictate");
+  },
+
+  async getTryDictateStatus(): Promise<TryDictateSnapshot> {
+    if (!isTauriRuntime()) {
+      return {
+        phase: "idle",
+        generation: 0,
+        elapsed_ms: 0,
+        max_duration_ms: 15000,
+        level_rms: 0,
+        asr_elapsed_ms: null,
+        original_text: null,
+        layer1_text: null,
+        hotword_echo_warning: false,
+        scene: "general",
+        hotword_count: 0,
+        fell_back_to_default_mic: false,
+        error_message: null,
+      };
+    }
+    return invoke<TryDictateSnapshot>("get_try_dictate_status");
   },
 
   async openConfigDir(): Promise<void> {

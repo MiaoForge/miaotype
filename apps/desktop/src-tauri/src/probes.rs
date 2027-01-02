@@ -558,7 +558,7 @@ pub fn stop_local_llm_service() -> Result<LocalLlmServiceDto, String> {
 pub fn probe_learning_summary() -> LearningSummaryDto {
     let store = default_learning_path()
         .as_deref()
-        .map(LearningStore::load_or_default)
+        .and_then(|p| LearningStore::load_or_error(p).ok())
         .unwrap_or_default();
     let mut alias_candidates: Vec<LearningCandidateDto> = store
         .candidates

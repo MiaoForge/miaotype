@@ -2189,7 +2189,7 @@ fn unwired_asr_blocks_recording_until_model_hot_loaded_via_config_save() {
     };
     let audio = FakeAudioCapture::with_chunks(speech_pcm());
     let sink = CollectingUiSink::new();
-    let loader: miaotype_app::runtime::AsrLoaderFn = Arc::new(|cfg| {
+    let loader: miaotype_app::runtime::AsrLoaderFn = Arc::new(|cfg, _hotwords| {
         if let Some(dir) = cfg.model_dir.clone() {
             (
                 Arc::new(FakeAsrEngine::returning("热加载后的识别结果")),
@@ -2549,7 +2549,7 @@ fn first_run_e2e_unconfigured_to_model_hotload_correction_and_unresolved_choice(
         ]),
     )));
     let loader_asr = Arc::clone(&asr_after_download);
-    let loader: miaotype_app::runtime::AsrLoaderFn = Arc::new(move |cfg| {
+    let loader: miaotype_app::runtime::AsrLoaderFn = Arc::new(move |cfg, _hotwords| {
         if let Some(dir) = cfg.model_dir.clone() {
             (
                 Arc::clone(&loader_asr) as Arc<dyn miaotype_asr::AsrEngine>,

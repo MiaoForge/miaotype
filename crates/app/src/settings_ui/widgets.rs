@@ -80,27 +80,24 @@ pub(super) fn quick_jump_card(title: &str, subtitle: &str) -> (Button, Label) {
     (btn, s)
 }
 
-pub(super) fn scale_tick_labels(labels: &[&str; 3]) -> (GtkBox, [Label; 3]) {
+pub(super) fn scale_tick_labels<const N: usize>(labels: &[&str; N]) -> (GtkBox, Vec<Label>) {
     let row = GtkBox::new(Orientation::Horizontal, 0);
-    let left = Label::new(Some(labels[0]));
-    left.add_css_class("miao-tick");
-    left.set_halign(Align::Start);
-    left.set_hexpand(true);
-
-    let mid = Label::new(Some(labels[1]));
-    mid.add_css_class("miao-tick");
-    mid.set_halign(Align::Center);
-    mid.set_hexpand(true);
-
-    let right = Label::new(Some(labels[2]));
-    right.add_css_class("miao-tick");
-    right.set_halign(Align::End);
-    right.set_hexpand(true);
-
-    row.append(&left);
-    row.append(&mid);
-    row.append(&right);
-    (row, [left, mid, right])
+    let mut out = Vec::with_capacity(N);
+    for (i, text) in labels.iter().enumerate() {
+        let lbl = Label::new(Some(text));
+        lbl.add_css_class("miao-tick");
+        lbl.set_halign(if i == 0 {
+            Align::Start
+        } else if i + 1 == N {
+            Align::End
+        } else {
+            Align::Center
+        });
+        lbl.set_hexpand(true);
+        row.append(&lbl);
+        out.push(lbl);
+    }
+    (row, out)
 }
 
 pub(super) fn bind_bool_switch(

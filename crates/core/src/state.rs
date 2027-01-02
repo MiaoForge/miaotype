@@ -17,8 +17,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{DEFAULT_DRAFT_TTL_SECS, DEFAULT_RECORDING_MAX_SECS};
-use crate::polish::PolishDegradeReason;
+use crate::polish::{PolishDegradeReason, PolishStatus};
 use crate::risk::RiskAssessment;
+use crate::scene::DisambiguationOption;
 
 /// Monotonically increasing unique identifier for a dictation session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -121,16 +122,36 @@ pub enum SessionError {
     ModelError,
 }
 
+/// Snapshot saved before applying a single-draft repolish so the user can undo in one click.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DraftRepolishUndo {
+    pub candidate_text: String,
+    pub initial_candidate: Option<String>,
+    pub risk: RiskAssessment,
+    pub polish_status: Option<PolishStatus>,
+    pub degrade_reason: Option<PolishDegradeReason>,
+    pub disambiguations: Vec<DisambiguationOption>,
+}
+
 /// In-memory pending draft (at most one at any time).
 ///
 /// `Debug` omits transcript contents to prevent accidental logging.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Draft {
     pub session_id: SessionId,
+    /// Monotonic revision unique across drafts and bumped on every edit/disambiguation/repolish.
+    pub draft_revision: u64,
     pub original_text: String,
+    pub manual_baseline_text: String,
     pub candidate_text: String,
     pub risk: RiskAssessment,
+    pub polish_status: Option<PolishStatus>,
     pub degrade_reason: Option<PolishDegradeReason>,
+    pub disambiguations: Vec<DisambiguationOption>,
+    /// Preserved from initial ASR check so switching scenes later cannot bypass echo protection.
+    pub hotword_echo_suspected: bool,
+    /// One-click undo snapshot for the latest repolish or restore-original action.
+    pub repolish_undo: Option<DraftRepolishUndo>,
     pub pending_reason: NotSentReason,
     pub created_at_ms: u64,
     pub remaining_ttl_ms: u64,
@@ -157,6 +178,7 @@ impl fmt::Debug for Draft {
             .field("original_chars", &self.original_text.chars().count())
             .field("candidate_chars", &self.candidate_text.chars().count())
             .field("risk_flagged", &self.risk.is_flagged())
+            .field("polish_status", &self.polish_status)
             .field("degrade_reason", &self.degrade_reason)
             .field("pending_reason", &self.pending_reason)
             .field("remaining_ttl_ms", &self.remaining_ttl_ms)
@@ -393,6 +415,7 @@ enum InternalState {
 pub struct SessionStateMachine {
     config: StateMachineConfig,
     next_session_num: u64,
+    next_draft_revision: u64,
     state: InternalState,
     /// Post-delivery draft retained after `Dispatched` / `Unknown` for short-lived review.
     /// Unlike `PendingDraft`, this does not block starting a new recording.
@@ -404,6 +427,7 @@ impl SessionStateMachine {
         Self {
             config,
             next_session_num: 1,
+            next_draft_revision: 0,
             state: InternalState::Idle,
             recent_draft: None,
         }
@@ -434,6 +458,8 @@ impl SessionStateMachine {
     /// Restore a saved draft back into `PendingDraft` (for lossless voice-edit rollback
     /// and committing an in-place revision while preserving `original_text` and attempts).
     pub fn restore_pending_draft(&mut self, mut draft: Draft, now_ms: u64) {
+        self.next_draft_revision = self.next_draft_revision.saturating_add(1);
+        draft.draft_revision = self.next_draft_revision;
         draft.remaining_ttl_ms = self.config.draft_ttl_ms;
         draft.last_tick_ms = now_ms;
         draft.editing = false;
@@ -443,6 +469,158 @@ impl SessionStateMachine {
 
     pub fn recent_draft(&self) -> Option<&Draft> {
         self.recent_draft.as_ref()
+    }
+
+    /// Attach the Layer 2 [`PolishStatus`] directly to the active draft (pending or
+    /// delivering) for `session_id`, so it travels seamlessly into `recent_draft` and
+    /// delivery-failure fallbacks with zero cross-session leakage.
+    pub fn set_draft_polish_status(&mut self, session_id: SessionId, status: Option<PolishStatus>) {
+        match &mut self.state {
+            InternalState::PendingDraft { draft } if draft.session_id == session_id => {
+                draft.polish_status = status;
+            }
+            InternalState::Delivering {
+                pending_fallback, ..
+            } if pending_fallback.session_id == session_id => {
+                pending_fallback.polish_status = status;
+            }
+            _ => {}
+        }
+    }
+
+    /// Attach P1.1 manual risk baseline and per-occurrence disambiguation options to the active draft.
+    pub fn set_draft_p11_meta(
+        &mut self,
+        session_id: SessionId,
+        manual_baseline_text: String,
+        disambiguations: Vec<DisambiguationOption>,
+    ) {
+        match &mut self.state {
+            InternalState::PendingDraft { draft } if draft.session_id == session_id => {
+                draft.manual_baseline_text = manual_baseline_text;
+                draft.disambiguations = disambiguations;
+            }
+            InternalState::Delivering {
+                pending_fallback, ..
+            } if pending_fallback.session_id == session_id => {
+                pending_fallback.manual_baseline_text = manual_baseline_text;
+                pending_fallback.disambiguations = disambiguations;
+            }
+            _ => {}
+        }
+    }
+
+    /// Mutate the active `PendingDraft` in place (used for single-occurrence disambiguation).
+    pub fn update_pending_draft_candidate(
+        &mut self,
+        candidate_text: String,
+        risk: RiskAssessment,
+        disambiguations: Vec<DisambiguationOption>,
+    ) -> bool {
+        if !matches!(self.state, InternalState::PendingDraft { .. }) {
+            return false;
+        }
+        self.next_draft_revision = self.next_draft_revision.saturating_add(1);
+        let rev = self.next_draft_revision;
+        let InternalState::PendingDraft { draft } = &mut self.state else {
+            unreachable!();
+        };
+        draft.draft_revision = rev;
+        draft.candidate_text = candidate_text;
+        draft.risk = risk;
+        draft.disambiguations = disambiguations;
+        true
+    }
+
+    /// Mark whether the initial ASR output for this draft was flagged as a suspected hotword-list echo.
+    pub fn set_draft_hotword_echo(&mut self, session_id: SessionId, suspected: bool) {
+        match &mut self.state {
+            InternalState::PendingDraft { draft } if draft.session_id == session_id => {
+                draft.hotword_echo_suspected = suspected;
+            }
+            InternalState::Delivering {
+                pending_fallback, ..
+            } if pending_fallback.session_id == session_id => {
+                pending_fallback.hotword_echo_suspected = suspected;
+            }
+            _ => {}
+        }
+    }
+
+    /// Apply an accepted repolish (or restore-original) update to `PendingDraft`,
+    /// saving the previous state (including learning baseline) for one-click undo
+    /// while preserving `original_text`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_pending_draft_repolish(
+        &mut self,
+        session_id: SessionId,
+        expected_revision: u64,
+        candidate_text: String,
+        prev_initial_candidate: Option<String>,
+        risk: RiskAssessment,
+        polish_status: Option<PolishStatus>,
+        degrade_reason: Option<PolishDegradeReason>,
+        disambiguations: Vec<DisambiguationOption>,
+    ) -> bool {
+        let is_match = matches!(
+            &self.state,
+            InternalState::PendingDraft { draft }
+                if draft.session_id == session_id && draft.draft_revision == expected_revision
+        );
+        if !is_match {
+            return false;
+        }
+        self.next_draft_revision = self.next_draft_revision.saturating_add(1);
+        let next_rev = self.next_draft_revision;
+        let InternalState::PendingDraft { draft } = &mut self.state else {
+            unreachable!();
+        };
+        draft.repolish_undo = Some(DraftRepolishUndo {
+            candidate_text: draft.candidate_text.clone(),
+            initial_candidate: prev_initial_candidate,
+            risk: draft.risk.clone(),
+            polish_status: draft.polish_status,
+            degrade_reason: draft.degrade_reason,
+            disambiguations: draft.disambiguations.clone(),
+        });
+        draft.draft_revision = next_rev;
+        draft.candidate_text = candidate_text;
+        draft.risk = risk;
+        draft.polish_status = polish_status;
+        draft.degrade_reason = degrade_reason;
+        draft.disambiguations = disambiguations;
+        draft.showing_original = false;
+        true
+    }
+
+    /// Undo the latest repolish or restore-original action on the active `PendingDraft`
+    /// matching `expected_revision`, returning the restored learning baseline.
+    pub fn undo_pending_draft_repolish(
+        &mut self,
+        expected_revision: u64,
+    ) -> Option<Option<String>> {
+        let can_undo = matches!(
+            &self.state,
+            InternalState::PendingDraft { draft }
+                if draft.draft_revision == expected_revision && draft.repolish_undo.is_some()
+        );
+        if !can_undo {
+            return None;
+        }
+        self.next_draft_revision = self.next_draft_revision.saturating_add(1);
+        let next_rev = self.next_draft_revision;
+        let InternalState::PendingDraft { draft } = &mut self.state else {
+            unreachable!();
+        };
+        let prev = draft.repolish_undo.take()?;
+        draft.draft_revision = next_rev;
+        draft.candidate_text = prev.candidate_text;
+        draft.risk = prev.risk;
+        draft.polish_status = prev.polish_status;
+        draft.degrade_reason = prev.degrade_reason;
+        draft.disambiguations = prev.disambiguations;
+        draft.showing_original = false;
+        Some(prev.initial_candidate)
     }
 
     pub fn snapshot(&self, now_ms: u64) -> StatusSnapshot {
@@ -828,12 +1006,19 @@ impl SessionStateMachine {
 
         match fallback_reason {
             Some(reason) => {
+                self.next_draft_revision = self.next_draft_revision.saturating_add(1);
                 let draft = Draft {
                     session_id,
+                    draft_revision: self.next_draft_revision,
+                    manual_baseline_text: original_text.clone(),
                     original_text,
                     candidate_text,
                     risk,
+                    polish_status: None,
                     degrade_reason,
+                    disambiguations: Vec::new(),
+                    hotword_echo_suspected: false,
+                    repolish_undo: None,
                     pending_reason: reason,
                     created_at_ms: now_ms,
                     remaining_ttl_ms: self.config.draft_ttl_ms,
@@ -851,12 +1036,19 @@ impl SessionStateMachine {
             }
             None => {
                 let text = candidate_text.clone();
+                self.next_draft_revision = self.next_draft_revision.saturating_add(1);
                 let pending_fallback = Draft {
                     session_id,
+                    draft_revision: self.next_draft_revision,
+                    manual_baseline_text: original_text.clone(),
                     original_text,
                     candidate_text,
                     risk,
+                    polish_status: None,
                     degrade_reason,
+                    disambiguations: Vec::new(),
+                    hotword_echo_suspected: false,
+                    repolish_undo: None,
                     pending_reason: NotSentReason::UncertainTarget,
                     created_at_ms: now_ms,
                     remaining_ttl_ms: self.config.draft_ttl_ms,
@@ -958,6 +1150,7 @@ impl SessionStateMachine {
     }
 
     fn handle_draft_update_text(&mut self, now_ms: u64, text: String) -> Vec<Action> {
+        let next_rev = self.next_draft_revision.saturating_add(1);
         let InternalState::PendingDraft { draft } = &mut self.state else {
             return Vec::new();
         };
@@ -966,7 +1159,11 @@ impl SessionStateMachine {
             return vec![Action::ClearMemory, Action::Notify(Notice::DraftExpired)];
         }
         // Never overwrite `original_text` so Tab can always recover the raw transcript.
+        // Drop stale repolish undo so an older undo cannot silently clobber newer manual edits.
+        self.next_draft_revision = next_rev;
+        draft.draft_revision = next_rev;
         draft.candidate_text = text;
+        draft.repolish_undo = None;
         draft.showing_original = false;
         Vec::new()
     }

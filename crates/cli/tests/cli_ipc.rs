@@ -379,3 +379,277 @@ fn capabilities_bounds_stalled_bus_handshake_and_ignores_headless_tools() {
         assert_eq!(entry["status"], "unsupported");
     }
 }
+
+#[test]
+fn cli_learning_subcommands_manage_isolated_store_and_fail_closed_on_corrupt_json() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "miaotype-cli-learning-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    let learn_path = dir.join("learning.json");
+    let sock = dir.join("daemon.sock");
+
+    let mut cfg = miaotype_core::Config::default();
+    cfg.glossary.terms.push("Vivado".to_owned());
+    cfg.glossary
+        .aliases
+        .insert("维瓦多".to_owned(), "Vivado".to_owned());
+    miaotype_core::save_config_to_toml_file(&cfg_path, &cfg).unwrap();
+
+    // Seed an active auto rule with Unix time + a legacy candidate without Unix time.
+    let mut store = miaotype_core::LearningStore::default();
+    store.record_auto_correction_with_meta(
+        &cfg.glossary,
+        "海普兰",
+        "Hyprland",
+        miaotype_core::LearningSource::DraftEdit,
+        10,
+        1_700_000_001_000,
+        2,
+    );
+    store.record_auto_correction_with_meta(
+        &cfg.glossary,
+        "海普兰",
+        "Hyprland",
+        miaotype_core::LearningSource::AtspiWatch,
+        20,
+        1_700_000_002_000,
+        2,
+    );
+    store.candidates.insert(
+        "昆山\u{001f}Qwen3".to_owned(),
+        miaotype_core::CandidateEntry {
+            from: "昆山".to_owned(),
+            to: "Qwen3".to_owned(),
+            count: 1,
+            last_seen_ms: 42,
+        },
+    );
+    store.save_atomic(&learn_path).unwrap();
+
+    // Mock daemon accepting 5 ReloadLearning requests (pause, resume, revoke, ignore, clear).
+    let listener = UnixListener::bind(&sock).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<IpcRequest>::new()));
+    let seen_srv = Arc::clone(&seen);
+    let srv = thread::spawn(move || {
+        for _ in 0..5 {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: IpcRequest = serde_json::from_str(line.trim()).unwrap();
+            seen_srv.lock().unwrap().push(req);
+            let resp = IpcResponse::ok_notice(Notice::Cancelled, None);
+            let mut w = &stream;
+            w.write_all(serde_json::to_string(&resp).unwrap().as_bytes())
+                .unwrap();
+            w.write_all(b"\n").unwrap();
+        }
+    });
+
+    // 1. `learning list --json` shows source, state, count, UTC time, and "未知" for legacy.
+    let list_out = Command::new(bin_path())
+        .args([
+            "learning",
+            "list",
+            "--learning",
+            learn_path.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(list_out.status.code(), Some(EXIT_OK));
+    let json: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(json["paused"], false);
+    assert_eq!(json["manual_terms_count"], 1);
+    assert_eq!(json["manual_aliases_count"], 1);
+    let rules = json["rules"].as_array().unwrap();
+    assert!(rules.iter().any(|r| r["from"] == "海普兰"
+        && r["state"] == "active"
+        && r["source"] == "atspi_watch"
+        && r["count"] == 2
+        && r["last_seen"].as_str().unwrap().contains("UTC")));
+    assert!(rules.iter().any(|r| r["from"] == "昆山"
+        && r["state"] == "candidate"
+        && r["source"] == "legacy_unknown"
+        && r["last_seen"] == "未知"));
+
+    // 2. pause -> resume -> revoke -> ignore -> clear all reload daemon and preserve manual config.
+    for args in [
+        vec!["learning", "pause"],
+        vec!["learning", "resume"],
+        vec!["learning", "revoke", "海普兰"],
+        vec!["learning", "ignore", "昆山", "Qwen3"],
+        vec!["learning", "clear"],
+    ] {
+        let mut full: Vec<&str> = args;
+        full.extend([
+            "--learning",
+            learn_path.to_str().unwrap(),
+            "--socket",
+            sock.to_str().unwrap(),
+        ]);
+        let out = Command::new(bin_path()).args(&full).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(EXIT_OK),
+            "failed args={full:?}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    srv.join().unwrap();
+    assert_eq!(*seen.lock().unwrap(), vec![IpcRequest::ReloadLearning; 5]);
+
+    // Manual config.toml MUST stay intact after clear.
+    let cfg_after = miaotype_core::Config::from_toml_file(&cfg_path).unwrap();
+    assert_eq!(
+        cfg_after.glossary.aliases.get("维瓦多").map(String::as_str),
+        Some("Vivado")
+    );
+    assert!(cfg_after.glossary.terms.contains(&"Vivado".to_owned()));
+
+    // 3. Corrupted learning.json fails closed with non-zero exit code and does NOT overwrite!
+    std::fs::write(&learn_path, "{broken").unwrap();
+    let bad_out = Command::new(bin_path())
+        .args([
+            "learning",
+            "pause",
+            "--learning",
+            learn_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(bad_out.status.code(), Some(EXIT_OK));
+    assert_eq!(std::fs::read_to_string(&learn_path).unwrap(), "{broken");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_learning_list_reconciles_manual_conflict_without_mutating_disk() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "miaotype-cli-learning-conflict-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    let learn_path = dir.join("learning.json");
+
+    let manual_toml =
+        "[glossary]\nterms=[\"Hyprland\"]\n[glossary.aliases]\n\"海普兰\"=\"Manual\"\n";
+    std::fs::write(&cfg_path, manual_toml).unwrap();
+    let raw_learning = serde_json::json!({
+        "rules": {
+            "a": {
+                "from": "海普兰",
+                "to": "Hyprland",
+                "source": "draft_edit",
+                "state": "active",
+                "count": 2
+            }
+        }
+    })
+    .to_string();
+    std::fs::write(&learn_path, &raw_learning).unwrap();
+
+    let out = Command::new(bin_path())
+        .args([
+            "learning",
+            "list",
+            "--learning",
+            learn_path.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(EXIT_OK));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rules = json["rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0]["from"], "海普兰");
+    assert_eq!(rules[0]["to"], "Hyprland");
+    assert_eq!(rules[0]["state"], "conflict");
+
+    // Read-only `list` must not rewrite `learning.json`.
+    assert_eq!(std::fs::read_to_string(&learn_path).unwrap(), raw_learning);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_learning_concurrent_ignore_preserves_all_entries() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "miaotype-cli-learning-concurrent-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let learn_path = dir.join("learning.json");
+    let sock_path = dir.join("absent.sock");
+
+    let total = 12usize;
+    let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..5 {
+        let next_idx = Arc::clone(&next_idx);
+        let learn_path = learn_path.clone();
+        let sock_path = sock_path.clone();
+        handles.push(thread::spawn(move || {
+            loop {
+                let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if i >= total {
+                    break;
+                }
+                let word = format!("word{i}");
+                let out = Command::new(bin_path())
+                    .args([
+                        "learning",
+                        "ignore",
+                        &word,
+                        "Term",
+                        "--learning",
+                        learn_path.to_str().unwrap(),
+                        "--socket",
+                        sock_path.to_str().unwrap(),
+                    ])
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    out.status.code(),
+                    Some(EXIT_OK),
+                    "ignore {word} failed: stderr={}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let store = miaotype_core::LearningStore::load_or_error(&learn_path).unwrap();
+    assert_eq!(store.rules.len(), total);
+    assert_eq!(store.ignored_pairs.len(), total);
+    for i in 0..total {
+        assert!(store.is_ignored(&format!("word{i}"), "Term"));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

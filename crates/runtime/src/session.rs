@@ -9,12 +9,12 @@ use miaotype_audio::{
     AudioError, AudioEvent, CaptureHandle, SilenceConfig, analyze_and_trim_audio,
 };
 use miaotype_core::{
-    Action, BlockedReason, DEFAULT_AUTO_PROMOTE_THRESHOLD, DeliveryPlan, Event, Notice,
-    RiskAssessment, SessionError, SessionId, SessionPhase, StyleExample, assess_risk,
-    build_draft_edit_prompt, build_quick_ask_prompt, build_selection_command_prompt,
-    extract_learned_aliases_from_snippet, extract_removed_fillers, is_safe_auto_style_example,
-    run_pipeline_with_options, sanitize_polish_output, save_config_to_toml_file,
-    today_local_date_string, upsert_glossary_in_toml_file,
+    Action, AutoAliasDecision, BlockedReason, DEFAULT_AUTO_PROMOTE_THRESHOLD, DeliveryPlan,
+    EditCategory, Event, LearningSource, Notice, RecordAutoOutcome, RiskAssessment, SessionError,
+    SessionId, SessionPhase, assess_risk, build_draft_edit_prompt, build_quick_ask_prompt,
+    build_selection_command_prompt, classify_edit_changes, find_intra_batch_conflicts,
+    normalize_learning_key, run_pipeline_with_context_prefs, sanitize_polish_output,
+    today_local_date_string, unix_now_ms,
 };
 use miaotype_ipc::IpcResponse;
 
@@ -104,6 +104,7 @@ impl DaemonRuntime {
                 inner.learn_suggestion = None;
             }
             let watch_probe = if !self.lock_state.is_blocking()
+                && !inner.learning.paused
                 && inner.state_machine.phase() == SessionPhase::Idle
             {
                 if let Some(watch) = &mut inner.post_paste_watch {
@@ -151,9 +152,13 @@ impl DaemonRuntime {
         // (every 6th tick) outside the lock during the 30s watch window.
         // Re-verify `watch_id`, lock state, and Idle phase under the lock so late probes can
         // NEVER resurrect a suggestion after cancel, lock-screen, or a newer session.
-        let mut promoted_to_save: Vec<(Option<std::path::PathBuf>, String, String)> = Vec::new();
-        let mut style_cfg_to_save: Option<(std::path::PathBuf, miaotype_core::Config)> = None;
-        let mut learning_to_save: Option<(std::path::PathBuf, miaotype_core::LearningStore)> = None;
+        struct WatchLearningUpdate {
+            expected_gen: u64,
+            next_store: miaotype_core::LearningStore,
+            promoted_labels: Vec<String>,
+            first_suggestion: Option<(String, String)>,
+        }
+        let mut watch_learning_update: Option<WatchLearningUpdate> = None;
         if let Some((
             probe_watch_id,
             pasted_text,
@@ -165,6 +170,7 @@ impl DaemonRuntime {
         )) = watch_probe
         {
             let mut observed_edited: Option<String> = None;
+            let mut observed_source = LearningSource::ClipboardWatch;
             let mut atspi_sensitive = false;
             let mut next_atspi_debounce: Option<String> = None;
 
@@ -174,6 +180,7 @@ impl DaemonRuntime {
                 && Some(&copied) != baseline_clipboard.as_ref()
             {
                 observed_edited = Some(copied);
+                observed_source = LearningSource::ClipboardWatch;
             }
 
             if observed_edited.is_none() && run_atspi {
@@ -193,6 +200,7 @@ impl DaemonRuntime {
                                 if prev_atspi_text.as_deref() == Some(cur_text.as_str()) {
                                     // Stable across 2 consecutive probes (~1s): user paused editing.
                                     observed_edited = Some(cur_text);
+                                    observed_source = LearningSource::AtspiWatch;
                                 } else {
                                     next_atspi_debounce = Some(cur_text);
                                 }
@@ -222,129 +230,214 @@ impl DaemonRuntime {
                     w.last_atspi_text = Some(debounce_text);
                 }
             } else if let Some(edited) = observed_edited {
-                let pairs = extract_learned_aliases_from_snippet(&pasted_text, &edited);
-                let removed_fillers = extract_removed_fillers(&pasted_text, &edited);
-                let style_candidate = is_safe_auto_style_example(&pasted_text, &edited);
-                if !pairs.is_empty() || !removed_fillers.is_empty() || style_candidate {
-                    let mut inner = self.inner.lock().unwrap();
-                    let watch_still_valid = inner
-                        .post_paste_watch
-                        .as_ref()
-                        .is_some_and(|w| w.watch_id == probe_watch_id && now < w.expires_at_ms);
-                    if watch_still_valid
-                        && !self.lock_state.is_blocking()
-                        && inner.state_machine.phase() == SessionPhase::Idle
+                let mut inner = self.inner.lock().unwrap();
+                let watch_still_valid = inner
+                    .post_paste_watch
+                    .as_ref()
+                    .is_some_and(|w| w.watch_id == probe_watch_id && now < w.expires_at_ms);
+                if watch_still_valid
+                    && !inner.learning.paused
+                    && !self.lock_state.is_blocking()
+                    && inner.state_machine.phase() == SessionPhase::Idle
+                {
+                    let categories =
+                        classify_edit_changes(&pasted_text, &edited, &inner.config.glossary, true);
+                    let skip_sensitive = categories
+                        .iter()
+                        .any(|c| matches!(c, EditCategory::SkippedSensitive));
+                    let mut pairs = Vec::new();
+                    let mut ambiguous_pairs = Vec::new();
+                    let mut removed_fillers = Vec::new();
+                    let mut layout_prefs = Vec::new();
+                    if !skip_sensitive {
+                        for cat in categories {
+                            match cat {
+                                EditCategory::SpellingCorrection { from, to } => {
+                                    pairs.push((from, to));
+                                }
+                                EditCategory::AmbiguousCandidate { from, to } => {
+                                    ambiguous_pairs.push((from, to));
+                                }
+                                EditCategory::FillerStat(f) => removed_fillers.push(f),
+                                EditCategory::LayoutPreference(p) => layout_prefs.push(p),
+                                EditCategory::SkippedSensitive
+                                | EditCategory::SkippedMeaningChange
+                                | EditCategory::SkippedUnalignable => {}
+                            }
+                        }
+                    }
+                    if !pairs.is_empty()
+                        || !ambiguous_pairs.is_empty()
+                        || !removed_fillers.is_empty()
+                        || !layout_prefs.is_empty()
                     {
-                        inner.post_paste_watch = None;
-                        let mut first_suggestion: Option<(String, String)> = None;
-                        let mut promoted_labels: Vec<String> = Vec::new();
-                        let mut learning_dirty = false;
-                        let mut style_dirty = false;
+                        let inner_ref: &mut RuntimeInner = &mut inner;
+                        inner_ref.post_paste_watch = None;
+                        let obs_key = format!("watch:{probe_watch_id}");
+                        if inner_ref.mark_learning_event_seen(&obs_key) {
+                            let expected_gen = inner_ref.learning_gen;
+                            let mut next_learning = inner_ref.learning.clone();
+                            let wall_ms = unix_now_ms();
+                            let safe_batch: Vec<(String, String)> = pairs
+                                .iter()
+                                .filter(|(f, t)| {
+                                    matches!(
+                                        next_learning.check_auto_alias(
+                                            &inner_ref.config.glossary,
+                                            f,
+                                            t
+                                        ),
+                                        AutoAliasDecision::Allow | AutoAliasDecision::Conflict
+                                    )
+                                })
+                                .cloned()
+                                .collect();
+                            let batch_conflicts = find_intra_batch_conflicts(&safe_batch);
 
-                        for (from, to) in pairs {
-                            let already_mapped =
-                                inner.config.glossary.aliases.get(&from).map(String::as_str)
-                                    == Some(to.as_str());
-                            if already_mapped || inner.learning.is_ignored(&from, &to) {
-                                continue;
+                            let mut seen_pairs = std::collections::BTreeSet::new();
+                            let mut first_suggestion: Option<(String, String)> = None;
+                            let mut promoted_labels: Vec<String> = Vec::new();
+                            let mut learning_dirty = false;
+
+                            for (from, to) in pairs {
+                                let nf = normalize_learning_key(&from);
+                                let dedup_key = (nf.clone(), to.trim().to_owned());
+                                if !seen_pairs.insert(dedup_key) {
+                                    continue;
+                                }
+                                if batch_conflicts.contains(&nf) {
+                                    if next_learning.block_source(&from) {
+                                        learning_dirty = true;
+                                    }
+                                    continue;
+                                }
+                                match next_learning.record_auto_correction_with_meta(
+                                    &inner_ref.config.glossary,
+                                    &from,
+                                    &to,
+                                    observed_source,
+                                    now,
+                                    wall_ms,
+                                    DEFAULT_AUTO_PROMOTE_THRESHOLD,
+                                ) {
+                                    RecordAutoOutcome::Promoted => {
+                                        learning_dirty = true;
+                                        promoted_labels.push(format!("{from}→{to}"));
+                                    }
+                                    RecordAutoOutcome::Recorded => {
+                                        learning_dirty = true;
+                                        if first_suggestion.is_none() {
+                                            first_suggestion = Some((from, to));
+                                        }
+                                    }
+                                    RecordAutoOutcome::Conflicted => {
+                                        learning_dirty = true;
+                                    }
+                                    RecordAutoOutcome::AlreadyMapped
+                                    | RecordAutoOutcome::Rejected => {}
+                                }
                             }
-                            let promoted = inner.learning.record_correction(
-                                &from,
-                                &to,
-                                now,
-                                DEFAULT_AUTO_PROMOTE_THRESHOLD,
+
+                            let watch_scene = DaemonRuntime::resolve_scene_for_window(
+                                inner_ref.config.glossary.scene,
+                                inner_ref.config.glossary.auto_scene_enabled,
+                                inner_ref.start_window.as_ref(),
                             );
-                            learning_dirty = true;
-                            if promoted {
-                                inner
-                                    .config
-                                    .glossary
-                                    .aliases
-                                    .insert(from.clone(), to.clone());
-                                if !inner.config.glossary.terms.iter().any(|t| t == &to) {
-                                    inner.config.glossary.terms.push(to.clone());
+                            for (from, to) in ambiguous_pairs {
+                                let recorded = next_learning.record_ambiguous_candidate(
+                                    &inner_ref.config.glossary,
+                                    &from,
+                                    &to,
+                                    observed_source,
+                                    now,
+                                    wall_ms,
+                                );
+                                if recorded {
+                                    learning_dirty = true;
+                                    if !inner_ref.learning_load_failed && !inner_ref.learning.paused
+                                    {
+                                        let ctx_key = format!("{obs_key}:ctx:{from}->{to}");
+                                        inner_ref.context_prefs.observe_edit(
+                                            &pasted_text,
+                                            &edited,
+                                            &from,
+                                            &to,
+                                            watch_scene,
+                                            Some(&ctx_key),
+                                        );
+                                    }
                                 }
-                                promoted_labels.push(format!("{from}→{to}"));
-                                promoted_to_save.push((inner.config_path.clone(), from, to));
-                            } else if first_suggestion.is_none() {
-                                first_suggestion = Some((from, to));
                             }
-                        }
 
-                        for filler in removed_fillers {
-                            if inner
-                                .config
-                                .style
-                                .remove_fillers
-                                .iter()
-                                .any(|f| f == &filler)
-                            {
-                                continue;
-                            }
-                            learning_dirty = true;
-                            if inner
-                                .learning
-                                .record_removed_filler(&filler, DEFAULT_AUTO_PROMOTE_THRESHOLD)
-                                && inner.config.style.remove_fillers.len() < 20
-                            {
-                                inner.config.style.remove_fillers.push(filler);
-                                style_dirty = true;
-                            }
-                        }
-
-                        if style_candidate {
-                            let spoken = pasted_text.trim().to_owned();
-                            let polished = edited.trim().to_owned();
-                            let dup = inner
-                                .config
-                                .style
-                                .examples
-                                .iter()
-                                .any(|e| e.spoken == spoken || e.polished == polished);
-                            if !dup {
-                                if inner.config.style.examples.len() >= 5 {
-                                    inner.config.style.examples.remove(0);
-                                }
-                                inner
+                            for filler in removed_fillers {
+                                if inner_ref
                                     .config
                                     .style
-                                    .examples
-                                    .push(StyleExample { spoken, polished });
-                                style_dirty = true;
+                                    .remove_fillers
+                                    .iter()
+                                    .any(|f| f == &filler)
+                                {
+                                    continue;
+                                }
+                                if next_learning.observe_removed_filler(&filler) {
+                                    learning_dirty = true;
+                                }
+                            }
+
+                            for pref in layout_prefs {
+                                if next_learning.observe_layout_preference(pref) {
+                                    learning_dirty = true;
+                                }
+                            }
+
+                            if learning_dirty {
+                                watch_learning_update = Some(WatchLearningUpdate {
+                                    expected_gen,
+                                    next_store: next_learning,
+                                    promoted_labels,
+                                    first_suggestion,
+                                });
                             }
                         }
-
-                        if style_dirty && let Some(path) = inner.config_path.clone() {
-                            style_cfg_to_save = Some((path, inner.config.clone()));
-                        }
-                        if learning_dirty && let Some(path) = inner.learning_path.clone() {
-                            learning_to_save = Some((path, inner.learning.clone()));
-                        }
-                        if !promoted_labels.is_empty() {
-                            inner.dispatched_capsule_until_ms = None;
-                            inner.transient_notice = Some((
-                                format!("已自动记住：{}", promoted_labels.join("、")),
-                                now.saturating_add(3_500),
-                            ));
-                        } else if let Some((from, to)) = first_suggestion {
-                            inner.learn_suggestion =
-                                Some((from, to, now.saturating_add(LEARN_SUGGESTION_DURATION_MS)));
-                        }
-                        snap = self.build_ui_snapshot(&mut inner, now, self.current_rms());
                     }
                 }
             }
         }
-        if let Some((path, cfg)) = style_cfg_to_save {
-            let _ = save_config_to_toml_file(&path, &cfg);
-        }
-        for (cfg_path, from, to) in promoted_to_save {
-            if let Some(path) = cfg_path.as_deref() {
-                let _ = upsert_glossary_in_toml_file(path, Some((&from, &to)), Some(&to));
+        if let Some(WatchLearningUpdate {
+            expected_gen,
+            next_store,
+            promoted_labels,
+            first_suggestion,
+        }) = watch_learning_update
+        {
+            match self.commit_learning_update(expected_gen, next_store) {
+                Ok(true) => {
+                    let mut inner = self.inner.lock().unwrap();
+                    if !promoted_labels.is_empty() {
+                        inner.dispatched_capsule_until_ms = None;
+                        inner.transient_notice = Some((
+                            format!("已自动记住：{}", promoted_labels.join("、")),
+                            now.saturating_add(3_500),
+                        ));
+                    } else if let Some((from, to)) = first_suggestion {
+                        inner.learn_suggestion =
+                            Some((from, to, now.saturating_add(LEARN_SUGGESTION_DURATION_MS)));
+                    }
+                    snap = self.build_ui_snapshot(&mut inner, now, self.current_rms());
+                }
+                Ok(false) => {
+                    // Concurrent reload/pause/clear/revoke superseded this snapshot; do not overwrite or notify.
+                }
+                Err(_) => {
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.dispatched_capsule_until_ms = None;
+                    inner.transient_notice = Some((
+                        "自动学习写入失败".to_owned(),
+                        now.saturating_add(NOTICE_DURATION_MS),
+                    ));
+                    snap = self.build_ui_snapshot(&mut inner, now, self.current_rms());
+                }
             }
-        }
-        if let Some((path, store)) = learning_to_save {
-            let _ = store.save_atomic(&path);
         }
 
         self.emit_snapshot(snap);
@@ -645,6 +738,7 @@ impl DaemonRuntime {
                     inner.draft_initial_candidate = None;
                     inner.draft_custom_hint = None;
                     inner.draft_is_quick_ask = false;
+                    inner.dispatched_capsule_until_ms = None;
                     if !matches!(
                         inner.active_command,
                         Some((_, CommandContext::DraftEdit(_)))
@@ -1028,7 +1122,7 @@ impl DaemonRuntime {
                 return;
             }
 
-            let (asr_engine, _) = rt.current_asr_engine();
+            let (asr_engine, _, engine_hotwords) = rt.current_asr_engine_with_hotwords();
             let asr_text = match asr_engine.transcribe(&trimmed.samples) {
                 Ok(text) => text,
                 Err(_) => {
@@ -1069,7 +1163,11 @@ impl DaemonRuntime {
             let (
                 active_command,
                 draft_edit_base_text,
+                manual_glossary,
                 glossary,
+                learning_snap,
+                context_prefs_snap,
+                scene,
                 style,
                 polish,
                 polish_is_loopback,
@@ -1104,10 +1202,19 @@ impl DaemonRuntime {
                     .polish
                     .as_ref()
                     .is_none_or(|p| p.is_loopback_endpoint());
+                let scene = DaemonRuntime::resolve_scene_for_window(
+                    inner.config.glossary.scene,
+                    inner.config.glossary.auto_scene_enabled,
+                    inner.start_window.as_ref(),
+                );
                 (
                     cmd_ctx,
                     edit_text,
                     inner.config.glossary.clone(),
+                    inner.learning.effective_glossary(&inner.config.glossary),
+                    inner.learning.clone(),
+                    inner.context_prefs.clone(),
+                    scene,
                     inner.config.style.clone(),
                     inner.polish.clone(),
                     is_loopback,
@@ -1179,6 +1286,12 @@ impl DaemonRuntime {
                         // Preserve original_text (for Tab) and delivery_attempts (at-most-once auto paste).
                         updated.candidate_text = revised_text;
                         updated.risk = revised_risk;
+                        updated.polish_status = Some(if updated.candidate_text != base_text {
+                            miaotype_core::PolishStatus::Polished
+                        } else {
+                            miaotype_core::PolishStatus::Unchanged
+                        });
+                        updated.degrade_reason = None;
                         updated.showing_original = false;
                         updated.editing = false;
                         inner.state_machine.restore_pending_draft(updated, done_now);
@@ -1328,15 +1441,51 @@ impl DaemonRuntime {
                 return;
             }
 
-            let pipeline = run_pipeline_with_options(
-                &asr_text,
-                &glossary,
-                polish.as_deref(),
-                &style,
-                polish_is_loopback,
-            );
+            let polish_started_ms = rt.now_ms();
+            let hotword_echo_suspected =
+                miaotype_core::detect_hotword_list_echo(&asr_text, &engine_hotwords);
+            // Short-circuit BEFORE calling any polish provider (especially remote) when
+            // ASR output looks like a verbatim/near-verbatim echo of the loaded hotword list.
+            let pipeline = if hotword_echo_suspected {
+                miaotype_core::PipelineResult {
+                    original_text: asr_text.clone(),
+                    manual_baseline_text: asr_text.clone(),
+                    layer1_text: asr_text.clone(),
+                    candidate_text: asr_text.clone(),
+                    matched_terms: Vec::new(),
+                    applied_aliases: 0,
+                    scene,
+                    polish_status: miaotype_core::PolishStatus::Disabled,
+                    degrade_reason: None,
+                    risk: RiskAssessment::Flagged(vec![
+                        miaotype_core::RiskFinding::custom_warning(
+                            miaotype_core::RiskKind::IdentifierChanged,
+                            "疑似热词表回显 · 已跳过整理与自动投递，请核对或查看原文",
+                        ),
+                    ]),
+                    disambiguations: Vec::new(),
+                }
+            } else {
+                run_pipeline_with_context_prefs(
+                    &asr_text,
+                    &manual_glossary,
+                    &glossary,
+                    Some(&learning_snap),
+                    Some(&context_prefs_snap),
+                    scene,
+                    polish.as_deref(),
+                    &style,
+                    polish_is_loopback,
+                )
+            };
+            let polish_elapsed_ms = rt.now_ms().saturating_sub(polish_started_ms);
+            let has_disambiguations = !pipeline.disambiguations.is_empty();
             let mut delivery_plan = rt.delivery.evaluate_preconditions(
-                quick_paste_enabled,
+                if hotword_echo_suspected || has_disambiguations {
+                    false
+                } else {
+                    quick_paste_enabled
+                },
                 window_level_paste,
                 start_window.as_ref(),
             );
@@ -1371,7 +1520,7 @@ impl DaemonRuntime {
             let candidate_chars = pipeline.candidate_text.chars().count() as u64;
             let has_candidate = !pipeline.candidate_text.trim().is_empty();
             let paste_ready = rt.delivery.probe_capabilities().quick_paste_ready;
-            let (paste_cmd, stats_to_save, snap) = {
+            let (paste_cmd, stats_to_save, term_usage_update, snap) = {
                 let mut inner = rt.inner.lock().unwrap();
                 inner.paste_trigger_ready = paste_ready;
                 let actions = inner.state_machine.handle(Event::ProcessingCompleted {
@@ -1401,6 +1550,12 @@ impl DaemonRuntime {
                     inner
                         .stats
                         .record_dictation(&today, candidate_chars, audio_ms);
+                    if !hotword_echo_suspected {
+                        inner.stats.record_polish_outcome(
+                            pipeline.polish_status.reason_code(),
+                            polish_elapsed_ms,
+                        );
+                    }
                     inner
                         .stats_path
                         .clone()
@@ -1408,11 +1563,51 @@ impl DaemonRuntime {
                 } else {
                     None
                 };
+                let mut term_usage_update = None;
+                if completed_valid {
+                    // Attach polish status & P1.1 metadata directly to the draft (pending or
+                    // delivering) so they survive into `recent_draft` and delivery fallbacks.
+                    inner.state_machine.set_draft_polish_status(
+                        session_id,
+                        if hotword_echo_suspected {
+                            None
+                        } else {
+                            Some(pipeline.polish_status)
+                        },
+                    );
+                    inner.state_machine.set_draft_p11_meta(
+                        session_id,
+                        pipeline.manual_baseline_text,
+                        pipeline.disambiguations,
+                    );
+                    inner
+                        .state_machine
+                        .set_draft_hotword_echo(session_id, hotword_echo_suspected);
+                    if !hotword_echo_suspected
+                        && !pipeline.matched_terms.is_empty()
+                        && !inner.learning.paused
+                        && !inner.learning_load_failed
+                    {
+                        let wall_ms = unix_now_ms();
+                        let expected_gen = inner.learning_gen;
+                        let mut next_learning = inner.learning.clone();
+                        for term in &pipeline.matched_terms {
+                            next_learning.record_term_hit(term, wall_ms);
+                        }
+                        term_usage_update = Some((expected_gen, next_learning));
+                    }
+                }
                 if completed_valid && let Some(draft) = inner.state_machine.pending_draft() {
                     inner.draft_initial_candidate = Some(draft.candidate_text.clone());
-                    inner.draft_custom_hint = None;
+                    inner.draft_custom_hint = if hotword_echo_suspected {
+                        Some("疑似热词表回显 · 已跳过整理与自动投递，请查看原文".to_owned())
+                    } else if has_disambiguations && quick_paste_enabled {
+                        Some("存在易混词建议 · 已暂停自动投递，请点选或手动取用".to_owned())
+                    } else {
+                        None
+                    };
                     inner.draft_is_quick_ask = false;
-                    if inner.config.auto_expand_draft && !hide_body {
+                    if (inner.config.auto_expand_draft || hotword_echo_suspected) && !hide_body {
                         inner.expanded = true;
                         let _ = inner.state_machine.handle(Event::DraftSetEditing {
                             now_ms: done_now,
@@ -1424,13 +1619,19 @@ impl DaemonRuntime {
                 (
                     paste_cmd,
                     stats_to_save,
+                    term_usage_update,
                     rt.build_ui_snapshot(&mut inner, done_now, 0.0),
                 )
             };
-            rt.emit_snapshot(snap);
+            // Persist `term_usage` BEFORE emitting the draft snapshot so `learning_gen` is
+            // already settled before any user Copy/Paste/Edit action can snapshot it.
+            if let Some((expected_gen, next_learning)) = term_usage_update {
+                let _ = rt.commit_learning_update(expected_gen, next_learning);
+            }
             if let Some((path, snapshot)) = stats_to_save {
                 let _ = snapshot.save_to_file_atomic(&path);
             }
+            rt.emit_snapshot(snap);
 
             if let Some((sid, text)) = paste_cmd {
                 // Re-verify session, lock state, target window, and clipboard fingerprint
@@ -1517,6 +1718,7 @@ impl DaemonRuntime {
                             Some(fin_now.saturating_add(DISPATCHED_CAPSULE_DURATION_MS));
                         let atspi_enabled = inner.config.features.atspi_inplace_learn_enabled;
                         if (clipboard_learn_enabled || atspi_enabled)
+                            && !inner.learning.paused
                             && !rt.lock_state.is_blocking()
                         {
                             let wid = inner.next_watch_id;
@@ -1533,6 +1735,15 @@ impl DaemonRuntime {
                                 tick_counter: 0,
                             });
                         }
+                    }
+                    if accepted
+                        && matches!(
+                            outcome,
+                            miaotype_core::DeliveryOutcome::Unknown(_)
+                                | miaotype_core::DeliveryOutcome::NotSent(_)
+                        )
+                    {
+                        inner.dispatched_capsule_until_ms = None;
                     }
                     if accepted && inner.state_machine.phase() == SessionPhase::Idle {
                         inner.start_window = None;

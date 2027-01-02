@@ -30,7 +30,7 @@ fn bounded_probe<T: Send + 'static>(probe: impl FnOnce() -> T + Send + 'static) 
     rx.recv_timeout(std::time::Duration::from_millis(1500)).ok()
 }
 
-fn query_lock_screen_state_readonly() -> LockScreenState {
+pub fn query_lock_screen_state_readonly() -> LockScreenState {
     let Ok(conn) = zbus::blocking::connection::Builder::system().and_then(|b| {
         b.method_timeout(std::time::Duration::from_millis(500))
             .build()

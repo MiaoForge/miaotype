@@ -8,9 +8,9 @@ use crate::types::{
     DISPATCHED_CAPSULE_DURATION_MS, DraftCapabilities, NOTICE_DURATION_MS, RuntimeInner,
 };
 use miaotype_core::{
-    Action, Config, DEFAULT_AUTO_PROMOTE_THRESHOLD, Event, Notice, SessionPhase, StyleExample,
-    extract_learned_aliases, extract_removed_fillers, is_safe_auto_style_example,
-    save_config_to_toml_file, upsert_glossary_in_toml_file,
+    Action, AutoAliasDecision, Config, DEFAULT_AUTO_PROMOTE_THRESHOLD, EditCategory, Event,
+    LearningSource, LearningStore, Notice, RecordAutoOutcome, SessionPhase, classify_edit_changes,
+    find_intra_batch_conflicts, normalize_learning_key, unix_now_ms, upsert_glossary_in_toml_file,
 };
 use miaotype_ipc::IpcResponse;
 
@@ -100,6 +100,7 @@ impl DaemonRuntime {
                 inner.draft_custom_hint = None;
                 inner.draft_is_quick_ask = false;
                 inner.last_draft_edit_undo = None;
+                inner.dispatched_capsule_until_ms = None;
                 apply_notice_actions(&mut inner, &actions, now);
                 let status = inner.state_machine.snapshot(now);
                 let snap = self.build_ui_snapshot(&mut inner, now, 0.0);
@@ -128,8 +129,12 @@ impl DaemonRuntime {
         };
         let copy_res = self.delivery.copy_to_clipboard(&text);
         let now = self.now_ms();
-        let (persist, snap) = {
+        let (mut persist, snap) = {
             let mut inner = self.inner.lock().unwrap();
+            let draft_obs_key = inner
+                .state_machine
+                .pending_draft()
+                .map(|d| format!("draft:{}:{}", d.session_id.0, d.draft_revision));
             let ev = if copy_res.is_ok() {
                 Event::DraftCopyFullSucceeded { now_ms: now }
             } else {
@@ -146,17 +151,47 @@ impl DaemonRuntime {
                 inner.draft_is_quick_ask = false;
                 inner.last_draft_edit_undo = None;
                 if !is_quick_ask && let Some(init) = initial {
-                    persist = apply_draft_completion_learning(&mut inner, &init, &text, now);
+                    persist = apply_draft_completion_learning(
+                        &mut inner,
+                        &init,
+                        &text,
+                        now,
+                        draft_obs_key.as_deref(),
+                    );
                 }
             }
             apply_notice_actions(&mut inner, &actions, now);
-            if let Some(msg) = &persist.notice_override {
-                inner.dispatched_capsule_until_ms = None;
-                inner.transient_notice = Some((msg.clone(), now.saturating_add(3_500)));
-            }
             (persist, self.build_ui_snapshot(&mut inner, now, 0.0))
         };
-        persist.flush_to_disk();
+        let failed = match persist.learning_update {
+            Some((expected_gen, next_store)) => {
+                match self.commit_learning_update(expected_gen, next_store) {
+                    Ok(true) => false,
+                    Ok(false) => {
+                        persist.notice_override = None;
+                        false
+                    }
+                    Err(_) => true,
+                }
+            }
+            None => false,
+        };
+        let snap = if failed {
+            let mut inner = self.inner.lock().unwrap();
+            inner.dispatched_capsule_until_ms = None;
+            inner.transient_notice = Some((
+                "自动学习写入失败".to_owned(),
+                now.saturating_add(NOTICE_DURATION_MS),
+            ));
+            self.build_ui_snapshot(&mut inner, now, 0.0)
+        } else if let Some(msg) = persist.notice_override {
+            let mut inner = self.inner.lock().unwrap();
+            inner.dispatched_capsule_until_ms = None;
+            inner.transient_notice = Some((msg, now.saturating_add(3_500)));
+            self.build_ui_snapshot(&mut inner, now, 0.0)
+        } else {
+            snap
+        };
         self.emit_snapshot(snap);
     }
 
@@ -180,6 +215,9 @@ impl DaemonRuntime {
             let from_pill = inner.learn_suggestion.take().is_some();
             (inner.config_path.clone(), from_pill)
         };
+
+        // Manual additions supersede identical auto rules and freeze conflicting auto rules.
+        self.reconcile_learning_with_manual_glossary();
 
         let persist_err = if let Some(path) = config_path.as_deref() {
             upsert_glossary_in_toml_file(path, Some((from_clean, to_clean)), Some(to_clean)).err()
@@ -222,20 +260,38 @@ impl DaemonRuntime {
             }
         };
         let now = self.now_ms();
-        let (status, snap) = {
+        let (status, reload_asr, snap) = {
             let mut inner = self.inner.lock().unwrap();
+            let next_hotwords = miaotype_core::select_hotwords(
+                &cfg.glossary,
+                Some(&inner.learning),
+                cfg.glossary.scene,
+                None,
+                cfg.glossary.hotword_budget,
+            );
+            let hotwords_changed = inner.last_asr_hotwords != next_hotwords;
             inner.config.glossary = cfg.glossary;
+            inner.last_asr_hotwords = next_hotwords.clone();
+            let reload_asr = if hotwords_changed && self.asr_loader.is_some() {
+                Some((inner.config.clone(), next_hotwords))
+            } else {
+                None
+            };
             let status = inner.state_machine.snapshot(now);
             let snap = if inner.expanded {
                 Some(self.build_ui_snapshot(&mut inner, now, self.current_rms()))
             } else {
                 None
             };
-            (status, snap)
+            (status, reload_asr, snap)
         };
         if let Some(s) = snap {
             self.emit_snapshot(s);
         }
+        if let Some((full_cfg, hotwords)) = reload_asr {
+            self.spawn_asr_reload(full_cfg, hotwords);
+        }
+        self.reconcile_learning_with_manual_glossary();
         IpcResponse {
             asr_ready: None,
             ok: true,
@@ -342,8 +398,13 @@ impl DaemonRuntime {
                 self.delivery.attempt_single_paste(&text)
             };
             let done_now = self.now_ms();
-            let (persist, final_notice, final_status, final_snap) = {
+            let (mut persist, final_notice, final_status, final_snap) = {
                 let mut inner = self.inner.lock().unwrap();
+                let draft_rev = inner
+                    .state_machine
+                    .pending_draft()
+                    .map(|d| d.draft_revision)
+                    .unwrap_or(0);
                 let done_actions = inner.state_machine.handle(Event::DeliveryFinished {
                     session_id,
                     now_ms: done_now,
@@ -356,8 +417,14 @@ impl DaemonRuntime {
                     if !inner.draft_is_quick_ask
                         && let Some(init) = inner.draft_initial_candidate.take()
                     {
-                        persist =
-                            apply_draft_completion_learning(&mut inner, &init, &text, done_now);
+                        let obs_key = format!("draft:{}:{}", session_id.0, draft_rev);
+                        persist = apply_draft_completion_learning(
+                            &mut inner,
+                            &init,
+                            &text,
+                            done_now,
+                            Some(&obs_key),
+                        );
                     }
                 } else if explicit_user_paste
                     && let miaotype_core::DeliveryOutcome::NotSent(reason) = outcome
@@ -377,11 +444,6 @@ impl DaemonRuntime {
                     inner.last_draft_edit_undo = None;
                 }
                 apply_notice_actions(&mut inner, &done_actions, done_now);
-                if let Some(msg) = &persist.notice_override {
-                    // Ensure the learned-word confirmation is visible instead of hidden by the dispatched pill.
-                    inner.dispatched_capsule_until_ms = None;
-                    inner.transient_notice = Some((msg.clone(), done_now.saturating_add(3_500)));
-                }
                 let final_notice = done_actions.iter().find_map(|a| match a {
                     Action::Notify(n) => Some(*n),
                     _ => None,
@@ -393,7 +455,36 @@ impl DaemonRuntime {
                     self.build_ui_snapshot(&mut inner, done_now, 0.0),
                 )
             };
-            persist.flush_to_disk();
+            let failed = match persist.learning_update {
+                Some((expected_gen, next_store)) => {
+                    match self.commit_learning_update(expected_gen, next_store) {
+                        Ok(true) => false,
+                        Ok(false) => {
+                            persist.notice_override = None;
+                            false
+                        }
+                        Err(_) => true,
+                    }
+                }
+                None => false,
+            };
+            let final_snap = if failed {
+                let mut inner = self.inner.lock().unwrap();
+                inner.dispatched_capsule_until_ms = None;
+                inner.transient_notice = Some((
+                    "自动学习写入失败".to_owned(),
+                    done_now.saturating_add(NOTICE_DURATION_MS),
+                ));
+                self.build_ui_snapshot(&mut inner, done_now, 0.0)
+            } else if let Some(msg) = persist.notice_override {
+                let mut inner = self.inner.lock().unwrap();
+                // Ensure the learned-word confirmation is visible instead of hidden by the dispatched pill.
+                inner.dispatched_capsule_until_ms = None;
+                inner.transient_notice = Some((msg, done_now.saturating_add(3_500)));
+                self.build_ui_snapshot(&mut inner, done_now, 0.0)
+            } else {
+                final_snap
+            };
             self.emit_snapshot(final_snap);
             return match final_notice {
                 Some(n) => IpcResponse::ok_notice(n, Some(final_status)),
@@ -498,70 +589,287 @@ pub(crate) fn explicit_paste_blocked_feedback(
 
 #[derive(Default)]
 struct DraftLearnPersist {
-    glossary_upserts: Vec<(Option<std::path::PathBuf>, String, String)>,
-    style_cfg_save: Option<(std::path::PathBuf, Config)>,
-    learning_save: Option<(std::path::PathBuf, miaotype_core::LearningStore)>,
+    learning_update: Option<(u64, LearningStore)>,
     notice_override: Option<String>,
 }
 
-impl DraftLearnPersist {
-    fn flush_to_disk(self) {
-        if let Some((path, cfg)) = self.style_cfg_save {
-            let _ = save_config_to_toml_file(&path, &cfg);
-        }
-        for (cfg_path, from, to) in self.glossary_upserts {
-            if let Some(path) = cfg_path.as_deref() {
-                let _ = upsert_glossary_in_toml_file(path, Some((&from, &to)), Some(&to));
-            }
-        }
-        if let Some((path, store)) = self.learning_save {
-            let _ = store.save_atomic(&path);
-        }
+/// Automatically observe deliberate edits made inside the draft bar when the user
+/// accepts the draft via Copy or Paste. Uses the unified [`DEFAULT_AUTO_PROMOTE_THRESHOLD`]
+/// (2 observations) and deduplicates the same normalized pair within one edit.
+///
+/// Stores ALL automatic rules and filler counts strictly inside `learning.json` —
+/// NEVER mutates manual `config.toml` and NEVER saves full-sentence style examples.
+fn resolve_pending_disambig_clicks(
+    inner: &mut RuntimeInner,
+    next_learning: &mut LearningStore,
+    final_text: &str,
+) -> bool {
+    let pending_clicks = std::mem::take(&mut inner.pending_disambig_clicks);
+    if pending_clicks.is_empty()
+        || inner.learning.paused
+        || inner.learning_load_failed
+        || miaotype_core::is_sensitive_text(final_text)
+    {
+        return false;
     }
+    let mut dirty = false;
+    for click in pending_clicks {
+        let dedup_key = format!(
+            "confirm:{:?}:{}:{}:{}:{}",
+            click.session_id,
+            click.byte_start,
+            click.from,
+            click.chosen_to,
+            click.scene.as_str()
+        );
+        if !inner.mark_learning_event_seen(&dedup_key) {
+            continue;
+        }
+        let pre_prefix = &click.pre_click_text[..click.byte_start.min(click.pre_click_text.len())];
+        let pre_suffix = &click.pre_click_text[click.byte_end.min(click.pre_click_text.len())..];
+        // Strictly require exact prefix/suffix alignment around the clicked span;
+        // NEVER guess with global `.contains()` after a sentence rewrite.
+        let Some(outcome_replacement) = final_text
+            .strip_prefix(pre_prefix)
+            .and_then(|rest| rest.strip_suffix(pre_suffix))
+        else {
+            continue;
+        };
+        if outcome_replacement == click.chosen_to {
+            if next_learning.record_scene_disambig_confirm(
+                &inner.config.glossary,
+                &click.from,
+                &click.chosen_to,
+                click.scene,
+            ) {
+                dirty = true;
+            }
+            let ctx_key = format!("{dedup_key}:ctx");
+            inner.context_prefs.observe_occurrence(
+                &click.pre_click_text,
+                click.byte_start,
+                click.byte_end,
+                &click.from,
+                &click.chosen_to,
+                click.scene,
+                Some(&ctx_key),
+            );
+        } else if outcome_replacement == click.from {
+            // User explicitly reverted clicked A back to original word: weaken
+            // scene preference AND clear ephemeral context cache for `(from, A)`.
+            if next_learning.weaken_scene_disambig_confirm(
+                &click.from,
+                &click.chosen_to,
+                click.scene,
+            ) {
+                dirty = true;
+            }
+            inner
+                .context_prefs
+                .remove_pair(&click.from, &click.chosen_to);
+        } else if click
+            .all_candidates
+            .iter()
+            .any(|c| c == outcome_replacement)
+            && !miaotype_core::is_sensitive_text(outcome_replacement)
+        {
+            // User explicitly switched clicked A to another EXISTING legal candidate B:
+            // weaken A & drop A's ephemeral clues, then confirm ONLY final B!
+            if next_learning.weaken_scene_disambig_confirm(
+                &click.from,
+                &click.chosen_to,
+                click.scene,
+            ) {
+                dirty = true;
+            }
+            inner
+                .context_prefs
+                .remove_pair(&click.from, &click.chosen_to);
+            if next_learning.record_scene_disambig_confirm(
+                &inner.config.glossary,
+                &click.from,
+                outcome_replacement,
+                click.scene,
+            ) {
+                dirty = true;
+            }
+            let ctx_key = format!("{dedup_key}:ctx:{outcome_replacement}");
+            inner.context_prefs.observe_occurrence(
+                &click.pre_click_text,
+                click.byte_start,
+                click.byte_end,
+                &click.from,
+                outcome_replacement,
+                click.scene,
+                Some(&ctx_key),
+            );
+        }
+        // Arbitrary free-text rewrites (neither chosen_to, from, nor an existing legal
+        // candidate) are strictly ignored so temporary notes NEVER enter scene stats.
+    }
+    dirty
 }
 
-/// Automatically learn deliberate edits made inside the draft bar when the user
-/// accepts the draft via Copy or Paste (immediately learns word corrections into
-/// the glossary, counts removed fillers, and records safe style examples).
 fn apply_draft_completion_learning(
     inner: &mut RuntimeInner,
     initial: &str,
     final_text: &str,
     now_ms: u64,
+    obs_key: Option<&str>,
 ) -> DraftLearnPersist {
     let mut persist = DraftLearnPersist::default();
-    if initial == final_text {
+    if inner.learning.paused {
+        inner.pending_disambig_clicks.clear();
         return persist;
     }
 
-    let pairs = extract_learned_aliases(initial, final_text);
-    let removed_fillers = extract_removed_fillers(initial, final_text);
-    let style_candidate = is_safe_auto_style_example(initial, final_text);
+    let expected_gen = inner.learning_gen;
+    let mut next_learning = inner.learning.clone();
+    // Always resolve pending click feedback even when `initial == final_text`
+    // (e.g. `sol` -> click `soul` -> revert to `sol` -> `CopyFull`).
+    let mut learning_dirty = resolve_pending_disambig_clicks(inner, &mut next_learning, final_text);
 
+    if initial == final_text {
+        if learning_dirty {
+            persist.learning_update = Some((expected_gen, next_learning));
+        }
+        return persist;
+    }
+
+    let categories = classify_edit_changes(initial, final_text, &inner.config.glossary, false);
+    if categories.is_empty()
+        || categories
+            .iter()
+            .any(|c| matches!(c, EditCategory::SkippedSensitive))
+    {
+        if learning_dirty {
+            persist.learning_update = Some((expected_gen, next_learning));
+        }
+        return persist;
+    }
+
+    let mut pairs = Vec::new();
+    let mut ambiguous_pairs = Vec::new();
+    let mut removed_fillers = Vec::new();
+    let mut layout_prefs = Vec::new();
+    for cat in categories {
+        match cat {
+            EditCategory::SpellingCorrection { from, to } => pairs.push((from, to)),
+            EditCategory::AmbiguousCandidate { from, to } => ambiguous_pairs.push((from, to)),
+            EditCategory::FillerStat(f) => removed_fillers.push(f),
+            EditCategory::LayoutPreference(p) => layout_prefs.push(p),
+            EditCategory::SkippedSensitive
+            | EditCategory::SkippedMeaningChange
+            | EditCategory::SkippedUnalignable => {}
+        }
+    }
+    if pairs.is_empty()
+        && ambiguous_pairs.is_empty()
+        && removed_fillers.is_empty()
+        && layout_prefs.is_empty()
+    {
+        if learning_dirty {
+            persist.learning_update = Some((expected_gen, next_learning));
+        }
+        return persist;
+    }
+
+    if let Some(key) = obs_key
+        && !inner.mark_learning_event_seen(key)
+    {
+        if learning_dirty {
+            persist.learning_update = Some((expected_gen, next_learning));
+        }
+        return persist;
+    }
+    let wall_ms = unix_now_ms();
+
+    let safe_batch: Vec<(String, String)> = pairs
+        .iter()
+        .filter(|(f, t)| {
+            matches!(
+                next_learning.check_auto_alias(&inner.config.glossary, f, t),
+                AutoAliasDecision::Allow | AutoAliasDecision::Conflict
+            )
+        })
+        .cloned()
+        .collect();
+    let batch_conflicts = find_intra_batch_conflicts(&safe_batch);
+
+    let mut seen_pairs = std::collections::BTreeSet::new();
     let mut learned_labels = Vec::new();
-    let mut learning_dirty = false;
-    let mut style_dirty = false;
 
     for (from, to) in pairs {
-        let already_mapped =
-            inner.config.glossary.aliases.get(&from).map(String::as_str) == Some(to.as_str());
-        if already_mapped || inner.learning.is_ignored(&from, &to) {
+        let nf = normalize_learning_key(&from);
+        let dedup_key = (nf.clone(), to.trim().to_owned());
+        // Skip pairs explicitly clicked OR invalidated by revoke/ignore/clear during
+        // this draft session so `CopyFull` never resurrects or double-counts them.
+        if inner.clicked_disambig_pairs.contains(&dedup_key) {
             continue;
         }
-        inner
-            .config
-            .glossary
-            .aliases
-            .insert(from.clone(), to.clone());
-        if !inner.config.glossary.terms.iter().any(|t| t == &to) {
-            inner.config.glossary.terms.push(to.clone());
+        if !seen_pairs.insert(dedup_key) {
+            continue;
         }
-        inner.learning.record_term_hit(&to, now_ms);
-        learning_dirty = true;
-        learned_labels.push(format!("{from}→{to}"));
-        persist
-            .glossary_upserts
-            .push((inner.config_path.clone(), from, to));
+        if batch_conflicts.contains(&nf) {
+            if next_learning.block_source(&from) {
+                learning_dirty = true;
+            }
+            continue;
+        }
+        match next_learning.record_auto_correction_with_meta(
+            &inner.config.glossary,
+            &from,
+            &to,
+            LearningSource::DraftEdit,
+            now_ms,
+            wall_ms,
+            DEFAULT_AUTO_PROMOTE_THRESHOLD,
+        ) {
+            RecordAutoOutcome::Promoted => {
+                learning_dirty = true;
+                learned_labels.push(format!("{from}→{to}"));
+            }
+            RecordAutoOutcome::Recorded | RecordAutoOutcome::Conflicted => {
+                learning_dirty = true;
+            }
+            RecordAutoOutcome::AlreadyMapped | RecordAutoOutcome::Rejected => {}
+        }
+    }
+
+    let scene = DaemonRuntime::resolve_scene_for_window(
+        inner.config.glossary.scene,
+        inner.config.glossary.auto_scene_enabled,
+        inner.start_window.as_ref(),
+    );
+    for (from, to) in ambiguous_pairs {
+        let pair_key = (normalize_learning_key(&from), to.trim().to_owned());
+        // Skip pairs explicitly clicked OR invalidated by revoke/ignore/clear during
+        // this draft session so `CopyFull` never resurrects or double-counts them.
+        if inner.clicked_disambig_pairs.contains(&pair_key) {
+            continue;
+        }
+        let recorded = next_learning.record_ambiguous_candidate(
+            &inner.config.glossary,
+            &from,
+            &to,
+            LearningSource::DraftEdit,
+            now_ms,
+            wall_ms,
+        );
+        if recorded {
+            learning_dirty = true;
+            if !inner.learning_load_failed {
+                let ctx_key = obs_key.map(|k| format!("{k}:ctx:{from}->{to}"));
+                inner.context_prefs.observe_edit(
+                    initial,
+                    final_text,
+                    &from,
+                    &to,
+                    scene,
+                    ctx_key.as_deref(),
+                );
+            }
+        }
     }
 
     for filler in removed_fillers {
@@ -574,44 +882,19 @@ fn apply_draft_completion_learning(
         {
             continue;
         }
-        learning_dirty = true;
-        if inner
-            .learning
-            .record_removed_filler(&filler, DEFAULT_AUTO_PROMOTE_THRESHOLD)
-            && inner.config.style.remove_fillers.len() < 20
-        {
-            inner.config.style.remove_fillers.push(filler);
-            style_dirty = true;
+        if next_learning.observe_removed_filler(&filler) {
+            learning_dirty = true;
         }
     }
 
-    if style_candidate {
-        let spoken = initial.trim().to_owned();
-        let polished = final_text.trim().to_owned();
-        let dup = inner
-            .config
-            .style
-            .examples
-            .iter()
-            .any(|e| e.spoken == spoken || e.polished == polished);
-        if !dup {
-            if inner.config.style.examples.len() >= 5 {
-                inner.config.style.examples.remove(0);
-            }
-            inner
-                .config
-                .style
-                .examples
-                .push(StyleExample { spoken, polished });
-            style_dirty = true;
+    for pref in layout_prefs {
+        if next_learning.observe_layout_preference(pref) {
+            learning_dirty = true;
         }
     }
 
-    if style_dirty && let Some(path) = inner.config_path.clone() {
-        persist.style_cfg_save = Some((path, inner.config.clone()));
-    }
-    if learning_dirty && let Some(path) = inner.learning_path.clone() {
-        persist.learning_save = Some((path, inner.learning.clone()));
+    if learning_dirty {
+        persist.learning_update = Some((expected_gen, next_learning));
     }
     if !learned_labels.is_empty() {
         persist.notice_override = Some(format!("已记住词表：{}", learned_labels.join("、")));

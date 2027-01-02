@@ -84,8 +84,10 @@ impl OverlayFrame {
             }
             (
                 ExpandedDraftBar {
+                    draft_revision,
                     capabilities: c,
                     suggested_alias,
+                    disambiguations,
                     ..
                 },
                 action,
@@ -98,6 +100,31 @@ impl OverlayFrame {
                 LearnAlias { from, to } => suggested_alias
                     .as_ref()
                     .is_some_and(|(f, t)| f == from && t == to),
+                ApplyDisambiguation {
+                    draft_revision: req_rev,
+                    byte_start,
+                    byte_end,
+                    original,
+                    replacement,
+                } => {
+                    *req_rev == *draft_revision
+                        && disambiguations.iter().any(|opt| {
+                            opt.byte_start == *byte_start
+                                && opt.byte_end == *byte_end
+                                && opt.original == *original
+                                && opt.candidates.iter().any(|cand| cand == replacement)
+                        })
+                }
+                RepolishDraft {
+                    draft_revision: req_rev,
+                    ..
+                }
+                | CancelRepolish {
+                    draft_revision: req_rev,
+                }
+                | UndoRepolish {
+                    draft_revision: req_rev,
+                } => *req_rev == *draft_revision,
                 _ => false,
             },
             _ => false,
@@ -135,12 +162,18 @@ mod revision_tests {
         let draft = |seq, text: &str, showing_original| OverlayFrame {
             seq,
             snapshot: UiSnapshot::ExpandedDraftBar {
+                draft_revision: 1,
                 text: text.into(),
                 original_text: "original".into(),
                 showing_original,
                 risk_summaries: vec![],
                 pending_hint: None,
+                polish_status: None,
                 suggested_alias: None,
+                disambiguations: vec![],
+                repolish_busy: false,
+                can_undo_repolish: false,
+                repolish_remote_warning: false,
                 remaining_ttl_secs: 60 - seq,
                 editing: true,
                 delivery_attempts: 0,

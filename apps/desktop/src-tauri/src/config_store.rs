@@ -39,6 +39,13 @@ const KNOWN_TABLE_KEYS: &[(&str, &[&str])] = &[
             "conciseness",
             "tone",
             "semantic_formatting",
+            "preset",
+            "clean_fillers",
+            "dedupe_repetition",
+            "allow_reorder",
+            "merge_self_corrections",
+            "auto_lists",
+            "auto_paragraphs",
             "custom_prompt",
             "remove_fillers",
             "keep_words",
@@ -68,7 +75,16 @@ const KNOWN_TABLE_KEYS: &[(&str, &[&str])] = &[
             "allow_remote",
         ],
     ),
-    ("glossary", &["terms", "aliases"]),
+    (
+        "glossary",
+        &[
+            "terms",
+            "aliases",
+            "scene",
+            "auto_scene_enabled",
+            "hotword_budget",
+        ],
+    ),
 ];
 
 pub fn resolve_config_path() -> Option<PathBuf> {
@@ -244,7 +260,9 @@ fn apply_patch_to_doc(doc: &mut DocumentMut, patch: &SettingsPatchDto) -> Result
         let c_str = match patch.style.conciseness {
             miaotype_core::Conciseness::Verbatim => "verbatim",
             miaotype_core::Conciseness::Light => "light",
+            miaotype_core::Conciseness::Natural => "natural",
             miaotype_core::Conciseness::Concise => "concise",
+            miaotype_core::Conciseness::Structured => "structured",
         };
         let t_str = match patch.style.tone {
             miaotype_core::Tone::Casual => "casual",
@@ -254,6 +272,28 @@ fn apply_patch_to_doc(doc: &mut DocumentMut, patch: &SettingsPatchDto) -> Result
         style["conciseness"] = value(c_str);
         style["tone"] = value(t_str);
         style["semantic_formatting"] = value(patch.style.semantic_formatting);
+        match patch.style.preset {
+            miaotype_core::StylePreset::Default => {
+                style.remove("preset");
+            }
+            miaotype_core::StylePreset::AiPrompt => {
+                style["preset"] = value("ai_prompt");
+            }
+        }
+        for (key, enabled) in [
+            ("clean_fillers", patch.style.clean_fillers),
+            ("dedupe_repetition", patch.style.dedupe_repetition),
+            ("allow_reorder", patch.style.allow_reorder),
+            ("merge_self_corrections", patch.style.merge_self_corrections),
+            ("auto_lists", patch.style.auto_lists),
+            ("auto_paragraphs", patch.style.auto_paragraphs),
+        ] {
+            if enabled {
+                style.remove(key);
+            } else {
+                style[key] = value(false);
+            }
+        }
         if let Some(custom) = patch
             .style
             .custom_prompt
@@ -311,6 +351,9 @@ fn apply_patch_to_doc(doc: &mut DocumentMut, patch: &SettingsPatchDto) -> Result
                 let mut t = Table::new();
                 t["spoken"] = value(ex.spoken.trim());
                 t["polished"] = value(ex.polished.trim());
+                if !ex.enabled {
+                    t["enabled"] = value(false);
+                }
                 aot.push(t);
             }
             if aot.is_empty() {
@@ -577,6 +620,37 @@ pub fn notify_daemon_reload(
     }
 }
 
+/// Notify a running `miaotyped` daemon to hot-reload `learning.json`.
+pub fn notify_daemon_reload_learning(socket_path: &Path) -> (ReloadStatus, Option<String>) {
+    #[cfg(unix)]
+    {
+        match send_request_with_timeout(
+            socket_path,
+            IpcRequest::ReloadLearning,
+            Duration::from_millis(800),
+        ) {
+            Ok(resp) if resp.ok => (ReloadStatus::Reloaded, None),
+            Ok(_) => (
+                ReloadStatus::ReloadFailed,
+                Some("守护进程拒绝重载学习数据".to_owned()),
+            ),
+            Err(IpcError::Offline) => (
+                ReloadStatus::DaemonOffline,
+                Some("已保存；守护进程当前离线，下次启动生效".to_owned()),
+            ),
+            Err(err) => (ReloadStatus::ReloadFailed, Some(err.to_string())),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = socket_path;
+        (
+            ReloadStatus::DaemonOffline,
+            Some("当前平台尚未接入 IPC 热重载，已保存到学习文件".to_owned()),
+        )
+    }
+}
+
 pub fn save_and_reload(
     config_path: &Path,
     socket_path: &Path,
@@ -711,6 +785,13 @@ future_glossary_tag = "keep-glossary"
                 conciseness: Conciseness::Concise,
                 tone: Tone::Formal,
                 semantic_formatting: false,
+                preset: miaotype_core::StylePreset::AiPrompt,
+                clean_fillers: true,
+                dedupe_repetition: true,
+                allow_reorder: false,
+                merge_self_corrections: true,
+                auto_lists: true,
+                auto_paragraphs: true,
                 custom_prompt: None,
                 remove_fillers: Vec::new(),
                 keep_words: Vec::new(),
@@ -864,5 +945,37 @@ future_glossary_tag = "keep-glossary"
             resolve_config_path_from(None, None, None, Some(OsStr::new("/home/u")), "linux"),
             Some(PathBuf::from("/home/u/.config/miaotype/config.toml"))
         );
+    }
+
+    #[test]
+    fn style_example_enabled_toggle_roundtrips_and_defaults_true() {
+        let cfg_path = temp_config_path("ex-enabled");
+        let dir = cfg_path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        // Legacy TOML omitting `enabled` must default to `enabled = true`.
+        fs::write(
+            &cfg_path,
+            "[[style.examples]]\nspoken = \"旧原话\"\npolished = \"旧成稿。\"\n",
+        )
+        .unwrap();
+        let (loaded, dto) = load_settings_from_path(&cfg_path).unwrap();
+        assert_eq!(loaded.style.examples.len(), 1);
+        assert!(loaded.style.examples[0].enabled);
+        assert!(dto.style.examples[0].enabled);
+
+        // Save with `enabled = false` and reload to verify persistence.
+        let base = disk_patch(&loaded);
+        let mut patch = base.clone();
+        patch.style.examples[0].enabled = false;
+        let (saved_cfg, saved_dto) = save_settings_to_path(&cfg_path, &patch, &base).unwrap();
+        assert!(!saved_cfg.style.examples[0].enabled);
+        assert!(!saved_dto.style.examples[0].enabled);
+
+        let (reloaded, reloaded_dto) = load_settings_from_path(&cfg_path).unwrap();
+        assert_eq!(reloaded.style.examples.len(), 1);
+        assert!(!reloaded.style.examples[0].enabled);
+        assert!(!reloaded_dto.style.examples[0].enabled);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

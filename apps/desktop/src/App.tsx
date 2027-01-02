@@ -2,15 +2,23 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Sidebar, SettingsClose } from "./components/Sidebar";
 import { settingsApi } from "./lib/api";
 import { toSettingsPatch } from "./lib/format";
+import {
+  createLearningSeqGate,
+  runSequencedLearningAction,
+  runSequencedLearningRefresh,
+} from "./lib/learning";
 import { resolveClientPlatform } from "./lib/platform";
 import { createSerialSaveQueue, type SerialSaveQueue } from "./lib/saveQueue";
 import { GeneralPage } from "./pages/GeneralPage";
 import { GlossaryPage } from "./pages/GlossaryPage";
+import { LearningPage } from "./pages/LearningPage";
 import { ModelsPage } from "./pages/ModelsPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { ShortcutsPage } from "./pages/ShortcutsPage";
 import { StylePage } from "./pages/StylePage";
 import type {
+  LearningActionResultDto,
+  LearningCenterDto,
   ModelDownloadProgressPayload,
   ReloadStatus,
   SettingsDto,
@@ -34,6 +42,7 @@ function initialPageFromQuery(): SettingsPageId {
     p === "style" ||
     p === "shortcuts" ||
     p === "glossary" ||
+    p === "learning" ||
     p === "models" ||
     p === "general"
   ) {
@@ -47,6 +56,10 @@ export function App() {
   const [settings, setSettings] = useState<SettingsDto | null>(null);
   const [stats, setStats] = useState<UsageStatsDto | null>(null);
   const [overview, setOverview] = useState<SettingsOverviewDto | null>(null);
+  const [learningCenter, setLearningCenter] = useState<LearningCenterDto | null>(null);
+  const [learningLoading, setLearningLoading] = useState(false);
+  const [learningBusy, setLearningBusy] = useState(false);
+  const [learningError, setLearningError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
   const [mirrorFirst, setMirrorFirst] = useState(false);
@@ -63,6 +76,7 @@ export function App() {
   const [updateError, setUpdateError] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const saveQueueRef = useRef<SerialSaveQueue | null>(null);
+  const learningSeqGateRef = useRef(createLearningSeqGate());
   const mainScrollRef = useRef<HTMLDivElement | null>(null);
   const overviewRef = useRef<SettingsOverviewDto | null>(null);
   overviewRef.current = overview;
@@ -213,6 +227,85 @@ export function App() {
     [showToast],
   );
 
+  const refreshLearningCenter = useCallback(async () => {
+    if (learningSeqGateRef.current.hasPendingAction()) {
+      return;
+    }
+    setLearningLoading(true);
+    setLearningError(null);
+    await runSequencedLearningRefresh(
+      learningSeqGateRef.current,
+      () => settingsApi.getLearningCenter(),
+      {
+        onSuccess: (next) => {
+          setLearningCenter(next);
+        },
+        onError: (err) => {
+          setLearningError(err instanceof Error ? err.message : String(err));
+        },
+        onSettled: () => {
+          setLearningLoading(false);
+        },
+      },
+    );
+  }, []);
+
+  useEffect(() => {
+    if (activePage === "learning") {
+      void refreshLearningCenter();
+    }
+  }, [activePage, refreshLearningCenter]);
+
+  const runLearningAction = useCallback(
+    async (action: () => Promise<LearningActionResultDto>) => {
+      if (learningBusy) return;
+      setLearningBusy(true);
+      setLearningLoading(false);
+      setLearningError(null);
+      await runSequencedLearningAction(learningSeqGateRef.current, action, {
+        onSuccess: (res) => {
+          setLearningCenter(res.center);
+          if (res.settings) {
+            const queue = saveQueueRef.current;
+            if (!queue || queue.pendingCount() === 0) {
+              saveQueueRef.current = createSerialSaveQueue(
+                res.settings,
+                (candidate, glossaryOnly, base) =>
+                  settingsApi.saveSettings(
+                    toSettingsPatch(candidate),
+                    glossaryOnly,
+                    toSettingsPatch(base),
+                  ),
+              );
+              setSettings(res.settings);
+            } else {
+              const freshGlossary = res.settings.glossary;
+              setSettings((prev) =>
+                prev ? { ...prev, glossary: freshGlossary } : res.settings,
+              );
+            }
+          }
+          const tone: ToastState["tone"] =
+            res.reload_status === "reloaded"
+              ? "ok"
+              : res.reload_status === "daemon_offline"
+                ? "warn"
+                : "err";
+          showToast(tone, res.message);
+        },
+        onError: (err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          setLearningError(msg);
+          showToast("err", msg);
+        },
+        onSettled: () => {
+          setLearningBusy(false);
+        },
+      });
+    },
+    [learningBusy, showToast],
+  );
+
   const handleStartModelDownload = useCallback(
     async (id: string) => {
       if (downloadingId) return;
@@ -339,6 +432,53 @@ export function App() {
               settings={settings}
               learning={overview.learning}
               onUpdateGlossary={(m) => commitSettings(m, true)}
+            />
+          ) : null}
+          {activePage === "learning" ? (
+            <LearningPage
+              settings={settings}
+              center={learningCenter}
+              loading={learningLoading}
+              busy={learningBusy}
+              error={learningError}
+              onRefresh={() => void refreshLearningCenter()}
+              onSetPaused={(paused) =>
+                void runLearningAction(() => settingsApi.learningSetPaused(paused))
+              }
+              onRevoke={(from, to) =>
+                void runLearningAction(() => settingsApi.learningRevokeRule(from, to))
+              }
+              onIgnore={(from, to) =>
+                void runLearningAction(() => settingsApi.learningIgnoreRule(from, to))
+              }
+              onUnignore={(from, to) =>
+                void runLearningAction(() => settingsApi.learningUnignoreRule(from, to))
+              }
+              onAsTerm={(from, to) =>
+                void runLearningAction(() => settingsApi.learningAsTerm(from, to))
+              }
+              onAlwaysReplace={(from, to) =>
+                void runLearningAction(() => settingsApi.learningAlwaysReplace(from, to))
+              }
+              onAdoptFiller={(word, level) =>
+                void runLearningAction(() => settingsApi.learningAdoptFiller(word, level))
+              }
+              onRevokeFiller={(word) =>
+                void runLearningAction(() => settingsApi.learningRevokeFiller(word))
+              }
+              onAdoptLayout={(key) =>
+                void runLearningAction(() => settingsApi.learningAdoptLayout(key))
+              }
+              onRevokeLayout={(key) =>
+                void runLearningAction(() => settingsApi.learningRevokeLayout(key))
+              }
+              onResetAdaptations={() =>
+                void runLearningAction(() => settingsApi.learningResetAdaptations())
+              }
+              onClearAuto={() =>
+                void runLearningAction(() => settingsApi.learningClearAuto())
+              }
+              onUpdateExamples={(m) => commitSettings(m, false)}
             />
           ) : null}
           {activePage === "models" ? (

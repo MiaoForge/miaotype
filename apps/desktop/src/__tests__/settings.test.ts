@@ -10,7 +10,11 @@ import {
 } from "../lib/format";
 import { buildGlossaryRows } from "../lib/glossary";
 import { createSerialSaveQueue } from "../lib/saveQueue";
-import { stylePreviewSample } from "../lib/stylePreview";
+import {
+  filterObservedFillers,
+  formatFillerObservationLabel,
+  stylePreviewSample,
+} from "../lib/stylePreview";
 
 describe("settings pure helpers", () => {
   it("normalizes 7-day chart bar heights within [8, 92]", () => {
@@ -27,8 +31,8 @@ describe("settings pure helpers", () => {
     expect(formatBytesHuman(1_107_409_472)).toBe("1.03 GiB");
   });
 
-  it("produces distinct deterministic outputs for all 9 style combinations", () => {
-    const concisenesses = ["verbatim", "light", "concise"] as const;
+  it("produces distinct deterministic outputs across all 5 conciseness tiers and 3 tones", () => {
+    const concisenesses = ["verbatim", "light", "natural", "concise", "structured"] as const;
     const tones = ["casual", "balanced", "formal"] as const;
     const outputs = new Set<string>();
     for (const conciseness of concisenesses) {
@@ -40,11 +44,12 @@ describe("settings pure helpers", () => {
         });
         expect(sample.raw.length).toBeGreaterThan(0);
         expect(sample.output.length).toBeGreaterThan(0);
+        expect(sample.output).toContain("staging");
+        expect(sample.output).toContain("prod");
         outputs.add(sample.output);
       }
     }
-    // Verbatim keeps original tone across 3 tones; light+concise produce 6 distinct outputs = 7 total.
-    expect(outputs.size).toBe(7);
+    expect(outputs.size).toBeGreaterThanOrEqual(13);
   });
 
   it("deduplicates alias targets in All filter while keeping Terms filter independent", () => {
@@ -75,22 +80,35 @@ describe("settings pure helpers", () => {
       tone: "balanced",
       semantic_formatting: true,
     });
-    expect(light.output).toContain("50 秒");
-    expect(light.output).toContain("别碰 prod");
+    expect(light.output).toContain("下周二");
+    expect(light.output).toContain("别直接上 prod");
 
     const conciseFormal = stylePreviewSample({
       conciseness: "concise",
       tone: "formal",
       semantic_formatting: true,
     });
-    expect(conciseFormal.output).toContain("请勿修改 prod 环境");
+    expect(conciseFormal.output).toContain("切勿直接部署至 prod");
 
-    const verbatimNoBreak = stylePreviewSample({
-      conciseness: "verbatim",
+    const structuredNoBreak = stylePreviewSample({
+      conciseness: "structured",
       tone: "balanced",
       semantic_formatting: false,
     });
-    expect(verbatimNoBreak.output).not.toContain("\n");
+    expect(structuredNoBreak.output).not.toContain("\n");
+  });
+
+  it("filters filler observations against manual list and formats real counts without thresholds", () => {
+    const observations = [
+      { word: "呃", count: 5, threshold: 2 },
+      { word: " 就是说 ", count: 3, threshold: 2 },
+      { word: "那个", count: 0, threshold: 2 },
+      { word: "   ", count: 4, threshold: 2 },
+    ];
+    const filtered = filterObservedFillers(observations, ["就是说"]);
+    expect(filtered).toEqual([{ word: "呃", count: 5, threshold: 2 }]);
+    expect(formatFillerObservationLabel(filtered[0]!)).toBe("呃（5 次）");
+    expect(formatFillerObservationLabel(filtered[0]!)).not.toContain("/");
   });
 
   it("omits secret fields from SettingsPatchDto and mock settings", async () => {

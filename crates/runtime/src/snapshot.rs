@@ -6,8 +6,9 @@ use crate::delivery::evaluate_draft_capabilities;
 use crate::platform::{LockScreenState, LockStateFlag};
 use crate::types::{NOTICE_DURATION_MS, RuntimeInner, UiSnapshot};
 use miaotype_core::{
-    Action, BlockedReason, Config, Notice, OpenAiCompatibleProvider, PolishProvider, SessionError,
-    SessionPhase, extract_learned_alias,
+    Action, AutoAliasDecision, BlockedReason, Config, Notice, OpenAiCompatibleProvider,
+    PolishProvider, SessionError, SessionPhase, extract_learned_alias,
+    is_safe_manual_alias_suggestion,
 };
 
 pub(crate) fn build_polish_provider(config: &Config) -> Option<Arc<dyn PolishProvider>> {
@@ -73,6 +74,8 @@ pub(crate) fn build_ui_snapshot_inner(
             .iter()
             .map(|f| f.summary().to_owned())
             .collect();
+        let polish_status = draft.polish_status;
+        let polish_hint = polish_status.and_then(|status| status.draft_hint(draft.degrade_reason));
         let pending_hint = if lock_state.load() == LockScreenState::Unavailable {
             Some("锁屏监听不可用 · 请手动复制".to_owned())
         } else if inner.start_window.is_some_and(|w| {
@@ -82,13 +85,21 @@ pub(crate) fn build_ui_snapshot_inner(
         }) && inner.draft_custom_hint.is_none()
         {
             Some("无法确认输入框 · 请手动复制".to_owned())
-        } else if risk_summaries.is_empty() {
-            inner
-                .draft_custom_hint
-                .clone()
-                .or_else(|| pending_reason_hint(draft.pending_reason).map(str::to_owned))
-        } else {
+        } else if !risk_summaries.is_empty() {
+            // Risk strip takes precedence; keep only explicit custom hints (never bury under polish status).
             inner.draft_custom_hint.clone()
+        } else {
+            inner.draft_custom_hint.clone().or_else(|| {
+                if draft.pending_reason == miaotype_core::NotSentReason::PolishDegraded {
+                    polish_hint
+                        .clone()
+                        .or_else(|| pending_reason_hint(draft.pending_reason).map(str::to_owned))
+                } else {
+                    pending_reason_hint(draft.pending_reason)
+                        .map(str::to_owned)
+                        .or_else(|| polish_hint.clone())
+                }
+            })
         };
         let suggested_alias = if !draft.showing_original {
             inner
@@ -96,19 +107,53 @@ pub(crate) fn build_ui_snapshot_inner(
                 .as_deref()
                 .and_then(|initial| extract_learned_alias(initial, &draft.candidate_text))
                 .filter(|(from, to)| {
-                    inner.config.glossary.aliases.get(from).map(String::as_str) != Some(to.as_str())
+                    if inner
+                        .learning
+                        .check_auto_alias(&inner.config.glossary, from, to)
+                        == AutoAliasDecision::Allow
+                    {
+                        return true;
+                    }
+                    // Allow manual-only `+ 记词` prompt for TitleCase proper-noun typos
+                    // (e.g. `Typelise` -> `Typeless`) without auto-saving, while still
+                    // enforcing all glossary/conflict/blocked-source guards.
+                    inner
+                        .learning
+                        .check_manual_alias_suggestion(&inner.config.glossary, from, to)
+                        && is_safe_manual_alias_suggestion(from, to, &inner.config.glossary.terms)
                 })
         } else {
             None
         };
+        let disambiguations = if draft.showing_original {
+            Vec::new()
+        } else {
+            draft.disambiguations.clone()
+        };
+        let repolish_busy = inner
+            .active_repolish
+            .as_ref()
+            .is_some_and(|(sid, _, _, _)| *sid == draft.session_id);
+        let can_undo_repolish = draft.repolish_undo.is_some();
+        let repolish_remote_warning = inner
+            .config
+            .polish
+            .as_ref()
+            .is_some_and(|p| p.enabled && p.is_remote() && p.allow_remote);
         let capabilities = evaluate_draft_capabilities(inner, lock_state);
         return UiSnapshot::ExpandedDraftBar {
+            draft_revision: draft.draft_revision,
             text: draft.active_text().to_owned(),
             original_text: draft.original_text.clone(),
             showing_original: draft.showing_original,
             risk_summaries,
             pending_hint,
+            polish_status,
             suggested_alias,
+            disambiguations,
+            repolish_busy,
+            can_undo_repolish,
+            repolish_remote_warning,
             remaining_ttl_secs: draft.remaining_ttl_ms.div_ceil(1_000),
             editing: draft.editing,
             delivery_attempts: draft.delivery_attempts,

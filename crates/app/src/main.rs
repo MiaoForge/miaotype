@@ -20,7 +20,7 @@ use miaotype_app::runtime::{
     AsrEngineStatus, DaemonRuntime, NoopUiSink, RuntimeDeps, UiCommand, UiSink,
     default_monotonic_clock, serve_unix_socket,
 };
-use miaotype_app::settings_ui::SettingsBackend;
+use miaotype_app::settings_ui::{LearningBackend, SettingsBackend};
 use miaotype_app::tray::spawn_tray;
 use miaotype_app::ui::{ChannelUiSink, demo_snapshot, run_gtk_loop, run_settings_demo};
 use miaotype_asr::{
@@ -117,7 +117,10 @@ fn load_config(path_override: Option<PathBuf>) -> Result<(Config, Option<PathBuf
     }
 }
 
-fn load_sherpa_asr_engine(config: &Config) -> (Arc<dyn AsrEngine>, AsrEngineStatus) {
+fn load_sherpa_asr_engine(
+    config: &Config,
+    hotwords: &[String],
+) -> (Arc<dyn AsrEngine>, AsrEngineStatus) {
     match config.model_dir.clone() {
         None => (
             Arc::new(UnwiredAsrEngine {
@@ -139,7 +142,7 @@ fn load_sherpa_asr_engine(config: &Config) -> (Arc<dyn AsrEngine>, AsrEngineStat
                     model_dir: dir.clone(),
                     runtime_lib: config.asr_runtime_lib.clone(),
                     num_threads: config.asr_num_threads,
-                    hotwords: config.glossary.terms.clone(),
+                    hotwords: hotwords.to_vec(),
                 }) {
                     Ok(engine) => (
                         Arc::new(engine),
@@ -164,7 +167,20 @@ fn build_runtime(
     config_path: Option<PathBuf>,
     ui_sink: Arc<dyn UiSink>,
 ) -> DaemonRuntime {
-    let (asr, asr_status) = load_sherpa_asr_engine(&config);
+    let stats_path = default_stats_path();
+    let startup_learning = stats_path
+        .as_deref()
+        .and_then(|p| p.parent())
+        .map(|d| d.join("learning.json"))
+        .and_then(|p| miaotype_core::LearningStore::load_or_error(&p).ok());
+    let startup_hotwords = miaotype_core::select_hotwords(
+        &config.glossary,
+        startup_learning.as_ref(),
+        config.glossary.scene,
+        None,
+        config.glossary.hotword_budget,
+    );
+    let (asr, asr_status) = load_sherpa_asr_engine(&config, &startup_hotwords);
     let polish: Option<Arc<dyn PolishProvider>> = config.polish.as_ref().and_then(|pc| {
         if !pc.enabled {
             return None;
@@ -177,7 +193,7 @@ fn build_runtime(
     DaemonRuntime::new(RuntimeDeps {
         config,
         config_path,
-        stats_path: default_stats_path(),
+        stats_path,
         audio: Arc::new(SystemAudioCapture::new()),
         asr,
         polish,
@@ -258,6 +274,14 @@ fn main() -> ExitCode {
                     None => AsrEngineStatus::Unconfigured,
                 }),
                 portal_status: Rc::new(|| PortalShortcutsStatus::Disabled),
+                learning: LearningBackend {
+                    learning_path: None,
+                    config_path: None,
+                    reload_learning: Rc::new(|| Ok(())),
+                    reload_config: Rc::new(|| Ok(())),
+                    is_demo: true,
+                },
+                lock_check: None,
                 is_demo: true,
             };
             run_settings_demo(backend, initial_page, stop_flag);
@@ -426,6 +450,11 @@ fn main() -> ExitCode {
     let save_rt = runtime.clone();
     let stats_rt = runtime.clone();
     let asr_status_rt = runtime.clone();
+    let learn_reload_rt = runtime.clone();
+    let cfg_reload_rt = runtime.clone();
+    let lock_flag = runtime.lock_state_flag();
+    let learning_path = runtime.learning_path();
+    let config_path = runtime.config_path();
     let live_rms = runtime.live_rms_atomic();
     let open_settings_flag = runtime.open_settings_flag();
     let settings_backend = SettingsBackend {
@@ -434,6 +463,14 @@ fn main() -> ExitCode {
         load_stats: Rc::new(move || stats_rt.current_stats()),
         asr_status: Rc::new(move || asr_status_rt.asr_engine_status()),
         portal_status: Rc::new(move || portal_status.get()),
+        learning: LearningBackend {
+            learning_path,
+            config_path,
+            reload_learning: Rc::new(move || learn_reload_rt.reload_learning_from_disk()),
+            reload_config: Rc::new(move || cfg_reload_rt.reload_config_from_disk()),
+            is_demo: false,
+        },
+        lock_check: Some(Arc::new(move || lock_flag.is_blocking())),
         is_demo: false,
     };
     run_gtk_loop(

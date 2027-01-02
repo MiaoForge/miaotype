@@ -5,7 +5,9 @@
 
 use std::collections::BTreeMap;
 
-use miaotype_core::{Conciseness, Config, PolishConfig, Tone, UsageStats, today_local_date_string};
+use miaotype_core::{
+    Conciseness, Config, PolishConfig, StylePreset, Tone, UsageStats, today_local_date_string,
+};
 use miaotype_runtime::PlatformCapabilityReport;
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +16,12 @@ use serde::{Deserialize, Serialize};
 pub struct StyleExampleDto {
     pub spoken: String,
     pub polished: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -22,6 +30,20 @@ pub struct StyleDto {
     pub conciseness: Conciseness,
     pub tone: Tone,
     pub semantic_formatting: bool,
+    #[serde(default)]
+    pub preset: StylePreset,
+    #[serde(default = "default_true")]
+    pub clean_fillers: bool,
+    #[serde(default = "default_true")]
+    pub dedupe_repetition: bool,
+    #[serde(default = "default_true")]
+    pub allow_reorder: bool,
+    #[serde(default = "default_true")]
+    pub merge_self_corrections: bool,
+    #[serde(default = "default_true")]
+    pub auto_lists: bool,
+    #[serde(default = "default_true")]
+    pub auto_paragraphs: bool,
     #[serde(default)]
     pub custom_prompt: Option<String>,
     #[serde(default)]
@@ -147,6 +169,13 @@ impl SettingsDto {
                 conciseness: cfg.style.conciseness,
                 tone: cfg.style.tone,
                 semantic_formatting: cfg.style.semantic_formatting,
+                preset: cfg.style.preset,
+                clean_fillers: cfg.style.clean_fillers,
+                dedupe_repetition: cfg.style.dedupe_repetition,
+                allow_reorder: cfg.style.allow_reorder,
+                merge_self_corrections: cfg.style.merge_self_corrections,
+                auto_lists: cfg.style.auto_lists,
+                auto_paragraphs: cfg.style.auto_paragraphs,
                 custom_prompt: cfg.style.custom_prompt.clone(),
                 remove_fillers: cfg.style.remove_fillers.clone(),
                 keep_words: cfg.style.keep_words.clone(),
@@ -157,6 +186,7 @@ impl SettingsDto {
                     .map(|e| StyleExampleDto {
                         spoken: e.spoken.clone(),
                         polished: e.polished.clone(),
+                        enabled: e.enabled,
                     })
                     .collect(),
             },
@@ -378,6 +408,71 @@ pub struct FillerObservationDto {
 
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutPreferenceDto {
+    pub key: String,
+    pub label: String,
+    pub count: u32,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LearningRuleDto {
+    pub from: String,
+    pub to: String,
+    pub source: miaotype_core::LearningSource,
+    pub source_label: String,
+    pub state: miaotype_core::LearningRuleState,
+    pub state_label: String,
+    pub count: u32,
+    pub threshold: u32,
+    pub last_seen_unix_ms: Option<u64>,
+    pub last_seen_label: String,
+    pub reason: String,
+    pub scope: String,
+    pub auto_promotable: bool,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StyleSuggestionDto {
+    pub kind: String,
+    pub key: String,
+    pub label: String,
+    pub count: u32,
+    pub reason: String,
+    pub scope: String,
+    pub adopted: bool,
+    pub level: Option<miaotype_core::FillerAdaptLevel>,
+    pub overridden_by_setting: bool,
+    pub override_note: Option<String>,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LearningCenterDto {
+    pub paused: bool,
+    pub corrupted: bool,
+    pub error: Option<String>,
+    pub learning_path: String,
+    pub rules: Vec<LearningRuleDto>,
+    pub filler_observations: Vec<FillerObservationDto>,
+    pub layout_preferences: Vec<LayoutPreferenceDto>,
+    pub style_suggestions: Vec<StyleSuggestionDto>,
+    pub adapted_filler_count: usize,
+    pub adapted_layout_count: usize,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LearningActionResultDto {
+    pub center: LearningCenterDto,
+    pub settings: Option<SettingsDto>,
+    pub reload_status: ReloadStatus,
+    pub message: String,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LearningSummaryDto {
     pub alias_candidates: Vec<LearningCandidateDto>,
     pub filler_observations: Vec<FillerObservationDto>,
@@ -413,10 +508,20 @@ fn desktop_bindings() {
     let types = declarations!(
         Conciseness,
         Tone,
+        StylePreset,
+        miaotype_core::PolishStatus,
+        miaotype_core::PolishDegradeReason,
+        miaotype_core::DraftRepolishMode,
+        miaotype_core::StylePreviewItem,
+        miaotype_core::StylePreviewResponse,
+        miaotype_core::DictationScene,
+        miaotype_runtime::TryDictatePhase,
+        miaotype_runtime::TryDictateSnapshot,
         CapabilityStatus,
         CapabilityEntry,
         PlatformCapabilityReport,
         DraftCapabilities,
+        miaotype_core::DisambiguationOption,
         UiSnapshot,
         UiCommand,
         OverlayFrame,
@@ -445,6 +550,14 @@ fn desktop_bindings() {
         MicTestResultDto,
         LearningCandidateDto,
         FillerObservationDto,
+        LayoutPreferenceDto,
+        miaotype_core::LearningSource,
+        miaotype_core::LearningRuleState,
+        miaotype_core::FillerAdaptLevel,
+        StyleSuggestionDto,
+        LearningRuleDto,
+        LearningCenterDto,
+        LearningActionResultDto,
         LearningSummaryDto,
         SettingsOverviewDto
     );
